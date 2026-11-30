@@ -1,8 +1,12 @@
 #include "flutter_window.h"
 
+#include <commctrl.h>
 #include <dwmapi.h>
 #include <flutter/standard_method_codec.h>
+#include <flutter_windows.h>
+#include <windowsx.h>
 
+#include <algorithm>
 #include <cwchar>
 #include <optional>
 
@@ -14,6 +18,38 @@ constexpr UINT kWmTrayIcon = WM_APP + 101;
 constexpr UINT kTrayIconId = 1;
 constexpr UINT kTrayMenuOpen = 40101;
 constexpr UINT kTrayMenuQuit = 40102;
+constexpr UINT_PTR kChildResizeSubclassId = 1;
+constexpr int kResizeBorderDip = 6;
+
+int GetResizeBorderPx(HWND hwnd) noexcept {
+  UINT dpi = FlutterDesktopGetDpiForHWND(hwnd);
+  if (dpi == 0) {
+    dpi = 96;
+  }
+  return (std::max)(4, MulDiv(kResizeBorderDip, static_cast<int>(dpi), 96));
+}
+
+LRESULT CALLBACK ChildResizeSubclassProc(HWND hwnd, UINT message,
+                                          WPARAM wparam, LPARAM lparam,
+                                          UINT_PTR subclass_id,
+                                          DWORD_PTR /*ref_data*/) noexcept {
+  if (message == WM_NCHITTEST) {
+    HWND parent = GetParent(hwnd);
+    RECT rc{};
+    if (parent != nullptr && !IsZoomed(parent) && GetWindowRect(parent, &rc)) {
+      const int border = GetResizeBorderPx(parent);
+      const int x = GET_X_LPARAM(lparam);
+      const int y = GET_Y_LPARAM(lparam);
+      if (x < rc.left + border || x >= rc.right - border ||
+          y < rc.top + border || y >= rc.bottom - border) {
+        return HTTRANSPARENT;
+      }
+    }
+  } else if (message == WM_NCDESTROY) {
+    RemoveWindowSubclass(hwnd, ChildResizeSubclassProc, subclass_id);
+  }
+  return DefSubclassProc(hwnd, message, wparam, lparam);
+}
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
@@ -88,7 +124,12 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
-  SetChildContent(flutter_controller_->view()->GetNativeWindow());
+  child_hwnd_ = flutter_controller_->view()->GetNativeWindow();
+  SetChildContent(child_hwnd_);
+  if (child_hwnd_ != nullptr) {
+    SetWindowSubclass(child_hwnd_, ChildResizeSubclassProc,
+                      kChildResizeSubclassId, 0);
+  }
 
   // Extend DWM frame by 1px for crisp drop shadow & Windows 11 rounded corners.
   HWND hwnd = GetHandle();
@@ -186,6 +227,11 @@ bool FlutterWindow::OnCreate() {
 
 void FlutterWindow::OnDestroy() {
   RemoveTrayIcon();
+  if (child_hwnd_ != nullptr) {
+    RemoveWindowSubclass(child_hwnd_, ChildResizeSubclassProc,
+                         kChildResizeSubclassId);
+    child_hwnd_ = nullptr;
+  }
   window_channel_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
@@ -261,10 +307,36 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       }
       break;
     }
+    case WM_NCHITTEST: {
+      RECT rc{};
+      if (!IsZoomed(hwnd) && GetWindowRect(hwnd, &rc)) {
+        const int border = GetResizeBorderPx(hwnd);
+        const int x = GET_X_LPARAM(lparam);
+        const int y = GET_Y_LPARAM(lparam);
+        const bool left = x >= rc.left && x < rc.left + border;
+        const bool right = x < rc.right && x >= rc.right - border;
+        const bool top = y >= rc.top && y < rc.top + border;
+        const bool bottom = y < rc.bottom && y >= rc.bottom - border;
+
+        if (top && left) return HTTOPLEFT;
+        if (top && right) return HTTOPRIGHT;
+        if (bottom && left) return HTBOTTOMLEFT;
+        if (bottom && right) return HTBOTTOMRIGHT;
+        if (left) return HTLEFT;
+        if (right) return HTRIGHT;
+        if (top) return HTTOP;
+        if (bottom) return HTBOTTOM;
+      }
+      break;
+    }
     case WM_GETMINMAXINFO: {
       auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
-      info->ptMinTrackSize.x = 960;
-      info->ptMinTrackSize.y = 620;
+      UINT dpi = FlutterDesktopGetDpiForHWND(hwnd);
+      if (dpi == 0) {
+        dpi = 96;
+      }
+      info->ptMinTrackSize.x = MulDiv(960, static_cast<int>(dpi), 96);
+      info->ptMinTrackSize.y = MulDiv(620, static_cast<int>(dpi), 96);
       return 0;
     }
     case WM_FONTCHANGE:

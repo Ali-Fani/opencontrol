@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import '../models/models.dart';
@@ -157,157 +159,207 @@ class _MonitorScreenState extends State<MonitorScreen> {
           }
         }
         final latest = _hoveredSample ?? selectedSample ?? ctrl.latestSample;
+        final isNarrow = MediaQuery.sizeOf(context).width < 1150;
+        final hasDrawer = ctrl.selectedBinaryId != null;
+
+        final mainContent = Padding(
+          padding: const EdgeInsets.all(20),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final chartHeight = constraints.maxHeight < 620 ? 155.0 : 240.0;
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _MetricSelectorRow(
+                    latest: latest,
+                    activeTab: ctrl.activeTab,
+                    onSelect: _onMetricTabSelected,
+                  ),
+                  const SizedBox(height: 14),
+                  Card(
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          _TimeControlBar(
+                            controller: ctrl,
+                            onPinPressed: () => _showPinDialog(context),
+                          ),
+                          const SizedBox(height: 10),
+                          TimelineChart(
+                            samples: ctrl.samples,
+                            rangeStartMs: ctrl.rangeStartMs,
+                            rangeEndMs: ctrl.rangeEndMs,
+                            viewStartMs: ctrl.activeViewportMs.$1,
+                            viewEndMs: ctrl.activeViewportMs.$2,
+                            isLive: ctrl.isLive,
+                            selectedTimestampMs: ctrl.selectedTimestampMs,
+                            activeTab: ctrl.activeTab,
+                            pins: ctrl.pins,
+                            accentColor: accent,
+                            height: chartHeight,
+                            onRangeSelected: ctrl.setCustomZoomWindow,
+                            onViewportChanged: ctrl.setViewportWindow,
+                            onMomentTapped: ctrl.inspectMoment,
+                            loadHoverApps: ctrl.getAppsAtMoment,
+                            onSampleHovered: (sample) {
+                              if (_hoveredSample?.tsMs != sample?.tsMs) {
+                                setState(() => _hoveredSample = sample);
+                              }
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  Expanded(
+                    child: Card(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 16,
+                              vertical: 10,
+                            ),
+                            child: LayoutBuilder(
+                              builder: (context, constraints) {
+                                final searchWidth = math.min(
+                                  210.0,
+                                  math.max(120.0, constraints.maxWidth * 0.28),
+                                );
+                                return Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        ctrl.isLive
+                                            ? 'Live Processes (${ctrl.liveProcesses.length})'
+                                            : (ctrl.selectedTimestampMs != null
+                                                ? 'Apps at ${Formatters.timeMs(ctrl.selectedTimestampMs!)} (${ctrl.historicalApps.length})'
+                                                : 'Window App Breakdown (${ctrl.historicalApps.length})'),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .titleSmall
+                                            ?.copyWith(
+                                                fontWeight: FontWeight.w600),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 12),
+                                    _SortByDropdown(
+                                      sortMode: _sortMode,
+                                      activeMetricLabel:
+                                          _activeMetricLabel(ctrl.activeTab),
+                                      onChanged: (mode) {
+                                        setState(() {
+                                          _sortMode = mode;
+                                          if (mode == _SortMode.appType ||
+                                              mode == _SortMode.publisher) {
+                                            _sortColumn = _AppSortColumn.name;
+                                            _sortAsc = true;
+                                          } else {
+                                            _sortColumn =
+                                                _columnForTab(ctrl.activeTab);
+                                            _sortAsc = false;
+                                          }
+                                        });
+                                      },
+                                    ),
+                                    const SizedBox(width: 10),
+                                    SizedBox(
+                                      width: searchWidth,
+                                      child: TextField(
+                                        decoration: const InputDecoration(
+                                          hintText: 'Filter apps or paths...',
+                                          prefixIcon:
+                                              Icon(Icons.search, size: 18),
+                                        ),
+                                        onChanged: (v) =>
+                                            setState(() => _search = v.trim()),
+                                      ),
+                                    ),
+                                  ],
+                                );
+                              },
+                            ),
+                          ),
+                          const Divider(height: 1),
+                          Expanded(
+                            child: ctrl.isLive && ctrl.liveProcesses.isNotEmpty
+                                ? _LiveProcessTable(
+                                    controller: ctrl,
+                                    processes: ctrl.liveProcesses,
+                                    search: _search,
+                                    sortMode: _sortMode,
+                                    activeTab: ctrl.activeTab,
+                                    sortColumn: _sortColumn,
+                                    sortAsc: _sortAsc,
+                                    selectedBinaryId: ctrl.selectedBinaryId,
+                                    onSort: _onSort,
+                                    onSelectBinary: ctrl.selectBinary,
+                                  )
+                                : _HistoricalAppsTable(
+                                    apps: ctrl.historicalApps,
+                                    search: _search,
+                                    sortMode: _sortMode,
+                                    activeTab: ctrl.activeTab,
+                                    sortColumn: _sortColumn,
+                                    sortAsc: _sortAsc,
+                                    selectedBinaryId: ctrl.selectedBinaryId,
+                                    onSort: _onSort,
+                                    onSelectBinary: ctrl.selectBinary,
+                                  ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        );
+
+        if (isNarrow) {
+          return Stack(
+            children: [
+              mainContent,
+              if (hasDrawer) ...[
+                Positioned.fill(
+                  child: GestureDetector(
+                    onTap: ctrl.clearSelectedBinary,
+                    child: Container(
+                      color: Colors.black.withValues(alpha: 0.35),
+                    ),
+                  ),
+                ),
+                Positioned(
+                  top: 0,
+                  bottom: 0,
+                  right: 0,
+                  child: Material(
+                    elevation: 16,
+                    color: Colors.transparent,
+                    child: AppInspectorDrawer(
+                      controller: ctrl,
+                      detail: ctrl.selectedBinaryDetail,
+                      isLoading: ctrl.loadingDetail,
+                      onClose: ctrl.clearSelectedBinary,
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          );
+        }
 
         return Row(
           children: [
-            Expanded(
-              child: Padding(
-                padding: const EdgeInsets.all(20),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    _MetricSelectorRow(
-                      latest: latest,
-                      activeTab: ctrl.activeTab,
-                      onSelect: _onMetricTabSelected,
-                    ),
-                    const SizedBox(height: 14),
-                    Card(
-                      child: Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            _TimeControlBar(
-                              controller: ctrl,
-                              onPinPressed: () => _showPinDialog(context),
-                            ),
-                            const SizedBox(height: 10),
-                            TimelineChart(
-                              samples: ctrl.samples,
-                              rangeStartMs: ctrl.rangeStartMs,
-                              rangeEndMs: ctrl.rangeEndMs,
-                              viewStartMs: ctrl.activeViewportMs.$1,
-                              viewEndMs: ctrl.activeViewportMs.$2,
-                              isLive: ctrl.isLive,
-                              selectedTimestampMs: ctrl.selectedTimestampMs,
-                              activeTab: ctrl.activeTab,
-                              pins: ctrl.pins,
-                              accentColor: accent,
-                              onRangeSelected: ctrl.setCustomZoomWindow,
-                              onViewportChanged: ctrl.setViewportWindow,
-                              onMomentTapped: ctrl.inspectMoment,
-                              loadHoverApps: ctrl.getAppsAtMoment,
-                              onSampleHovered: (sample) {
-                                if (_hoveredSample?.tsMs != sample?.tsMs) {
-                                  setState(() => _hoveredSample = sample);
-                                }
-                              },
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 14),
-                    Expanded(
-                      child: Card(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 16,
-                                vertical: 10,
-                              ),
-                              child: Row(
-                                children: [
-                                  Expanded(
-                                    child: Text(
-                                      ctrl.isLive
-                                          ? 'Live Processes (${ctrl.liveProcesses.length})'
-                                          : (ctrl.selectedTimestampMs != null
-                                              ? 'Apps at ${Formatters.timeMs(ctrl.selectedTimestampMs!)} (${ctrl.historicalApps.length})'
-                                              : 'Window App Breakdown (${ctrl.historicalApps.length})'),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .titleSmall
-                                          ?.copyWith(fontWeight: FontWeight.w600),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 12),
-                                  _SortByDropdown(
-                                    sortMode: _sortMode,
-                                    activeMetricLabel:
-                                        _activeMetricLabel(ctrl.activeTab),
-                                    onChanged: (mode) {
-                                      setState(() {
-                                        _sortMode = mode;
-                                        if (mode == _SortMode.appType ||
-                                            mode == _SortMode.publisher) {
-                                          _sortColumn = _AppSortColumn.name;
-                                          _sortAsc = true;
-                                        } else {
-                                          _sortColumn =
-                                              _columnForTab(ctrl.activeTab);
-                                          _sortAsc = false;
-                                        }
-                                      });
-                                    },
-                                  ),
-                                  const SizedBox(width: 10),
-                                  SizedBox(
-                                    width: 210,
-                                    child: TextField(
-                                      decoration: const InputDecoration(
-                                        hintText: 'Filter apps or paths...',
-                                        prefixIcon: Icon(Icons.search, size: 18),
-                                      ),
-                                      onChanged: (v) =>
-                                          setState(() => _search = v.trim()),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            const Divider(height: 1),
-                            Expanded(
-                              child: ctrl.isLive &&
-                                      ctrl.liveProcesses.isNotEmpty
-                                  ? _LiveProcessTable(
-                                      controller: ctrl,
-                                      processes: ctrl.liveProcesses,
-                                      search: _search,
-                                      sortMode: _sortMode,
-                                      activeTab: ctrl.activeTab,
-                                      sortColumn: _sortColumn,
-                                      sortAsc: _sortAsc,
-                                      selectedBinaryId: ctrl.selectedBinaryId,
-                                      onSort: _onSort,
-                                      onSelectBinary: ctrl.selectBinary,
-                                    )
-                                  : _HistoricalAppsTable(
-                                      apps: ctrl.historicalApps,
-                                      search: _search,
-                                      sortMode: _sortMode,
-                                      activeTab: ctrl.activeTab,
-                                      sortColumn: _sortColumn,
-                                      sortAsc: _sortAsc,
-                                      selectedBinaryId: ctrl.selectedBinaryId,
-                                      onSort: _onSort,
-                                      onSelectBinary: ctrl.selectBinary,
-                                    ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            if (ctrl.selectedBinaryId != null)
+            Expanded(child: mainContent),
+            if (hasDrawer)
               AppInspectorDrawer(
                 controller: ctrl,
                 detail: ctrl.selectedBinaryDetail,
@@ -334,77 +386,96 @@ class _MetricSelectorRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Row(
-      children: [
-        Expanded(
-          child: _MetricCard(
-            tab: MonitorTab.cpu,
-            selected: activeTab == MonitorTab.cpu,
-            primaryValue:
-                latest != null ? Formatters.pct(latest!.cpuPct) : '—',
-            subtitle: '${latest?.processCount ?? 0} procs',
-            icon: Icons.memory,
-            onTap: () => onSelect(MonitorTab.cpu),
-          ),
-        ),
-        const SizedBox(width: 10),
-        Expanded(
-          child: _MetricCard(
-            tab: MonitorTab.memory,
-            selected: activeTab == MonitorTab.memory,
-            primaryValue:
-                latest != null ? Formatters.pct(latest!.memPct) : '—',
-            subtitle: latest != null
-                ? '${Formatters.bytes(latest!.memUsedBytes)} / ${Formatters.bytes(latest!.memTotalBytes)}'
-                : '—',
-            icon: Icons.sd_storage_outlined,
-            onTap: () => onSelect(MonitorTab.memory),
-          ),
-        ),
-        const SizedBox(width: 10),
-        Expanded(
-          child: _MetricCard(
-            tab: MonitorTab.disk,
-            selected: activeTab == MonitorTab.disk,
-            primaryValue: latest != null
-                ? Formatters.bps(latest!.totalDiskBps)
-                : '—',
-            subtitle: latest != null
-                ? 'R ${Formatters.bps(latest!.diskReadBps)} · W ${Formatters.bps(latest!.diskWriteBps)}'
-                : '—',
-            icon: Icons.disc_full_outlined,
-            onTap: () => onSelect(MonitorTab.disk),
-          ),
-        ),
-        const SizedBox(width: 10),
-        Expanded(
-          child: _MetricCard(
-            tab: MonitorTab.network,
-            selected: activeTab == MonitorTab.network,
-            primaryValue: latest != null
-                ? Formatters.bps(latest!.totalNetBps)
-                : '—',
-            subtitle: latest != null
-                ? '↓ ${Formatters.bps(latest!.netRxBps)} · ↑ ${Formatters.bps(latest!.netTxBps)}'
-                : '—',
-            icon: Icons.wifi_tethering,
-            onTap: () => onSelect(MonitorTab.network),
-          ),
-        ),
-        const SizedBox(width: 10),
-        Expanded(
-          child: _MetricCard(
-            tab: MonitorTab.gpu,
-            selected: activeTab == MonitorTab.gpu,
-            primaryValue: latest?.gpuPct != null
-                ? Formatters.pct(latest!.gpuPct!)
-                : 'N/A',
-            subtitle: 'GPU utilization',
-            icon: Icons.developer_board,
-            onTap: () => onSelect(MonitorTab.gpu),
-          ),
-        ),
-      ],
+    final cpuCard = _MetricCard(
+      tab: MonitorTab.cpu,
+      selected: activeTab == MonitorTab.cpu,
+      primaryValue: latest != null ? Formatters.pct(latest!.cpuPct) : '—',
+      subtitle: '${latest?.processCount ?? 0} procs',
+      icon: Icons.memory,
+      onTap: () => onSelect(MonitorTab.cpu),
+    );
+    final memCard = _MetricCard(
+      tab: MonitorTab.memory,
+      selected: activeTab == MonitorTab.memory,
+      primaryValue: latest != null ? Formatters.pct(latest!.memPct) : '—',
+      subtitle: latest != null
+          ? '${Formatters.bytes(latest!.memUsedBytes)} / ${Formatters.bytes(latest!.memTotalBytes)}'
+          : '—',
+      icon: Icons.sd_storage_outlined,
+      onTap: () => onSelect(MonitorTab.memory),
+    );
+    final diskCard = _MetricCard(
+      tab: MonitorTab.disk,
+      selected: activeTab == MonitorTab.disk,
+      primaryValue:
+          latest != null ? Formatters.bps(latest!.totalDiskBps) : '—',
+      subtitle: latest != null
+          ? 'R ${Formatters.bps(latest!.diskReadBps)} · W ${Formatters.bps(latest!.diskWriteBps)}'
+          : '—',
+      icon: Icons.disc_full_outlined,
+      onTap: () => onSelect(MonitorTab.disk),
+    );
+    final netCard = _MetricCard(
+      tab: MonitorTab.network,
+      selected: activeTab == MonitorTab.network,
+      primaryValue:
+          latest != null ? Formatters.bps(latest!.totalNetBps) : '—',
+      subtitle: latest != null
+          ? '↓ ${Formatters.bps(latest!.netRxBps)} · ↑ ${Formatters.bps(latest!.netTxBps)}'
+          : '—',
+      icon: Icons.wifi_tethering,
+      onTap: () => onSelect(MonitorTab.network),
+    );
+    final gpuCard = _MetricCard(
+      tab: MonitorTab.gpu,
+      selected: activeTab == MonitorTab.gpu,
+      primaryValue:
+          latest?.gpuPct != null ? Formatters.pct(latest!.gpuPct!) : 'N/A',
+      subtitle: 'GPU utilization',
+      icon: Icons.developer_board,
+      onTap: () => onSelect(MonitorTab.gpu),
+    );
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth < 980) {
+          return Column(
+            children: [
+              Row(
+                children: [
+                  Expanded(child: cpuCard),
+                  const SizedBox(width: 10),
+                  Expanded(child: memCard),
+                  const SizedBox(width: 10),
+                  Expanded(child: diskCard),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(child: netCard),
+                  const SizedBox(width: 10),
+                  Expanded(child: gpuCard),
+                ],
+              ),
+            ],
+          );
+        }
+
+        return Row(
+          children: [
+            Expanded(child: cpuCard),
+            const SizedBox(width: 10),
+            Expanded(child: memCard),
+            const SizedBox(width: 10),
+            Expanded(child: diskCard),
+            const SizedBox(width: 10),
+            Expanded(child: netCard),
+            const SizedBox(width: 10),
+            Expanded(child: gpuCard),
+          ],
+        );
+      },
     );
   }
 }

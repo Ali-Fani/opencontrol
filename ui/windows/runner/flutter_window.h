@@ -43,6 +43,7 @@ class FlutterWindow : public Win32Window {
   void ShowTrayContextMenu(HWND hwnd);
 
   NOTIFYICONDATAW tray_data_{};
+  HWND child_hwnd_ = nullptr;
   bool tray_added_ = false;
   bool close_to_tray_ = true;
   bool minimize_to_tray_ = false;

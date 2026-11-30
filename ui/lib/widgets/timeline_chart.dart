@@ -483,6 +483,7 @@ class _TimelineChartState extends State<TimelineChart>
                               loadingApps: _loadingHoverApps,
                               hoverX: hoverOffset.dx,
                               totalWidth: width,
+                              totalHeight: widget.height,
                               accentColor: widget.accentColor,
                             ),
                         ],
@@ -607,6 +608,7 @@ class _HoverTooltip extends StatelessWidget {
     required this.loadingApps,
     required this.hoverX,
     required this.totalWidth,
+    required this.totalHeight,
     required this.accentColor,
   });
 
@@ -617,6 +619,7 @@ class _HoverTooltip extends StatelessWidget {
   final bool loadingApps;
   final double hoverX;
   final double totalWidth;
+  final double totalHeight;
   final Color accentColor;
 
   String _formatAppValue(AppAggregate app) {
@@ -632,7 +635,8 @@ class _HoverTooltip extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
-    const cardWidth = 286.0;
+    final cardWidth = math.min(286.0, math.max(160.0, totalWidth - 16.0));
+    final maxTooltipHeight = math.max(80.0, totalHeight - 20.0);
     final left = (hoverX + 14 > totalWidth - cardWidth - 10)
         ? hoverX - cardWidth - 14
         : hoverX + 14;
@@ -646,6 +650,7 @@ class _HoverTooltip extends StatelessWidget {
       child: IgnorePointer(
         child: Container(
           width: cardWidth,
+          constraints: BoxConstraints(maxHeight: maxTooltipHeight),
           padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
           decoration: BoxDecoration(
             color: theme.cardTheme.color ?? theme.colorScheme.surface,
@@ -662,10 +667,11 @@ class _HoverTooltip extends StatelessWidget {
               ),
             ],
           ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
+          child: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
               Row(
                 children: [
                   Expanded(
@@ -751,6 +757,7 @@ class _HoverTooltip extends StatelessWidget {
                 ),
               ],
             ],
+            ),
           ),
         ),
       ),
