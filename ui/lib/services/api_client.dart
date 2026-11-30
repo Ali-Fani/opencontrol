@@ -43,9 +43,13 @@ class OpenControlApiClient {
 
   String? reloadAuthToken() {
     try {
-      final localAppData = Platform.environment['LOCALAPPDATA'];
-      if (localAppData != null && localAppData.isNotEmpty) {
-        final f = File('$localAppData\\OpenControl\\auth.token');
+      final candidates = <String>[
+        if (Platform.environment['LOCALAPPDATA']?.isNotEmpty ?? false)
+          '${Platform.environment['LOCALAPPDATA']}\\OpenControl\\auth.token',
+        r'C:\ProgramData\OpenControl\auth.token',
+      ];
+      for (final path in candidates) {
+        final f = File(path);
         if (f.existsSync()) {
           final tok = f.readAsStringSync().trim();
           if (tok.isNotEmpty) {

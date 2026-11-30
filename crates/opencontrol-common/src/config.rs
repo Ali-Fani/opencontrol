@@ -43,15 +43,12 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    pub fn new(dev_mode: bool) -> Self {
-        let data_dir = if dev_mode {
-            std::env::var_os("LOCALAPPDATA")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("OpenControl")
-        } else {
-            PathBuf::from(r"C:\ProgramData\OpenControl")
-        };
+    pub fn new(_dev_mode: bool) -> Self {
+        let data_dir = std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .map(|p| p.join("OpenControl"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData\OpenControl"));
 
         Self {
             data_dir,
