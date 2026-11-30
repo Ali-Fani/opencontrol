@@ -1,0 +1,13 @@
+[package]
+name = "opencontrol-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+opencontrol-common = { path = "../opencontrol-common" }
+rusqlite = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }

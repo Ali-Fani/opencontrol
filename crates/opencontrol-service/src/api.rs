@@ -1,0 +1,776 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::Instant;
+
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{
+        Path, Query, Request, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::{StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use chrono::Utc;
+use opencontrol_collectors::IconCache;
+use opencontrol_common::{
+    AlertConfig, AppConfig, ControlActionResult, CpuPriority, EventType, HealthStatus,
+    LiveSnapshot, SecurityEvent, Severity, SortMetric, TelemetryConfig, TimelinePin, WsMessage,
+};
+use opencontrol_storage::Storage;
+use serde::Deserialize;
+use tokio::sync::{RwLock, broadcast};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub storage: Storage,
+    pub config: AppConfig,
+    pub started_at: Instant,
+    pub latest_snapshot: Arc<RwLock<Option<LiveSnapshot>>>,
+    pub ws_tx: broadcast::Sender<WsMessage>,
+    pub icon_cache: IconCache,
+    pub alert_config: Arc<RwLock<AlertConfig>>,
+    pub telemetry_enabled: Arc<AtomicBool>,
+    pub auth_token: Arc<String>,
+}
+
+pub fn router(state: AppState) -> Router {
+    let auth_state = state.clone();
+
+    Router::new()
+        .route("/api/v1/health", get(health))
+        .route("/api/v1/live", get(live))
+        .route("/api/v1/history/system", get(history_system))
+        .route("/api/v1/history/apps", get(history_apps))
+        .route("/api/v1/binaries", get(list_binaries))
+        .route("/api/v1/binaries/{id}", get(get_binary_detail))
+        .route("/api/v1/binaries/{id}/icon", get(get_binary_icon))
+        .route("/api/v1/events", get(query_events))
+        .route("/api/v1/pins", get(list_pins).post(create_pin))
+        .route("/api/v1/rules", get(list_rules))
+        .route("/api/v1/controls/kill", post(control_kill))
+        .route("/api/v1/controls/disable", post(control_disable))
+        .route("/api/v1/controls/network", post(control_network))
+        .route("/api/v1/controls/priority", post(control_priority))
+        .route(
+            "/api/v1/alerts/config",
+            get(get_alert_config).put(update_alert_config),
+        )
+        .route(
+            "/api/v1/telemetry/config",
+            get(get_telemetry_config).put(update_telemetry_config),
+        )
+        .route("/api/v1/ws", get(ws_handler))
+        .layer(middleware::from_fn_with_state(auth_state, require_auth))
+        .with_state(state)
+}
+
+async fn require_auth(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let header_token = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::trim);
+
+    let query_token = req
+        .uri()
+        .query()
+        .and_then(|q| extract_query_token(q));
+
+    let presented = header_token.or(query_token).unwrap_or("");
+    if constant_time_eq(presented.as_bytes(), state.auth_token.as_bytes()) {
+        Ok(next.run(req).await)
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+fn extract_query_token(query: &str) -> Option<&str> {
+    for pair in query.split('&') {
+        if let Some(val) = pair.strip_prefix("token=") {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+async fn health(State(state): State<AppState>) -> Result<Json<HealthStatus>, (StatusCode, String)> {
+    let storage = state.storage.clone();
+    let (sys_1s_rows, app_1s_rows, binary_count, event_count) =
+        tokio::task::spawn_blocking(move || storage.get_stats())
+            .await
+            .map_err(internal_err)?
+            .map_err(internal_err)?;
+
+    let active_modules = state
+        .config
+        .modules
+        .iter()
+        .filter(|m| m.enabled)
+        .map(|m| m.kind.clone())
+        .collect();
+
+    Ok(Json(HealthStatus {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        uptime_secs: state.started_at.elapsed().as_secs(),
+        data_dir: state.config.data_dir.display().to_string(),
+        sys_1s_rows,
+        app_1s_rows,
+        binary_count,
+        event_count,
+        active_modules,
+    }))
+}
+
+async fn live(State(state): State<AppState>) -> Result<Json<LiveSnapshot>, (StatusCode, String)> {
+    let guard = state.latest_snapshot.read().await;
+    match guard.as_ref() {
+        Some(snap) => Ok(Json(snap.clone())),
+        None => Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "collector warming up; no snapshot yet".to_string(),
+        )),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SystemHistoryParams {
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    max_points: Option<usize>,
+}
+
+async fn history_system(
+    State(state): State<AppState>,
+    Query(q): Query<SystemHistoryParams>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let now = Utc::now().timestamp_millis();
+    let to_ms = q.to_ms.unwrap_or(now);
+    let from_ms = q.from_ms.unwrap_or(to_ms - 3_600_000);
+    let max_points = q.max_points.unwrap_or(600).clamp(10, 5000);
+
+    let storage = state.storage.clone();
+    let samples = tokio::task::spawn_blocking(move || {
+        storage.query_system_history(from_ms, to_ms, max_points)
+    })
+    .await
+    .map_err(internal_err)?
+    .map_err(internal_err)?;
+
+    Ok(Json(samples))
+}
+
+#[derive(Debug, Deserialize)]
+struct TopAppsParams {
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    sort: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn history_apps(
+    State(state): State<AppState>,
+    Query(q): Query<TopAppsParams>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let now = Utc::now().timestamp_millis();
+    let to_ms = q.to_ms.unwrap_or(now);
+    let from_ms = q.from_ms.unwrap_or(to_ms - 3_600_000);
+    let sort_by = SortMetric::from_str(q.sort.as_deref().unwrap_or("cpu"));
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+
+    let storage = state.storage.clone();
+    let apps =
+        tokio::task::spawn_blocking(move || storage.query_top_apps(from_ms, to_ms, sort_by, limit))
+            .await
+            .map_err(internal_err)?
+            .map_err(internal_err)?;
+
+    Ok(Json(apps))
+}
+
+#[derive(Debug, Deserialize)]
+struct BinariesParams {
+    search: Option<String>,
+    unsigned_only: Option<bool>,
+    limit: Option<usize>,
+}
+
+async fn list_binaries(
+    State(state): State<AppState>,
+    Query(q): Query<BinariesParams>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let storage = state.storage.clone();
+    let search = q.search;
+    let unsigned_only = q.unsigned_only.unwrap_or(false);
+    let limit = q.limit.unwrap_or(200).clamp(1, 2000);
+
+    let binaries = tokio::task::spawn_blocking(move || {
+        storage.list_binaries(search.as_deref(), unsigned_only, limit)
+    })
+    .await
+    .map_err(internal_err)?
+    .map_err(internal_err)?;
+
+    Ok(Json(binaries))
+}
+
+async fn get_binary_detail(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let storage = state.storage.clone();
+    let detail = tokio::task::spawn_blocking(move || storage.get_binary_detail(id))
+        .await
+        .map_err(internal_err)?
+        .map_err(internal_err)?;
+
+    match detail {
+        Some(d) => Ok(Json(d)),
+        None => Err((StatusCode::NOT_FOUND, format!("binary {id} not found"))),
+    }
+}
+
+async fn get_binary_icon(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Response, (StatusCode, String)> {
+    let storage = state.storage.clone();
+    let icon_cache = state.icon_cache.clone();
+
+    let png_opt = tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, String> {
+        let detail = storage.get_binary_detail(id).map_err(|e| e.to_string())?;
+        let Some(detail) = detail else {
+            return Ok(None);
+        };
+        Ok(icon_cache.get_or_extract_png(&detail.binary.path))
+    })
+    .await
+    .map_err(internal_err)?
+    .map_err(internal_err)?;
+
+    match png_opt {
+        Some(bytes) => Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "image/png")
+            .header(header::CACHE_CONTROL, "public, max-age=86400")
+            .body(Body::from(bytes))
+            .unwrap()),
+        None => Err((StatusCode::NOT_FOUND, "icon not available".to_string())),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct EventsParams {
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    #[serde(rename = "type")]
+    event_type: Option<String>,
+    binary_id: Option<i64>,
+    limit: Option<usize>,
+}
+
+async fn query_events(
+    State(state): State<AppState>,
+    Query(q): Query<EventsParams>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let storage = state.storage.clone();
+    let parsed_type = q.event_type.as_deref().and_then(EventType::from_str);
+    let limit = q.limit.unwrap_or(200).clamp(1, 2000);
+
+    let events = tokio::task::spawn_blocking(move || {
+        storage.query_events(q.from_ms, q.to_ms, parsed_type, q.binary_id, limit)
+    })
+    .await
+    .map_err(internal_err)?
+    .map_err(internal_err)?;
+
+    Ok(Json(events))
+}
+
+#[derive(Debug, Deserialize)]
+struct PinsParams {
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+}
+
+async fn list_pins(
+    State(state): State<AppState>,
+    Query(q): Query<PinsParams>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let storage = state.storage.clone();
+    let pins = tokio::task::spawn_blocking(move || storage.list_pins(q.from_ms, q.to_ms))
+        .await
+        .map_err(internal_err)?
+        .map_err(internal_err)?;
+
+    Ok(Json(pins))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreatePinRequest {
+    ts_ms: Option<i64>,
+    label: String,
+    #[serde(default)]
+    note: String,
+}
+
+async fn create_pin(
+    State(state): State<AppState>,
+    Json(req): Json<CreatePinRequest>,
+) -> Result<(StatusCode, Json<TimelinePin>), (StatusCode, String)> {
+    let ts_ms = req.ts_ms.unwrap_or_else(|| Utc::now().timestamp_millis());
+    let label = req.label;
+    let note = req.note;
+
+    let storage = state.storage.clone();
+    let ws_tx = state.ws_tx.clone();
+
+    let pin = tokio::task::spawn_blocking(move || -> opencontrol_storage::Result<TimelinePin> {
+        let pin = storage.insert_pin(ts_ms, &label, &note)?;
+        let ev = SecurityEvent {
+            id: 0,
+            ts_ms,
+            event_type: EventType::TimelinePin,
+            binary_id: None,
+            pid: None,
+            parent_pid: None,
+            severity: Severity::Info,
+            summary: format!("Pinned moment: {}", pin.label),
+            details_json: serde_json::json!({ "pin_id": pin.id, "note": pin.note }).to_string(),
+        };
+        let ev_id = storage.insert_event(&ev)?;
+        let mut emitted = ev;
+        emitted.id = ev_id;
+        let _ = ws_tx.send(WsMessage::Event(emitted));
+        Ok(pin)
+    })
+    .await
+    .map_err(internal_err)?
+    .map_err(internal_err)?;
+
+    Ok((StatusCode::CREATED, Json(pin)))
+}
+
+async fn list_rules(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let storage = state.storage.clone();
+    let rules = tokio::task::spawn_blocking(move || storage.list_rules(true))
+        .await
+        .map_err(internal_err)?
+        .map_err(internal_err)?;
+    Ok(Json(rules))
+}
+
+#[derive(Debug, Deserialize)]
+struct KillRequest {
+    binary_id: Option<i64>,
+    pids: Option<Vec<u32>>,
+}
+
+async fn control_kill(
+    State(state): State<AppState>,
+    Json(req): Json<KillRequest>,
+) -> Result<Json<ControlActionResult>, (StatusCode, String)> {
+    let mut target_pids = req.pids.unwrap_or_default();
+    let mut binary_name = String::new();
+    if let Some(bin_id) = req.binary_id
+        && let Some(snap) = state.latest_snapshot.read().await.as_ref()
+    {
+        for p in &snap.processes {
+            if p.binary_id == bin_id {
+                target_pids.push(p.pid);
+                if binary_name.is_empty() {
+                    binary_name = p.name.clone();
+                }
+            }
+        }
+    }
+
+    let storage = state.storage.clone();
+    let ws_tx = state.ws_tx.clone();
+    let bin_id_opt = req.binary_id;
+
+    let res = tokio::task::spawn_blocking(move || {
+        let result = opencontrol_controls::kill_pids(&target_pids);
+        if result.ok && !result.affected_pids.is_empty() {
+            let label = if binary_name.is_empty() {
+                "process(es)".to_string()
+            } else {
+                binary_name
+            };
+            let ev = SecurityEvent {
+                id: 0,
+                ts_ms: Utc::now().timestamp_millis(),
+                event_type: EventType::AppKilled,
+                binary_id: bin_id_opt,
+                pid: result.affected_pids.first().copied(),
+                parent_pid: None,
+                severity: Severity::Notice,
+                summary: format!(
+                    "Killed {} ({} instance(s))",
+                    label,
+                    result.affected_pids.len()
+                ),
+                details_json: serde_json::json!({ "pids": result.affected_pids }).to_string(),
+            };
+            if let Ok(id) = storage.insert_event(&ev) {
+                let mut emitted = ev;
+                emitted.id = id;
+                let _ = ws_tx.send(WsMessage::Event(emitted));
+            }
+        }
+        result
+    })
+    .await
+    .map_err(internal_err)?;
+
+    Ok(Json(res))
+}
+
+#[derive(Debug, Deserialize)]
+struct DisableRequest {
+    binary_id: i64,
+    disabled: bool,
+}
+
+async fn control_disable(
+    State(state): State<AppState>,
+    Json(req): Json<DisableRequest>,
+) -> Result<Json<ControlActionResult>, (StatusCode, String)> {
+    let storage = state.storage.clone();
+    let detail = tokio::task::spawn_blocking(move || storage.get_binary_detail(req.binary_id))
+        .await
+        .map_err(internal_err)?
+        .map_err(internal_err)?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("binary {} not found", req.binary_id)))?;
+
+    let mut live_pids = Vec::new();
+    if req.disabled
+        && let Some(snap) = state.latest_snapshot.read().await.as_ref()
+    {
+        for p in &snap.processes {
+            if p.binary_id == req.binary_id {
+                live_pids.push(p.pid);
+            }
+        }
+    }
+
+    let storage = state.storage.clone();
+    let ws_tx = state.ws_tx.clone();
+    let bin = detail.binary;
+
+    let res = tokio::task::spawn_blocking(move || -> opencontrol_storage::Result<ControlActionResult> {
+        let mut killed = Vec::new();
+        if req.disabled {
+            storage.upsert_rule(
+                &bin.name,
+                Some(&bin.path),
+                bin.signer_cn.as_deref(),
+                "disable",
+                true,
+            )?;
+            if !live_pids.is_empty() {
+                let k = opencontrol_controls::kill_pids(&live_pids);
+                killed = k.affected_pids;
+            }
+        } else {
+            storage.delete_rule_by_path_and_kind(&bin.path, "disable")?;
+        }
+
+        let msg = if req.disabled {
+            if killed.is_empty() {
+                format!("Disabled {} (auto-blocked on launch)", bin.name)
+            } else {
+                format!(
+                    "Disabled {} and terminated {} running instance(s)",
+                    bin.name,
+                    killed.len()
+                )
+            }
+        } else {
+            format!("Re-enabled {}", bin.name)
+        };
+
+        let ev = SecurityEvent {
+            id: 0,
+            ts_ms: Utc::now().timestamp_millis(),
+            event_type: EventType::AppDisabled,
+            binary_id: Some(bin.id),
+            pid: killed.first().copied(),
+            parent_pid: None,
+            severity: Severity::Notice,
+            summary: msg.clone(),
+            details_json: serde_json::json!({ "disabled": req.disabled, "path": bin.path }).to_string(),
+        };
+        if let Ok(id) = storage.insert_event(&ev) {
+            let mut emitted = ev;
+            emitted.id = id;
+            let _ = ws_tx.send(WsMessage::Event(emitted));
+        }
+
+        Ok(ControlActionResult {
+            ok: true,
+            message: msg,
+            affected_pids: killed,
+            elevation_required: false,
+        })
+    })
+    .await
+    .map_err(internal_err)?
+    .map_err(internal_err)?;
+
+    Ok(Json(res))
+}
+
+#[derive(Debug, Deserialize)]
+struct NetworkRequest {
+    binary_id: i64,
+    blocked: bool,
+}
+
+async fn control_network(
+    State(state): State<AppState>,
+    Json(req): Json<NetworkRequest>,
+) -> Result<Json<ControlActionResult>, (StatusCode, String)> {
+    let storage = state.storage.clone();
+    let detail = tokio::task::spawn_blocking(move || storage.get_binary_detail(req.binary_id))
+        .await
+        .map_err(internal_err)?
+        .map_err(internal_err)?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("binary {} not found", req.binary_id)))?;
+
+    let storage = state.storage.clone();
+    let ws_tx = state.ws_tx.clone();
+    let bin = detail.binary;
+
+    let res = tokio::task::spawn_blocking(move || -> opencontrol_storage::Result<ControlActionResult> {
+        let result = opencontrol_controls::set_network_block(&bin.path, req.blocked);
+        if result.ok {
+            if req.blocked {
+                storage.upsert_rule(
+                    &bin.name,
+                    Some(&bin.path),
+                    bin.signer_cn.as_deref(),
+                    "block_network",
+                    true,
+                )?;
+            } else {
+                storage.delete_rule_by_path_and_kind(&bin.path, "block_network")?;
+            }
+
+            let ev = SecurityEvent {
+                id: 0,
+                ts_ms: Utc::now().timestamp_millis(),
+                event_type: EventType::NetworkBlocked,
+                binary_id: Some(bin.id),
+                pid: None,
+                parent_pid: None,
+                severity: Severity::Notice,
+                summary: result.message.clone(),
+                details_json: serde_json::json!({ "blocked": req.blocked, "path": bin.path }).to_string(),
+            };
+            if let Ok(id) = storage.insert_event(&ev) {
+                let mut emitted = ev;
+                emitted.id = id;
+                let _ = ws_tx.send(WsMessage::Event(emitted));
+            }
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(internal_err)?
+    .map_err(internal_err)?;
+
+    Ok(Json(res))
+}
+
+#[derive(Debug, Deserialize)]
+struct PriorityRequest {
+    binary_id: i64,
+    priority: String,
+}
+
+async fn control_priority(
+    State(state): State<AppState>,
+    Json(req): Json<PriorityRequest>,
+) -> Result<Json<ControlActionResult>, (StatusCode, String)> {
+    let priority = CpuPriority::from_str(&req.priority)
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, format!("invalid priority: {}", req.priority)))?;
+
+    let storage = state.storage.clone();
+    let detail = tokio::task::spawn_blocking(move || storage.get_binary_detail(req.binary_id))
+        .await
+        .map_err(internal_err)?
+        .map_err(internal_err)?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("binary {} not found", req.binary_id)))?;
+
+    let mut live_pids = Vec::new();
+    if let Some(snap) = state.latest_snapshot.read().await.as_ref() {
+        for p in &snap.processes {
+            if p.binary_id == req.binary_id {
+                live_pids.push(p.pid);
+            }
+        }
+    }
+
+    let storage = state.storage.clone();
+    let ws_tx = state.ws_tx.clone();
+    let bin = detail.binary;
+
+    let res = tokio::task::spawn_blocking(move || -> opencontrol_storage::Result<ControlActionResult> {
+        let result = opencontrol_controls::set_pids_priority(&live_pids, priority);
+        if priority == CpuPriority::Normal {
+            storage.delete_rule_by_path_and_kind(&bin.path, "priority:")?;
+        } else {
+            storage.upsert_rule(
+                &bin.name,
+                Some(&bin.path),
+                bin.signer_cn.as_deref(),
+                &format!("priority:{}", priority.as_str()),
+                true,
+            )?;
+        }
+
+        let ev = SecurityEvent {
+            id: 0,
+            ts_ms: Utc::now().timestamp_millis(),
+            event_type: EventType::PriorityChanged,
+            binary_id: Some(bin.id),
+            pid: result.affected_pids.first().copied(),
+            parent_pid: None,
+            severity: Severity::Info,
+            summary: format!("CPU priority set to {} for {}", priority.as_str(), bin.name),
+            details_json: serde_json::json!({ "priority": priority.as_str(), "path": bin.path }).to_string(),
+        };
+        if let Ok(id) = storage.insert_event(&ev) {
+            let mut emitted = ev;
+            emitted.id = id;
+            let _ = ws_tx.send(WsMessage::Event(emitted));
+        }
+
+        Ok(result)
+    })
+    .await
+    .map_err(internal_err)?
+    .map_err(internal_err)?;
+
+    Ok(Json(res))
+}
+
+async fn get_alert_config(State(state): State<AppState>) -> Json<AlertConfig> {
+    let guard = state.alert_config.read().await;
+    Json(guard.clone())
+}
+
+async fn update_alert_config(
+    State(state): State<AppState>,
+    Json(new_cfg): Json<AlertConfig>,
+) -> Result<Json<AlertConfig>, (StatusCode, String)> {
+    let alerts_path = state.config.data_dir.join("alerts.json");
+    let serialized = serde_json::to_string_pretty(&new_cfg).map_err(internal_err)?;
+    tokio::task::spawn_blocking(move || std::fs::write(alerts_path, serialized))
+        .await
+        .map_err(internal_err)?
+        .map_err(internal_err)?;
+
+    *state.alert_config.write().await = new_cfg.clone();
+    Ok(Json(new_cfg))
+}
+
+async fn get_telemetry_config(State(state): State<AppState>) -> Json<TelemetryConfig> {
+    Json(TelemetryConfig {
+        enabled: state.telemetry_enabled.load(Ordering::Relaxed),
+    })
+}
+
+async fn update_telemetry_config(
+    State(state): State<AppState>,
+    Json(new_cfg): Json<TelemetryConfig>,
+) -> Result<Json<TelemetryConfig>, (StatusCode, String)> {
+    let path = state.config.data_dir.join("telemetry.json");
+    let serialized = serde_json::to_string_pretty(&new_cfg).map_err(internal_err)?;
+    tokio::task::spawn_blocking(move || std::fs::write(path, serialized))
+        .await
+        .map_err(internal_err)?
+        .map_err(internal_err)?;
+
+    state
+        .telemetry_enabled
+        .store(new_cfg.enabled, Ordering::Relaxed);
+    Ok(Json(new_cfg))
+}
+
+async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
+    ws.on_upgrade(|socket| handle_ws(socket, state))
+}
+
+async fn handle_ws(mut socket: WebSocket, state: AppState) {
+    if let Some(snap) = state.latest_snapshot.read().await.as_ref()
+        && let Ok(text) = serde_json::to_string(&WsMessage::Snapshot(snap.clone()))
+        && socket.send(Message::Text(text.into())).await.is_err()
+    {
+        return;
+    }
+
+    let mut rx = state.ws_tx.subscribe();
+    loop {
+        match rx.recv().await {
+            Ok(msg) => {
+                if let Ok(text) = serde_json::to_string(&msg)
+                    && socket.send(Message::Text(text.into())).await.is_err()
+                {
+                    break;
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => break,
+        }
+    }
+}
+
+fn internal_err<E: std::fmt::Display>(err: E) -> (StatusCode, String) {
+    let msg = err.to_string();
+    sentry::capture_message(&msg, sentry::Level::Error);
+    (StatusCode::INTERNAL_SERVER_ERROR, msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{constant_time_eq, extract_query_token};
+
+    #[test]
+    fn constant_time_eq_checks_exact_match() {
+        assert!(constant_time_eq(b"abc123", b"abc123"));
+        assert!(!constant_time_eq(b"abc123", b"abc124"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
+        assert!(!constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn extract_query_token_finds_token_param() {
+        assert_eq!(extract_query_token("foo=1&token=secret99&bar=2"), Some("secret99"));
+        assert_eq!(extract_query_token("foo=1"), None);
+    }
+}

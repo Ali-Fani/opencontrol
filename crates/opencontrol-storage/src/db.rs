@@ -1,0 +1,190 @@
+use std::path::Path;
+
+use rusqlite::Connection;
+
+use crate::Result;
+
+fn open_wal_connection(path: &Path) -> Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA busy_timeout=5000;",
+    )?;
+    Ok(conn)
+}
+
+pub fn open_metadata_db(path: &Path) -> Result<Connection> {
+    let conn = open_wal_connection(path)?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS binaries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            path TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            sha256 TEXT,
+            file_size INTEGER,
+            company TEXT,
+            description TEXT,
+            file_version TEXT,
+            signer_cn TEXT,
+            is_signed INTEGER NOT NULL DEFAULT 0,
+            first_seen_ms INTEGER NOT NULL,
+            last_seen_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_binaries_name ON binaries(name);
+        CREATE INDEX IF NOT EXISTS idx_binaries_is_signed ON binaries(is_signed);
+        CREATE INDEX IF NOT EXISTS idx_binaries_last_seen ON binaries(last_seen_ms);
+
+        CREATE TABLE IF NOT EXISTS publishers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            signer_cn TEXT NOT NULL UNIQUE,
+            trust_status TEXT NOT NULL DEFAULT 'unknown',
+            first_seen_ms INTEGER NOT NULL,
+            last_seen_ms INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS rules (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            binary_path TEXT,
+            signer_cn TEXT,
+            action TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_rules_enabled ON rules(enabled);
+
+        CREATE TABLE IF NOT EXISTS timeline_pins (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts_ms INTEGER NOT NULL,
+            label TEXT NOT NULL,
+            note TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_timeline_pins_ts ON timeline_pins(ts_ms);",
+    )?;
+    Ok(conn)
+}
+
+pub fn open_metrics_db(path: &Path) -> Result<Connection> {
+    let conn = open_wal_connection(path)?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sys_metrics_1s (
+            ts_ms INTEGER PRIMARY KEY,
+            cpu_pct REAL NOT NULL,
+            mem_used_bytes INTEGER NOT NULL,
+            mem_total_bytes INTEGER NOT NULL,
+            disk_read_bps INTEGER NOT NULL,
+            disk_write_bps INTEGER NOT NULL,
+            net_rx_bps INTEGER NOT NULL,
+            net_tx_bps INTEGER NOT NULL,
+            gpu_pct REAL,
+            temp_cpu_c REAL,
+            temp_gpu_c REAL,
+            process_count INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_sys_metrics_1s_ts ON sys_metrics_1s(ts_ms);
+
+        CREATE TABLE IF NOT EXISTS sys_metrics_10s (
+            ts_ms INTEGER PRIMARY KEY,
+            cpu_pct REAL NOT NULL,
+            mem_used_bytes INTEGER NOT NULL,
+            mem_total_bytes INTEGER NOT NULL,
+            disk_read_bps INTEGER NOT NULL,
+            disk_write_bps INTEGER NOT NULL,
+            net_rx_bps INTEGER NOT NULL,
+            net_tx_bps INTEGER NOT NULL,
+            gpu_pct REAL,
+            temp_cpu_c REAL,
+            temp_gpu_c REAL,
+            process_count INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_sys_metrics_10s_ts ON sys_metrics_10s(ts_ms);
+
+        CREATE TABLE IF NOT EXISTS sys_metrics_1m (
+            ts_ms INTEGER PRIMARY KEY,
+            cpu_pct REAL NOT NULL,
+            mem_used_bytes INTEGER NOT NULL,
+            mem_total_bytes INTEGER NOT NULL,
+            disk_read_bps INTEGER NOT NULL,
+            disk_write_bps INTEGER NOT NULL,
+            net_rx_bps INTEGER NOT NULL,
+            net_tx_bps INTEGER NOT NULL,
+            gpu_pct REAL,
+            temp_cpu_c REAL,
+            temp_gpu_c REAL,
+            process_count INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_sys_metrics_1m_ts ON sys_metrics_1m(ts_ms);
+
+        CREATE TABLE IF NOT EXISTS app_metrics_1s (
+            ts_ms INTEGER NOT NULL,
+            binary_id INTEGER NOT NULL,
+            cpu_pct REAL NOT NULL,
+            mem_bytes INTEGER NOT NULL,
+            disk_read_bps INTEGER NOT NULL,
+            disk_write_bps INTEGER NOT NULL,
+            net_rx_bps INTEGER NOT NULL,
+            net_tx_bps INTEGER NOT NULL,
+            gpu_pct REAL,
+            instance_count INTEGER NOT NULL,
+            PRIMARY KEY (ts_ms, binary_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_app_metrics_1s_ts ON app_metrics_1s(ts_ms);
+        CREATE INDEX IF NOT EXISTS idx_app_metrics_1s_bin_ts ON app_metrics_1s(binary_id, ts_ms);
+
+        CREATE TABLE IF NOT EXISTS app_metrics_10s (
+            ts_ms INTEGER NOT NULL,
+            binary_id INTEGER NOT NULL,
+            cpu_pct REAL NOT NULL,
+            mem_bytes INTEGER NOT NULL,
+            disk_read_bps INTEGER NOT NULL,
+            disk_write_bps INTEGER NOT NULL,
+            net_rx_bps INTEGER NOT NULL,
+            net_tx_bps INTEGER NOT NULL,
+            gpu_pct REAL,
+            instance_count INTEGER NOT NULL,
+            PRIMARY KEY (ts_ms, binary_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_app_metrics_10s_ts ON app_metrics_10s(ts_ms);
+        CREATE INDEX IF NOT EXISTS idx_app_metrics_10s_bin_ts ON app_metrics_10s(binary_id, ts_ms);
+
+        CREATE TABLE IF NOT EXISTS app_metrics_1m (
+            ts_ms INTEGER NOT NULL,
+            binary_id INTEGER NOT NULL,
+            cpu_pct REAL NOT NULL,
+            mem_bytes INTEGER NOT NULL,
+            disk_read_bps INTEGER NOT NULL,
+            disk_write_bps INTEGER NOT NULL,
+            net_rx_bps INTEGER NOT NULL,
+            net_tx_bps INTEGER NOT NULL,
+            gpu_pct REAL,
+            instance_count INTEGER NOT NULL,
+            PRIMARY KEY (ts_ms, binary_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_app_metrics_1m_ts ON app_metrics_1m(ts_ms);
+        CREATE INDEX IF NOT EXISTS idx_app_metrics_1m_bin_ts ON app_metrics_1m(binary_id, ts_ms);",
+    )?;
+    Ok(conn)
+}
+
+pub fn open_events_db(path: &Path) -> Result<Connection> {
+    let conn = open_wal_connection(path)?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS security_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts_ms INTEGER NOT NULL,
+            event_type TEXT NOT NULL,
+            binary_id INTEGER,
+            pid INTEGER,
+            parent_pid INTEGER,
+            severity TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            details_json TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_security_events_ts ON security_events(ts_ms);
+        CREATE INDEX IF NOT EXISTS idx_security_events_type ON security_events(event_type);
+        CREATE INDEX IF NOT EXISTS idx_security_events_binary ON security_events(binary_id);",
+    )?;
+    Ok(conn)
+}

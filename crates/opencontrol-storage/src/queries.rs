@@ -1,0 +1,1049 @@
+use std::collections::HashMap;
+
+use chrono::Utc;
+use opencontrol_common::config::RetentionConfig;
+use opencontrol_common::models::{
+    AppAggregate, AppMetricSample, AppRule, BinaryDetail, BinaryInfo, BinaryUpsertOutcome,
+    EventType, SecurityEvent, Severity, SortMetric, SystemSample, TimelinePin,
+};
+use rusqlite::{Connection, OptionalExtension, Row, params, types::Value};
+
+use crate::{Result, Storage};
+
+const ONE_HOUR_MS: i64 = 3_600_000;
+const ONE_DAY_MS: i64 = 86_400_000;
+
+fn row_to_binary_info(row: &Row<'_>) -> rusqlite::Result<BinaryInfo> {
+    let file_size: Option<i64> = row.get(4)?;
+    let is_signed: i64 = row.get(9)?;
+    Ok(BinaryInfo {
+        id: row.get(0)?,
+        path: row.get(1)?,
+        name: row.get(2)?,
+        sha256: row.get(3)?,
+        file_size: file_size.map(|v| v.max(0) as u64),
+        company: row.get(5)?,
+        description: row.get(6)?,
+        file_version: row.get(7)?,
+        signer_cn: row.get(8)?,
+        is_signed: is_signed != 0,
+        first_seen_ms: row.get(10)?,
+        last_seen_ms: row.get(11)?,
+    })
+}
+
+fn row_to_system_sample(row: &Row<'_>) -> rusqlite::Result<SystemSample> {
+    let cpu_pct: f64 = row.get(1)?;
+    let mem_used: i64 = row.get(2)?;
+    let mem_total: i64 = row.get(3)?;
+    let disk_read: i64 = row.get(4)?;
+    let disk_write: i64 = row.get(5)?;
+    let net_rx: i64 = row.get(6)?;
+    let net_tx: i64 = row.get(7)?;
+    let gpu_pct: Option<f64> = row.get(8)?;
+    let temp_cpu_c: Option<f64> = row.get(9)?;
+    let temp_gpu_c: Option<f64> = row.get(10)?;
+    let process_count: i64 = row.get(11)?;
+
+    Ok(SystemSample {
+        ts_ms: row.get(0)?,
+        cpu_pct: cpu_pct as f32,
+        mem_used_bytes: mem_used.max(0) as u64,
+        mem_total_bytes: mem_total.max(0) as u64,
+        disk_read_bps: disk_read.max(0) as u64,
+        disk_write_bps: disk_write.max(0) as u64,
+        net_rx_bps: net_rx.max(0) as u64,
+        net_tx_bps: net_tx.max(0) as u64,
+        gpu_pct: gpu_pct.map(|v| v as f32),
+        temp_cpu_c: temp_cpu_c.map(|v| v as f32),
+        temp_gpu_c: temp_gpu_c.map(|v| v as f32),
+        process_count: process_count.clamp(0, u32::MAX as i64) as u32,
+    })
+}
+
+fn row_to_app_sample(row: &Row<'_>) -> rusqlite::Result<AppMetricSample> {
+    let cpu_pct: f64 = row.get(2)?;
+    let mem_bytes: i64 = row.get(3)?;
+    let disk_read: i64 = row.get(4)?;
+    let disk_write: i64 = row.get(5)?;
+    let net_rx: i64 = row.get(6)?;
+    let net_tx: i64 = row.get(7)?;
+    let gpu_pct: Option<f64> = row.get(8)?;
+    let instance_count: i64 = row.get(9)?;
+
+    Ok(AppMetricSample {
+        ts_ms: row.get(0)?,
+        binary_id: row.get(1)?,
+        cpu_pct: cpu_pct as f32,
+        mem_bytes: mem_bytes.max(0) as u64,
+        disk_read_bps: disk_read.max(0) as u64,
+        disk_write_bps: disk_write.max(0) as u64,
+        net_rx_bps: net_rx.max(0) as u64,
+        net_tx_bps: net_tx.max(0) as u64,
+        gpu_pct: gpu_pct.map(|v| v as f32),
+        instance_count: instance_count.clamp(0, u32::MAX as i64) as u32,
+    })
+}
+
+fn row_to_security_event(row: &Row<'_>) -> rusqlite::Result<SecurityEvent> {
+    let event_type_str: String = row.get(2)?;
+    let pid: Option<i64> = row.get(4)?;
+    let parent_pid: Option<i64> = row.get(5)?;
+    let severity_str: String = row.get(6)?;
+
+    Ok(SecurityEvent {
+        id: row.get(0)?,
+        ts_ms: row.get(1)?,
+        event_type: EventType::from_str(&event_type_str).unwrap_or(EventType::ProcessStart),
+        binary_id: row.get(3)?,
+        pid: pid.map(|v| v.clamp(0, u32::MAX as i64) as u32),
+        parent_pid: parent_pid.map(|v| v.clamp(0, u32::MAX as i64) as u32),
+        severity: Severity::from_str(&severity_str),
+        summary: row.get(7)?,
+        details_json: row.get(8)?,
+    })
+}
+
+fn select_sys_table(span_ms: i64) -> &'static str {
+    if span_ms <= ONE_HOUR_MS {
+        "sys_metrics_1s"
+    } else if span_ms <= 24 * ONE_HOUR_MS {
+        "sys_metrics_10s"
+    } else {
+        "sys_metrics_1m"
+    }
+}
+
+fn select_app_table(span_ms: i64) -> (&'static str, i64) {
+    if span_ms <= ONE_HOUR_MS {
+        ("app_metrics_1s", 1)
+    } else if span_ms <= 24 * ONE_HOUR_MS {
+        ("app_metrics_10s", 10)
+    } else {
+        ("app_metrics_1m", 60)
+    }
+}
+
+fn query_sys_table(
+    conn: &Connection,
+    table: &str,
+    from_ms: i64,
+    to_ms: i64,
+) -> Result<Vec<SystemSample>> {
+    let sql = format!(
+        "SELECT ts_ms, cpu_pct, mem_used_bytes, mem_total_bytes,
+                disk_read_bps, disk_write_bps, net_rx_bps, net_tx_bps,
+                gpu_pct, temp_cpu_c, temp_gpu_c, process_count
+         FROM {table}
+         WHERE ts_ms >= ?1 AND ts_ms <= ?2
+         ORDER BY ts_ms ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![from_ms, to_ms], row_to_system_sample)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+fn downsample_samples(samples: Vec<SystemSample>, max_points: usize) -> Vec<SystemSample> {
+    if max_points == 0 || samples.len() <= max_points {
+        return samples;
+    }
+    if max_points == 1 {
+        return vec![samples.into_iter().last().unwrap()];
+    }
+    let len = samples.len();
+    let mut result = Vec::with_capacity(max_points);
+    for i in 0..max_points {
+        let idx = i * (len - 1) / (max_points - 1);
+        result.push(samples[idx].clone());
+    }
+    result
+}
+
+struct RawAppAggregate {
+    binary_id: i64,
+    avg_cpu_pct: f32,
+    max_cpu_pct: f32,
+    avg_mem_bytes: u64,
+    max_mem_bytes: u64,
+    total_disk_read_bytes: u64,
+    total_disk_write_bytes: u64,
+    total_net_rx_bytes: u64,
+    total_net_tx_bytes: u64,
+    max_instance_count: u32,
+}
+
+fn query_app_aggregates(
+    conn: &Connection,
+    table: &str,
+    interval_secs: i64,
+    from_ms: i64,
+    to_ms: i64,
+    sort_by: SortMetric,
+    limit: usize,
+) -> Result<Vec<RawAppAggregate>> {
+    let order_expr = match sort_by {
+        SortMetric::Cpu => "avg_cpu DESC",
+        SortMetric::Mem => "avg_mem DESC",
+        SortMetric::Disk => "(total_disk_read + total_disk_write) DESC",
+        SortMetric::Net => "(total_net_rx + total_net_tx) DESC",
+    };
+
+    let sql = format!(
+        "SELECT binary_id,
+                AVG(cpu_pct) AS avg_cpu,
+                MAX(cpu_pct) AS max_cpu,
+                CAST(AVG(mem_bytes) AS INTEGER) AS avg_mem,
+                MAX(mem_bytes) AS max_mem,
+                COALESCE(SUM(disk_read_bps), 0) * ?3 AS total_disk_read,
+                COALESCE(SUM(disk_write_bps), 0) * ?3 AS total_disk_write,
+                COALESCE(SUM(net_rx_bps), 0) * ?3 AS total_net_rx,
+                COALESCE(SUM(net_tx_bps), 0) * ?3 AS total_net_tx,
+                MAX(instance_count) AS max_inst
+         FROM {table}
+         WHERE ts_ms >= ?1 AND ts_ms <= ?2
+         GROUP BY binary_id
+         ORDER BY {order_expr}
+         LIMIT ?4"
+    );
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(
+        params![from_ms, to_ms, interval_secs, limit as i64],
+        |row| {
+            let avg_cpu: f64 = row.get(1)?;
+            let max_cpu: f64 = row.get(2)?;
+            let avg_mem: i64 = row.get(3)?;
+            let max_mem: i64 = row.get(4)?;
+            let disk_r: i64 = row.get(5)?;
+            let disk_w: i64 = row.get(6)?;
+            let net_r: i64 = row.get(7)?;
+            let net_t: i64 = row.get(8)?;
+            let max_inst: i64 = row.get(9)?;
+            Ok(RawAppAggregate {
+                binary_id: row.get(0)?,
+                avg_cpu_pct: avg_cpu as f32,
+                max_cpu_pct: max_cpu as f32,
+                avg_mem_bytes: avg_mem.max(0) as u64,
+                max_mem_bytes: max_mem.max(0) as u64,
+                total_disk_read_bytes: disk_r.max(0) as u64,
+                total_disk_write_bytes: disk_w.max(0) as u64,
+                total_net_rx_bytes: net_r.max(0) as u64,
+                total_net_tx_bytes: net_t.max(0) as u64,
+                max_instance_count: max_inst.clamp(0, u32::MAX as i64) as u32,
+            })
+        },
+    )?;
+
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+impl Storage {
+    /// Insert or update a binary record by path, detecting `FirstSeen`, `HashChanged`, or `Existing`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_binary(
+        &self,
+        path: &str,
+        name: &str,
+        sha256: Option<&str>,
+        file_size: Option<u64>,
+        company: Option<&str>,
+        description: Option<&str>,
+        file_version: Option<&str>,
+        signer_cn: Option<&str>,
+        is_signed: bool,
+        ts_ms: i64,
+    ) -> Result<(i64, BinaryUpsertOutcome)> {
+        let conn = self.lock_metadata()?;
+
+        let existing: Option<(i64, Option<String>)> = conn
+            .query_row(
+                "SELECT id, sha256 FROM binaries WHERE path = ?1",
+                params![path],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        let file_size_i64 = file_size.map(|v| v as i64);
+        let is_signed_i64 = i64::from(is_signed);
+
+        if let Some(cn) = signer_cn {
+            conn.execute(
+                "INSERT INTO publishers (signer_cn, trust_status, first_seen_ms, last_seen_ms)
+                 VALUES (?1, 'unknown', ?2, ?2)
+                 ON CONFLICT(signer_cn) DO UPDATE SET last_seen_ms = MAX(last_seen_ms, excluded.last_seen_ms)",
+                params![cn, ts_ms],
+            )?;
+        }
+
+        match existing {
+            None => {
+                conn.execute(
+                    "INSERT INTO binaries (
+                        path, name, sha256, file_size, company, description,
+                        file_version, signer_cn, is_signed, first_seen_ms, last_seen_ms
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+                    params![
+                        path,
+                        name,
+                        sha256,
+                        file_size_i64,
+                        company,
+                        description,
+                        file_version,
+                        signer_cn,
+                        is_signed_i64,
+                        ts_ms,
+                    ],
+                )?;
+                let id = conn.last_insert_rowid();
+                Ok((id, BinaryUpsertOutcome::FirstSeen))
+            }
+            Some((id, existing_sha256)) => {
+                let outcome = match (existing_sha256.as_deref(), sha256) {
+                    (Some(old), Some(new)) if old != new => BinaryUpsertOutcome::HashChanged,
+                    _ => BinaryUpsertOutcome::Existing,
+                };
+
+                conn.execute(
+                    "UPDATE binaries
+                     SET name = ?2,
+                         sha256 = COALESCE(?3, sha256),
+                         file_size = COALESCE(?4, file_size),
+                         company = COALESCE(?5, company),
+                         description = COALESCE(?6, description),
+                         file_version = COALESCE(?7, file_version),
+                         signer_cn = COALESCE(?8, signer_cn),
+                         is_signed = ?9,
+                         last_seen_ms = MAX(last_seen_ms, ?10)
+                     WHERE id = ?1",
+                    params![
+                        id,
+                        name,
+                        sha256,
+                        file_size_i64,
+                        company,
+                        description,
+                        file_version,
+                        signer_cn,
+                        is_signed_i64,
+                        ts_ms,
+                    ],
+                )?;
+                Ok((id, outcome))
+            }
+        }
+    }
+
+    /// Insert a single 1s system metric sample.
+    pub fn insert_system_sample(&self, sample: &SystemSample) -> Result<()> {
+        let conn = self.lock_metrics()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO sys_metrics_1s (
+                ts_ms, cpu_pct, mem_used_bytes, mem_total_bytes,
+                disk_read_bps, disk_write_bps, net_rx_bps, net_tx_bps,
+                gpu_pct, temp_cpu_c, temp_gpu_c, process_count
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                sample.ts_ms,
+                sample.cpu_pct as f64,
+                sample.mem_used_bytes as i64,
+                sample.mem_total_bytes as i64,
+                sample.disk_read_bps as i64,
+                sample.disk_write_bps as i64,
+                sample.net_rx_bps as i64,
+                sample.net_tx_bps as i64,
+                sample.gpu_pct.map(|v| v as f64),
+                sample.temp_cpu_c.map(|v| v as f64),
+                sample.temp_gpu_c.map(|v| v as f64),
+                sample.process_count as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Insert a batch of 1s per-app metric samples in a single transaction.
+    pub fn insert_app_samples(&self, samples: &[AppMetricSample]) -> Result<()> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_metrics()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO app_metrics_1s (
+                    ts_ms, binary_id, cpu_pct, mem_bytes,
+                    disk_read_bps, disk_write_bps, net_rx_bps, net_tx_bps,
+                    gpu_pct, instance_count
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            for s in samples {
+                stmt.execute(params![
+                    s.ts_ms,
+                    s.binary_id,
+                    s.cpu_pct as f64,
+                    s.mem_bytes as i64,
+                    s.disk_read_bps as i64,
+                    s.disk_write_bps as i64,
+                    s.net_rx_bps as i64,
+                    s.net_tx_bps as i64,
+                    s.gpu_pct.map(|v| v as f64),
+                    s.instance_count as i64,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Insert a security event and return its assigned row ID.
+    pub fn insert_event(&self, event: &SecurityEvent) -> Result<i64> {
+        let conn = self.lock_events()?;
+        conn.execute(
+            "INSERT INTO security_events (
+                ts_ms, event_type, binary_id, pid, parent_pid,
+                severity, summary, details_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                event.ts_ms,
+                event.event_type.as_str(),
+                event.binary_id,
+                event.pid.map(|v| v as i64),
+                event.parent_pid.map(|v| v as i64),
+                event.severity.as_str(),
+                event.summary,
+                event.details_json,
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Query system metric history over `[from_ms, to_ms]`, auto-selecting `1s`, `10s`, or `1m`
+    /// rollup tables based on span and falling back to `1s` if the rollup table is empty.
+    pub fn query_system_history(
+        &self,
+        from_ms: i64,
+        to_ms: i64,
+        max_points: usize,
+    ) -> Result<Vec<SystemSample>> {
+        let conn = self.lock_metrics()?;
+        let span_ms = (to_ms - from_ms).max(0);
+        let preferred = select_sys_table(span_ms);
+
+        let mut samples = query_sys_table(&conn, preferred, from_ms, to_ms)?;
+        if samples.is_empty() && preferred != "sys_metrics_1s" {
+            samples = query_sys_table(&conn, "sys_metrics_1s", from_ms, to_ms)?;
+        }
+
+        Ok(downsample_samples(samples, max_points))
+    }
+
+    /// Aggregate top applications over `[from_ms, to_ms]` and join binary metadata.
+    pub fn query_top_apps(
+        &self,
+        from_ms: i64,
+        to_ms: i64,
+        sort_by: SortMetric,
+        limit: usize,
+    ) -> Result<Vec<AppAggregate>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let span_ms = (to_ms - from_ms).max(0);
+        let (preferred_table, interval_secs) = select_app_table(span_ms);
+
+        let raw_aggs = {
+            let conn = self.lock_metrics()?;
+            let mut aggs = query_app_aggregates(
+                &conn,
+                preferred_table,
+                interval_secs,
+                from_ms,
+                to_ms,
+                sort_by,
+                limit,
+            )?;
+            if aggs.is_empty() && preferred_table != "app_metrics_1s" {
+                aggs = query_app_aggregates(
+                    &conn,
+                    "app_metrics_1s",
+                    1,
+                    from_ms,
+                    to_ms,
+                    sort_by,
+                    limit,
+                )?;
+            }
+            aggs
+        };
+
+        if raw_aggs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let meta_map = {
+            let conn = self.lock_metadata()?;
+            let placeholders: Vec<String> = (1..=raw_aggs.len()).map(|i| format!("?{i}")).collect();
+            let sql = format!(
+                "SELECT id, path, name, sha256, file_size, company, description,
+                        file_version, signer_cn, is_signed, first_seen_ms, last_seen_ms
+                 FROM binaries
+                 WHERE id IN ({})",
+                placeholders.join(", ")
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let params_vec: Vec<Value> = raw_aggs
+                .iter()
+                .map(|a| Value::Integer(a.binary_id))
+                .collect();
+            let rows = stmt.query_map(rusqlite::params_from_iter(params_vec), row_to_binary_info)?;
+            let mut map = HashMap::with_capacity(raw_aggs.len());
+            for r in rows {
+                let info = r?;
+                map.insert(info.id, info);
+            }
+            map
+        };
+
+        let result = raw_aggs
+            .into_iter()
+            .map(|agg| {
+                if let Some(info) = meta_map.get(&agg.binary_id) {
+                    AppAggregate {
+                        binary_id: agg.binary_id,
+                        name: info.name.clone(),
+                        path: info.path.clone(),
+                        company: info.company.clone(),
+                        signer_cn: info.signer_cn.clone(),
+                        is_signed: info.is_signed,
+                        avg_cpu_pct: agg.avg_cpu_pct,
+                        max_cpu_pct: agg.max_cpu_pct,
+                        avg_mem_bytes: agg.avg_mem_bytes,
+                        max_mem_bytes: agg.max_mem_bytes,
+                        total_disk_read_bytes: agg.total_disk_read_bytes,
+                        total_disk_write_bytes: agg.total_disk_write_bytes,
+                        total_net_rx_bytes: agg.total_net_rx_bytes,
+                        total_net_tx_bytes: agg.total_net_tx_bytes,
+                        max_instance_count: agg.max_instance_count,
+                    }
+                } else {
+                    AppAggregate {
+                        binary_id: agg.binary_id,
+                        name: format!("binary_{}", agg.binary_id),
+                        path: String::new(),
+                        company: None,
+                        signer_cn: None,
+                        is_signed: false,
+                        avg_cpu_pct: agg.avg_cpu_pct,
+                        max_cpu_pct: agg.max_cpu_pct,
+                        avg_mem_bytes: agg.avg_mem_bytes,
+                        max_mem_bytes: agg.max_mem_bytes,
+                        total_disk_read_bytes: agg.total_disk_read_bytes,
+                        total_disk_write_bytes: agg.total_disk_write_bytes,
+                        total_net_rx_bytes: agg.total_net_rx_bytes,
+                        total_net_tx_bytes: agg.total_net_tx_bytes,
+                        max_instance_count: agg.max_instance_count,
+                    }
+                }
+            })
+            .collect();
+
+        Ok(result)
+    }
+
+    /// List known binaries with optional substring search and unsigned-only filter.
+    pub fn list_binaries(
+        &self,
+        search: Option<&str>,
+        unsigned_only: bool,
+        limit: usize,
+    ) -> Result<Vec<BinaryInfo>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let conn = self.lock_metadata()?;
+        let mut conditions = Vec::new();
+        let mut bind_values: Vec<Value> = Vec::new();
+
+        if unsigned_only {
+            conditions.push("is_signed = 0".to_string());
+        }
+
+        if let Some(q) = search.map(str::trim).filter(|s| !s.is_empty()) {
+            let idx = bind_values.len() + 1;
+            conditions.push(format!(
+                "(name LIKE ?{idx} OR path LIKE ?{idx} OR COALESCE(company, '') LIKE ?{idx} OR COALESCE(signer_cn, '') LIKE ?{idx})"
+            ));
+            bind_values.push(Value::Text(format!("%{q}%")));
+        }
+
+        let where_clause = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conditions.join(" AND "))
+        };
+
+        let limit_idx = bind_values.len() + 1;
+        bind_values.push(Value::Integer(limit as i64));
+
+        let sql = format!(
+            "SELECT id, path, name, sha256, file_size, company, description,
+                    file_version, signer_cn, is_signed, first_seen_ms, last_seen_ms
+             FROM binaries
+             {where_clause}
+             ORDER BY last_seen_ms DESC, id DESC
+             LIMIT ?{limit_idx}"
+        );
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind_values), row_to_binary_info)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Fetch full details for a binary, including recent security events and 1s metrics.
+    pub fn get_binary_detail(&self, binary_id: i64) -> Result<Option<BinaryDetail>> {
+        let binary = {
+            let conn = self.lock_metadata()?;
+            conn.query_row(
+                "SELECT id, path, name, sha256, file_size, company, description,
+                        file_version, signer_cn, is_signed, first_seen_ms, last_seen_ms
+                 FROM binaries WHERE id = ?1",
+                params![binary_id],
+                row_to_binary_info,
+            )
+            .optional()?
+        };
+
+        let Some(binary) = binary else {
+            return Ok(None);
+        };
+
+        let recent_events = self.query_events(None, None, None, Some(binary_id), 50)?;
+
+        let mut recent_metrics = {
+            let conn = self.lock_metrics()?;
+            let mut stmt = conn.prepare(
+                "SELECT ts_ms, binary_id, cpu_pct, mem_bytes,
+                        disk_read_bps, disk_write_bps, net_rx_bps, net_tx_bps,
+                        gpu_pct, instance_count
+                 FROM app_metrics_1s
+                 WHERE binary_id = ?1
+                 ORDER BY ts_ms DESC
+                 LIMIT 120",
+            )?;
+            let rows = stmt.query_map(params![binary_id], row_to_app_sample)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            out
+        };
+        recent_metrics.reverse();
+
+        Ok(Some(BinaryDetail {
+            binary,
+            recent_events,
+            recent_metrics,
+        }))
+    }
+
+    /// Query security events with optional time range, event type, and binary filters.
+    pub fn query_events(
+        &self,
+        from_ms: Option<i64>,
+        to_ms: Option<i64>,
+        event_type: Option<EventType>,
+        binary_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<SecurityEvent>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let conn = self.lock_events()?;
+        let mut conditions = Vec::new();
+        let mut bind_values: Vec<Value> = Vec::new();
+
+        if let Some(from) = from_ms {
+            let idx = bind_values.len() + 1;
+            conditions.push(format!("ts_ms >= ?{idx}"));
+            bind_values.push(Value::Integer(from));
+        }
+        if let Some(to) = to_ms {
+            let idx = bind_values.len() + 1;
+            conditions.push(format!("ts_ms <= ?{idx}"));
+            bind_values.push(Value::Integer(to));
+        }
+        if let Some(et) = event_type {
+            let idx = bind_values.len() + 1;
+            conditions.push(format!("event_type = ?{idx}"));
+            bind_values.push(Value::Text(et.as_str().to_string()));
+        }
+        if let Some(bid) = binary_id {
+            let idx = bind_values.len() + 1;
+            conditions.push(format!("binary_id = ?{idx}"));
+            bind_values.push(Value::Integer(bid));
+        }
+
+        let where_clause = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conditions.join(" AND "))
+        };
+
+        let limit_idx = bind_values.len() + 1;
+        bind_values.push(Value::Integer(limit as i64));
+
+        let sql = format!(
+            "SELECT id, ts_ms, event_type, binary_id, pid, parent_pid,
+                    severity, summary, details_json
+             FROM security_events
+             {where_clause}
+             ORDER BY ts_ms DESC, id DESC
+             LIMIT ?{limit_idx}"
+        );
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind_values), row_to_security_event)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Insert a user-created timeline annotation pin.
+    pub fn insert_pin(&self, ts_ms: i64, label: &str, note: &str) -> Result<TimelinePin> {
+        let created_at_ms = Utc::now().timestamp_millis();
+        let conn = self.lock_metadata()?;
+        conn.execute(
+            "INSERT INTO timeline_pins (ts_ms, label, note, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![ts_ms, label, note, created_at_ms],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(TimelinePin {
+            id,
+            ts_ms,
+            label: label.to_string(),
+            note: note.to_string(),
+            created_at_ms,
+        })
+    }
+
+    /// List timeline pins, optionally filtered to `[from_ms, to_ms]`.
+    pub fn list_pins(&self, from_ms: Option<i64>, to_ms: Option<i64>) -> Result<Vec<TimelinePin>> {
+        let conn = self.lock_metadata()?;
+        let mut conditions = Vec::new();
+        let mut bind_values: Vec<Value> = Vec::new();
+
+        if let Some(from) = from_ms {
+            let idx = bind_values.len() + 1;
+            conditions.push(format!("ts_ms >= ?{idx}"));
+            bind_values.push(Value::Integer(from));
+        }
+        if let Some(to) = to_ms {
+            let idx = bind_values.len() + 1;
+            conditions.push(format!("ts_ms <= ?{idx}"));
+            bind_values.push(Value::Integer(to));
+        }
+
+        let where_clause = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conditions.join(" AND "))
+        };
+
+        let sql = format!(
+            "SELECT id, ts_ms, label, note, created_at_ms
+             FROM timeline_pins
+             {where_clause}
+             ORDER BY ts_ms ASC, id ASC"
+        );
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind_values), |row| {
+            Ok(TimelinePin {
+                id: row.get(0)?,
+                ts_ms: row.get(1)?,
+                label: row.get(2)?,
+                note: row.get(3)?,
+                created_at_ms: row.get(4)?,
+            })
+        })?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Return `(sys_1s_rows, app_1s_rows, binary_count, event_count)`.
+    pub fn get_stats(&self) -> Result<(i64, i64, i64, i64)> {
+        let (sys_1s_rows, app_1s_rows) = {
+            let conn = self.lock_metrics()?;
+            let sys: i64 =
+                conn.query_row("SELECT COUNT(*) FROM sys_metrics_1s", [], |r| r.get(0))?;
+            let app: i64 =
+                conn.query_row("SELECT COUNT(*) FROM app_metrics_1s", [], |r| r.get(0))?;
+            (sys, app)
+        };
+
+        let binary_count: i64 = {
+            let conn = self.lock_metadata()?;
+            conn.query_row("SELECT COUNT(*) FROM binaries", [], |r| r.get(0))?
+        };
+
+        let event_count: i64 = {
+            let conn = self.lock_events()?;
+            conn.query_row("SELECT COUNT(*) FROM security_events", [], |r| r.get(0))?
+        };
+
+        Ok((sys_1s_rows, app_1s_rows, binary_count, event_count))
+    }
+
+    /// Roll up `1s -> 10s -> 1m` metrics and prune expired rows according to `retention`.
+    pub fn run_rollup_and_prune(&self, now_ms: i64, retention: &RetentionConfig) -> Result<()> {
+        let cutoff_1s = now_ms - retention.raw_1s_hours * ONE_HOUR_MS;
+        let cutoff_10s = now_ms - retention.rollup_10s_days * ONE_DAY_MS;
+        let cutoff_1m = now_ms - retention.rollup_1m_days * ONE_DAY_MS;
+        let cutoff_events = now_ms - retention.rollup_5m_days * ONE_DAY_MS;
+
+        {
+            let mut conn = self.lock_metrics()?;
+            let tx = conn.transaction()?;
+
+            // Rollup 1s -> 10s (system)
+            tx.execute(
+                "INSERT OR REPLACE INTO sys_metrics_10s (
+                    ts_ms, cpu_pct, mem_used_bytes, mem_total_bytes,
+                    disk_read_bps, disk_write_bps, net_rx_bps, net_tx_bps,
+                    gpu_pct, temp_cpu_c, temp_gpu_c, process_count
+                )
+                SELECT (ts_ms / 10000) * 10000 AS bucket_ts,
+                       AVG(cpu_pct),
+                       CAST(AVG(mem_used_bytes) AS INTEGER),
+                       MAX(mem_total_bytes),
+                       CAST(AVG(disk_read_bps) AS INTEGER),
+                       CAST(AVG(disk_write_bps) AS INTEGER),
+                       CAST(AVG(net_rx_bps) AS INTEGER),
+                       CAST(AVG(net_tx_bps) AS INTEGER),
+                       AVG(gpu_pct),
+                       AVG(temp_cpu_c),
+                       AVG(temp_gpu_c),
+                       CAST(AVG(process_count) AS INTEGER)
+                FROM sys_metrics_1s
+                GROUP BY bucket_ts",
+                [],
+            )?;
+
+            // Rollup 1s -> 10s (app)
+            tx.execute(
+                "INSERT OR REPLACE INTO app_metrics_10s (
+                    ts_ms, binary_id, cpu_pct, mem_bytes,
+                    disk_read_bps, disk_write_bps, net_rx_bps, net_tx_bps,
+                    gpu_pct, instance_count
+                )
+                SELECT (ts_ms / 10000) * 10000 AS bucket_ts,
+                       binary_id,
+                       AVG(cpu_pct),
+                       CAST(AVG(mem_bytes) AS INTEGER),
+                       CAST(AVG(disk_read_bps) AS INTEGER),
+                       CAST(AVG(disk_write_bps) AS INTEGER),
+                       CAST(AVG(net_rx_bps) AS INTEGER),
+                       CAST(AVG(net_tx_bps) AS INTEGER),
+                       AVG(gpu_pct),
+                       MAX(instance_count)
+                FROM app_metrics_1s
+                GROUP BY bucket_ts, binary_id",
+                [],
+            )?;
+
+            // Rollup 10s -> 1m (system)
+            tx.execute(
+                "INSERT OR REPLACE INTO sys_metrics_1m (
+                    ts_ms, cpu_pct, mem_used_bytes, mem_total_bytes,
+                    disk_read_bps, disk_write_bps, net_rx_bps, net_tx_bps,
+                    gpu_pct, temp_cpu_c, temp_gpu_c, process_count
+                )
+                SELECT (ts_ms / 60000) * 60000 AS bucket_ts,
+                       AVG(cpu_pct),
+                       CAST(AVG(mem_used_bytes) AS INTEGER),
+                       MAX(mem_total_bytes),
+                       CAST(AVG(disk_read_bps) AS INTEGER),
+                       CAST(AVG(disk_write_bps) AS INTEGER),
+                       CAST(AVG(net_rx_bps) AS INTEGER),
+                       CAST(AVG(net_tx_bps) AS INTEGER),
+                       AVG(gpu_pct),
+                       AVG(temp_cpu_c),
+                       AVG(temp_gpu_c),
+                       CAST(AVG(process_count) AS INTEGER)
+                FROM sys_metrics_10s
+                GROUP BY bucket_ts",
+                [],
+            )?;
+
+            // Rollup 10s -> 1m (app)
+            tx.execute(
+                "INSERT OR REPLACE INTO app_metrics_1m (
+                    ts_ms, binary_id, cpu_pct, mem_bytes,
+                    disk_read_bps, disk_write_bps, net_rx_bps, net_tx_bps,
+                    gpu_pct, instance_count
+                )
+                SELECT (ts_ms / 60000) * 60000 AS bucket_ts,
+                       binary_id,
+                       AVG(cpu_pct),
+                       CAST(AVG(mem_bytes) AS INTEGER),
+                       CAST(AVG(disk_read_bps) AS INTEGER),
+                       CAST(AVG(disk_write_bps) AS INTEGER),
+                       CAST(AVG(net_rx_bps) AS INTEGER),
+                       CAST(AVG(net_tx_bps) AS INTEGER),
+                       AVG(gpu_pct),
+                       MAX(instance_count)
+                FROM app_metrics_10s
+                GROUP BY bucket_ts, binary_id",
+                [],
+            )?;
+
+            // Prune expired rows
+            tx.execute(
+                "DELETE FROM sys_metrics_1s WHERE ts_ms < ?1",
+                params![cutoff_1s],
+            )?;
+            tx.execute(
+                "DELETE FROM app_metrics_1s WHERE ts_ms < ?1",
+                params![cutoff_1s],
+            )?;
+            tx.execute(
+                "DELETE FROM sys_metrics_10s WHERE ts_ms < ?1",
+                params![cutoff_10s],
+            )?;
+            tx.execute(
+                "DELETE FROM app_metrics_10s WHERE ts_ms < ?1",
+                params![cutoff_10s],
+            )?;
+            tx.execute(
+                "DELETE FROM sys_metrics_1m WHERE ts_ms < ?1",
+                params![cutoff_1m],
+            )?;
+            tx.execute(
+                "DELETE FROM app_metrics_1m WHERE ts_ms < ?1",
+                params![cutoff_1m],
+            )?;
+
+            tx.commit()?;
+        }
+
+        {
+            let conn = self.lock_events()?;
+            conn.execute(
+                "DELETE FROM security_events WHERE ts_ms < ?1",
+                params![cutoff_events],
+            )?;
+        }
+
+        Ok(())
+    }
+
+    /// Insert or replace a rule for `(binary_path, action_prefix)` (e.g. `"disable"`, `"block_network"`, `"priority:"`).
+    pub fn upsert_rule(
+        &self,
+        name: &str,
+        binary_path: Option<&str>,
+        signer_cn: Option<&str>,
+        action: &str,
+        enabled: bool,
+    ) -> Result<AppRule> {
+        let created_at_ms = Utc::now().timestamp_millis();
+        let action_prefix = if action.starts_with("priority:") {
+            "priority:"
+        } else {
+            action
+        };
+        let conn = self.lock_metadata()?;
+        if let Some(path) = binary_path {
+            conn.execute(
+                "DELETE FROM rules WHERE binary_path = ?1 AND action LIKE ?2",
+                params![path, format!("{action_prefix}%")],
+            )?;
+        }
+        conn.execute(
+            "INSERT INTO rules (name, binary_path, signer_cn, action, enabled, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                name,
+                binary_path,
+                signer_cn,
+                action,
+                if enabled { 1 } else { 0 },
+                created_at_ms
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(AppRule {
+            id,
+            name: name.to_string(),
+            binary_path: binary_path.map(ToString::to_string),
+            signer_cn: signer_cn.map(ToString::to_string),
+            action: action.to_string(),
+            enabled,
+            created_at_ms,
+        })
+    }
+
+    pub fn delete_rule_by_path_and_kind(
+        &self,
+        binary_path: &str,
+        action_prefix: &str,
+    ) -> Result<usize> {
+        let conn = self.lock_metadata()?;
+        let affected = conn.execute(
+            "DELETE FROM rules WHERE binary_path = ?1 AND action LIKE ?2",
+            params![binary_path, format!("{action_prefix}%")],
+        )?;
+        Ok(affected)
+    }
+
+    pub fn list_rules(&self, enabled_only: bool) -> Result<Vec<AppRule>> {
+        let conn = self.lock_metadata()?;
+        let sql = if enabled_only {
+            "SELECT id, name, binary_path, signer_cn, action, enabled, created_at_ms
+             FROM rules WHERE enabled = 1 ORDER BY id DESC"
+        } else {
+            "SELECT id, name, binary_path, signer_cn, action, enabled, created_at_ms
+             FROM rules ORDER BY id DESC"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], |row| {
+            let enabled: i64 = row.get(5)?;
+            Ok(AppRule {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                binary_path: row.get(2)?,
+                signer_cn: row.get(3)?,
+                action: row.get(4)?,
+                enabled: enabled != 0,
+                created_at_ms: row.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+}

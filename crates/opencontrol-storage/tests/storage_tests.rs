@@ -1,0 +1,496 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use opencontrol_common::config::{AppConfig, RetentionConfig};
+use opencontrol_common::models::{
+    AppMetricSample, BinaryUpsertOutcome, EventType, SecurityEvent, Severity, SortMetric,
+    SystemSample,
+};
+use opencontrol_storage::Storage;
+use rusqlite::Connection;
+
+static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "opencontrol_storage_test_{prefix}_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn make_config(dir: &TempDirGuard) -> AppConfig {
+    let mut cfg = AppConfig::new(true);
+    cfg.data_dir = dir.path().clone();
+    cfg
+}
+
+#[test]
+fn test_open_and_wal_pragmas() {
+    let dir = TempDirGuard::new("wal");
+    let cfg = make_config(&dir);
+    let storage = Storage::open(&cfg).expect("open storage");
+
+    for db_name in ["metadata.db", "metrics.db", "events.db"] {
+        let db_path = dir.path().join(db_name);
+        assert!(db_path.exists(), "{db_name} should exist");
+
+        let conn = Connection::open(&db_path).expect("open secondary read conn");
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+            .expect("query journal_mode");
+        assert_eq!(journal_mode.to_lowercase(), "wal");
+
+        let locking_mode: String = conn
+            .query_row("PRAGMA locking_mode;", [], |r| r.get(0))
+            .expect("query locking_mode");
+        assert_ne!(locking_mode.to_lowercase(), "exclusive");
+    }
+
+    assert_eq!(storage.get_stats().expect("stats"), (0, 0, 0, 0));
+}
+
+#[test]
+fn test_upsert_binary_outcomes_and_list() {
+    let dir = TempDirGuard::new("binaries");
+    let storage = Storage::open(&make_config(&dir)).expect("open storage");
+
+    let (id1, out1) = storage
+        .upsert_binary(
+            r"C:\Windows\System32\notepad.exe",
+            "notepad.exe",
+            Some("aaa111"),
+            Some(204_800),
+            Some("Microsoft Corporation"),
+            Some("Notepad"),
+            Some("10.0.1"),
+            Some("Microsoft Windows"),
+            true,
+            1_000,
+        )
+        .expect("first upsert");
+    assert_eq!(out1, BinaryUpsertOutcome::FirstSeen);
+
+    let (id2, out2) = storage
+        .upsert_binary(
+            r"C:\Windows\System32\notepad.exe",
+            "notepad.exe",
+            Some("aaa111"),
+            Some(204_800),
+            Some("Microsoft Corporation"),
+            Some("Notepad"),
+            Some("10.0.1"),
+            Some("Microsoft Windows"),
+            true,
+            2_000,
+        )
+        .expect("second upsert");
+    assert_eq!(id1, id2);
+    assert_eq!(out2, BinaryUpsertOutcome::Existing);
+
+    let (id3, out3) = storage
+        .upsert_binary(
+            r"C:\Windows\System32\notepad.exe",
+            "notepad.exe",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            3_000,
+        )
+        .expect("upsert with none hash");
+    assert_eq!(id1, id3);
+    assert_eq!(out3, BinaryUpsertOutcome::Existing);
+
+    let (id4, out4) = storage
+        .upsert_binary(
+            r"C:\Windows\System32\notepad.exe",
+            "notepad.exe",
+            Some("bbb222"),
+            Some(205_000),
+            None,
+            None,
+            None,
+            None,
+            true,
+            4_000,
+        )
+        .expect("hash changed upsert");
+    assert_eq!(id1, id4);
+    assert_eq!(out4, BinaryUpsertOutcome::HashChanged);
+
+    let (unsigned_id, unsigned_out) = storage
+        .upsert_binary(
+            r"C:\Temp\unknown.exe",
+            "unknown.exe",
+            Some("ccc333"),
+            Some(1024),
+            None,
+            None,
+            None,
+            None,
+            false,
+            5_000,
+        )
+        .expect("unsigned upsert");
+    assert_eq!(unsigned_out, BinaryUpsertOutcome::FirstSeen);
+
+    let all = storage.list_binaries(None, false, 10).expect("list all");
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].id, unsigned_id);
+
+    let unsigned = storage
+        .list_binaries(None, true, 10)
+        .expect("list unsigned");
+    assert_eq!(unsigned.len(), 1);
+    assert_eq!(unsigned[0].name, "unknown.exe");
+
+    let searched = storage
+        .list_binaries(Some("notepad"), false, 10)
+        .expect("search notepad");
+    assert_eq!(searched.len(), 1);
+    assert_eq!(searched[0].sha256.as_deref(), Some("bbb222"));
+    assert_eq!(searched[0].first_seen_ms, 1_000);
+    assert_eq!(searched[0].last_seen_ms, 4_000);
+}
+
+#[test]
+fn test_system_history_downsampling_and_rollup_fallback() {
+    let dir = TempDirGuard::new("sys_history");
+    let storage = Storage::open(&make_config(&dir)).expect("open storage");
+
+    let base_ts = 1_700_000_000_000_i64;
+    for i in 0..100 {
+        storage
+            .insert_system_sample(&SystemSample {
+                ts_ms: base_ts + i * 1_000,
+                cpu_pct: i as f32,
+                mem_used_bytes: 4_000_000_000,
+                mem_total_bytes: 16_000_000_000,
+                disk_read_bps: 1000,
+                disk_write_bps: 2000,
+                net_rx_bps: 3000,
+                net_tx_bps: 4000,
+                gpu_pct: Some(12.5),
+                temp_cpu_c: Some(55.0),
+                temp_gpu_c: None,
+                process_count: 150,
+            })
+            .expect("insert system sample");
+    }
+
+    let downsampled = storage
+        .query_system_history(base_ts, base_ts + 99_000, 20)
+        .expect("query downsampled");
+    assert_eq!(downsampled.len(), 20);
+    assert_eq!(downsampled.first().unwrap().ts_ms, base_ts);
+    assert_eq!(downsampled.last().unwrap().ts_ms, base_ts + 99_000);
+
+    // Span > 1h should fall back to 1s when 10s rollup is empty
+    let fallback = storage
+        .query_system_history(base_ts, base_ts + 7_200_000, 0)
+        .expect("query fallback");
+    assert_eq!(fallback.len(), 100);
+
+    // After rollup, > 1h span uses 10s table (100 samples -> 10 buckets of 10s)
+    storage
+        .run_rollup_and_prune(base_ts + 100_000, &RetentionConfig::default())
+        .expect("rollup");
+    let rolled = storage
+        .query_system_history(base_ts, base_ts + 7_200_000, 0)
+        .expect("query rolled");
+    assert_eq!(rolled.len(), 10);
+}
+
+#[test]
+fn test_app_samples_and_top_apps() {
+    let dir = TempDirGuard::new("top_apps");
+    let storage = Storage::open(&make_config(&dir)).expect("open storage");
+
+    let (bin_cpu, _) = storage
+        .upsert_binary(
+            r"C:\Apps\heavy_cpu.exe",
+            "heavy_cpu.exe",
+            Some("h1"),
+            Some(100),
+            Some("Acme"),
+            None,
+            None,
+            Some("Acme Signer"),
+            true,
+            10_000,
+        )
+        .unwrap();
+
+    let (bin_net, _) = storage
+        .upsert_binary(
+            r"C:\Apps\heavy_net.exe",
+            "heavy_net.exe",
+            Some("h2"),
+            Some(200),
+            None,
+            None,
+            None,
+            None,
+            false,
+            10_000,
+        )
+        .unwrap();
+
+    let samples = vec![
+        AppMetricSample {
+            ts_ms: 10_000,
+            binary_id: bin_cpu,
+            cpu_pct: 80.0,
+            mem_bytes: 500_000_000,
+            disk_read_bps: 100,
+            disk_write_bps: 200,
+            net_rx_bps: 50,
+            net_tx_bps: 50,
+            gpu_pct: None,
+            instance_count: 2,
+        },
+        AppMetricSample {
+            ts_ms: 11_000,
+            binary_id: bin_cpu,
+            cpu_pct: 60.0,
+            mem_bytes: 700_000_000,
+            disk_read_bps: 300,
+            disk_write_bps: 400,
+            net_rx_bps: 50,
+            net_tx_bps: 50,
+            gpu_pct: None,
+            instance_count: 3,
+        },
+        AppMetricSample {
+            ts_ms: 10_000,
+            binary_id: bin_net,
+            cpu_pct: 5.0,
+            mem_bytes: 100_000_000,
+            disk_read_bps: 10,
+            disk_write_bps: 10,
+            net_rx_bps: 50_000,
+            net_tx_bps: 25_000,
+            gpu_pct: None,
+            instance_count: 1,
+        },
+    ];
+    storage
+        .insert_app_samples(&samples)
+        .expect("insert app samples");
+
+    let by_cpu = storage
+        .query_top_apps(10_000, 12_000, SortMetric::Cpu, 10)
+        .expect("top by cpu");
+    assert_eq!(by_cpu.len(), 2);
+    assert_eq!(by_cpu[0].binary_id, bin_cpu);
+    assert_eq!(by_cpu[0].name, "heavy_cpu.exe");
+    assert!(by_cpu[0].is_signed);
+    assert_eq!(by_cpu[0].max_instance_count, 3);
+    assert_eq!(by_cpu[0].total_disk_read_bytes, 400);
+
+    let by_net = storage
+        .query_top_apps(10_000, 12_000, SortMetric::Net, 10)
+        .expect("top by net");
+    assert_eq!(by_net[0].binary_id, bin_net);
+    assert!(!by_net[0].is_signed);
+    assert_eq!(by_net[0].total_net_rx_bytes, 50_000);
+}
+
+#[test]
+fn test_events_detail_pins_and_stats() {
+    let dir = TempDirGuard::new("events_pins");
+    let storage = Storage::open(&make_config(&dir)).expect("open storage");
+
+    let (bin_id, _) = storage
+        .upsert_binary(
+            r"C:\Temp\tool.exe",
+            "tool.exe",
+            Some("abc"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            1_000,
+        )
+        .unwrap();
+
+    storage
+        .insert_app_samples(&[AppMetricSample {
+            ts_ms: 1_000,
+            binary_id: bin_id,
+            cpu_pct: 12.0,
+            mem_bytes: 1_024,
+            disk_read_bps: 0,
+            disk_write_bps: 0,
+            net_rx_bps: 0,
+            net_tx_bps: 0,
+            gpu_pct: None,
+            instance_count: 1,
+        }])
+        .unwrap();
+
+    let ev1 = SecurityEvent {
+        id: 0,
+        ts_ms: 1_500,
+        event_type: EventType::UnsignedLaunch,
+        binary_id: Some(bin_id),
+        pid: Some(4242),
+        parent_pid: Some(1000),
+        severity: Severity::Warning,
+        summary: "Unsigned binary launched".into(),
+        details_json: "{}".into(),
+    };
+    let ev2 = SecurityEvent {
+        id: 0,
+        ts_ms: 2_500,
+        event_type: EventType::ProcessStart,
+        binary_id: Some(bin_id),
+        pid: Some(4243),
+        parent_pid: Some(1000),
+        severity: Severity::Info,
+        summary: "Process started".into(),
+        details_json: "{}".into(),
+    };
+    let ev1_id = storage.insert_event(&ev1).expect("insert ev1");
+    let ev2_id = storage.insert_event(&ev2).expect("insert ev2");
+    assert!(ev2_id > ev1_id);
+
+    let filtered = storage
+        .query_events(
+            Some(1_000),
+            Some(2_000),
+            Some(EventType::UnsignedLaunch),
+            Some(bin_id),
+            10,
+        )
+        .expect("query events");
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].id, ev1_id);
+
+    let detail = storage
+        .get_binary_detail(bin_id)
+        .expect("get detail")
+        .expect("should exist");
+    assert_eq!(detail.binary.id, bin_id);
+    assert_eq!(detail.recent_events.len(), 2);
+    assert_eq!(detail.recent_metrics.len(), 1);
+
+    assert!(storage.get_binary_detail(999_999).unwrap().is_none());
+
+    let pin1 = storage
+        .insert_pin(1_500, "Spike", "Investigating CPU spike")
+        .expect("insert pin1");
+    let pin2 = storage
+        .insert_pin(5_000, "Resolved", "Closed tab")
+        .expect("insert pin2");
+    assert!(pin2.id > pin1.id);
+
+    let pins = storage
+        .list_pins(Some(1_000), Some(3_000))
+        .expect("list pins");
+    assert_eq!(pins.len(), 1);
+    assert_eq!(pins[0].label, "Spike");
+
+    let stats = storage.get_stats().expect("stats");
+    assert_eq!(stats, (0, 1, 1, 2));
+}
+
+#[test]
+fn test_rollup_and_prune_retention() {
+    let dir = TempDirGuard::new("prune");
+    let storage = Storage::open(&make_config(&dir)).expect("open storage");
+
+    let now_ms = 10_000_000_000_i64;
+    let old_ts = now_ms - 3 * 3_600_000; // 3 hours ago
+    let recent_ts = now_ms - 60_000; // 1 minute ago
+
+    for ts in [old_ts, recent_ts] {
+        storage
+            .insert_system_sample(&SystemSample {
+                ts_ms: ts,
+                cpu_pct: 25.0,
+                mem_used_bytes: 1_000,
+                mem_total_bytes: 2_000,
+                disk_read_bps: 0,
+                disk_write_bps: 0,
+                net_rx_bps: 0,
+                net_tx_bps: 0,
+                gpu_pct: None,
+                temp_cpu_c: None,
+                temp_gpu_c: None,
+                process_count: 10,
+            })
+            .unwrap();
+    }
+
+    let retention = RetentionConfig {
+        raw_1s_hours: 1,
+        rollup_10s_days: 7,
+        rollup_1m_days: 30,
+        rollup_5m_days: 365,
+    };
+
+    storage
+        .run_rollup_and_prune(now_ms, &retention)
+        .expect("rollup and prune");
+
+    let (sys_1s_rows, _, _, _) = storage.get_stats().unwrap();
+    assert_eq!(sys_1s_rows, 1, "only recent 1s sample should remain");
+
+    // Both old and recent should still be queryable via 10s/1m rollups
+    let history = storage
+        .query_system_history(old_ts - 60_000, now_ms, 0)
+        .unwrap();
+    assert_eq!(history.len(), 2);
+}
+
+#[test]
+fn test_rules_upsert_list_and_delete() {
+    let dir = TempDirGuard::new("rules_crud");
+    let storage = Storage::open(&make_config(&dir)).expect("open storage");
+
+    storage
+        .upsert_rule("chrome.exe", Some(r"C:\Apps\chrome.exe"), None, "priority:low", true)
+        .unwrap();
+    storage
+        .upsert_rule("chrome.exe", Some(r"C:\Apps\chrome.exe"), None, "priority:high", true)
+        .unwrap();
+    storage
+        .upsert_rule("chrome.exe", Some(r"C:\Apps\chrome.exe"), None, "disable", true)
+        .unwrap();
+
+    let rules = storage.list_rules(true).unwrap();
+    assert_eq!(rules.len(), 2);
+    assert!(rules.iter().any(|r| r.action == "priority:high"));
+    assert!(rules.iter().any(|r| r.action == "disable"));
+
+    let deleted = storage
+        .delete_rule_by_path_and_kind(r"C:\Apps\chrome.exe", "priority:")
+        .unwrap();
+    assert_eq!(deleted, 1);
+    assert_eq!(storage.list_rules(true).unwrap().len(), 1);
+}

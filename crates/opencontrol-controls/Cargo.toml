@@ -1,0 +1,11 @@
+[package]
+name = "opencontrol-controls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+opencontrol-common = { path = "../opencontrol-common" }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+windows = { workspace = true }

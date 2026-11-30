@@ -1,0 +1,668 @@
+import 'dart:convert';
+
+enum EventType {
+  processStart('process_start', 'Process Start'),
+  processExit('process_exit', 'Process Exit'),
+  binaryFirstSeen('binary_first_seen', 'New App Launch'),
+  unsignedLaunch('unsigned_launch', 'Unsigned App Launch'),
+  hashChanged('hash_changed', 'App Updated'),
+  timelinePin('timeline_pin', 'Timeline Pin'),
+  appKilled('app_killed', 'App Killed'),
+  appDisabled('app_disabled', 'App Disabled'),
+  networkBlocked('network_blocked', 'Network Blocked'),
+  priorityChanged('priority_changed', 'CPU Priority'),
+  cameraAccess('camera_access', 'Camera Access'),
+  micAccess('mic_access', 'Mic Access'),
+  locationAccess('location_access', 'Location Tracking'),
+  hostsFileChanged('hosts_file_changed', 'Hosts File Changes'),
+  newStartupApp('new_startup_app', 'New Startup App'),
+  newBrowserExtension('new_browser_extension', 'New Browser Extension');
+
+  const EventType(this.wireName, this.displayName);
+
+  final String wireName;
+  final String displayName;
+
+  static EventType fromWire(String? value) {
+    for (final item in EventType.values) {
+      if (item.wireName == value) return item;
+    }
+    return EventType.processStart;
+  }
+}
+
+enum Severity {
+  info('info', 'Info'),
+  notice('notice', 'Notice'),
+  warning('warning', 'Warning'),
+  critical('critical', 'Critical');
+
+  const Severity(this.wireName, this.displayName);
+
+  final String wireName;
+  final String displayName;
+
+  static Severity fromWire(String? value) {
+    for (final item in Severity.values) {
+      if (item.wireName == value) return item;
+    }
+    return Severity.info;
+  }
+}
+
+enum SortMetric {
+  cpu('cpu', 'CPU'),
+  mem('mem', 'Memory'),
+  disk('disk', 'Disk'),
+  net('net', 'Network');
+
+  const SortMetric(this.wireName, this.displayName);
+
+  final String wireName;
+  final String displayName;
+}
+
+class SystemSample {
+  const SystemSample({
+    required this.tsMs,
+    required this.cpuPct,
+    required this.memUsedBytes,
+    required this.memTotalBytes,
+    required this.diskReadBps,
+    required this.diskWriteBps,
+    required this.netRxBps,
+    required this.netTxBps,
+    required this.gpuPct,
+    required this.tempCpuC,
+    required this.tempGpuC,
+    required this.processCount,
+  });
+
+  final int tsMs;
+  final double cpuPct;
+  final int memUsedBytes;
+  final int memTotalBytes;
+  final int diskReadBps;
+  final int diskWriteBps;
+  final int netRxBps;
+  final int netTxBps;
+  final double? gpuPct;
+  final double? tempCpuC;
+  final double? tempGpuC;
+  final int processCount;
+
+  double get memPct =>
+      memTotalBytes > 0 ? (memUsedBytes / memTotalBytes) * 100.0 : 0.0;
+
+  int get totalDiskBps => diskReadBps + diskWriteBps;
+  int get totalNetBps => netRxBps + netTxBps;
+
+  factory SystemSample.fromJson(Map<String, dynamic> json) {
+    return SystemSample(
+      tsMs: (json['ts_ms'] as num).toInt(),
+      cpuPct: (json['cpu_pct'] as num).toDouble(),
+      memUsedBytes: (json['mem_used_bytes'] as num).toInt(),
+      memTotalBytes: (json['mem_total_bytes'] as num).toInt(),
+      diskReadBps: (json['disk_read_bps'] as num).toInt(),
+      diskWriteBps: (json['disk_write_bps'] as num).toInt(),
+      netRxBps: (json['net_rx_bps'] as num).toInt(),
+      netTxBps: (json['net_tx_bps'] as num).toInt(),
+      gpuPct: (json['gpu_pct'] as num?)?.toDouble(),
+      tempCpuC: (json['temp_cpu_c'] as num?)?.toDouble(),
+      tempGpuC: (json['temp_gpu_c'] as num?)?.toDouble(),
+      processCount: (json['process_count'] as num).toInt(),
+    );
+  }
+}
+
+class AppMetricSample {
+  const AppMetricSample({
+    required this.tsMs,
+    required this.binaryId,
+    required this.cpuPct,
+    required this.memBytes,
+    required this.diskReadBps,
+    required this.diskWriteBps,
+    required this.netRxBps,
+    required this.netTxBps,
+    required this.gpuPct,
+    required this.instanceCount,
+  });
+
+  final int tsMs;
+  final int binaryId;
+  final double cpuPct;
+  final int memBytes;
+  final int diskReadBps;
+  final int diskWriteBps;
+  final int netRxBps;
+  final int netTxBps;
+  final double? gpuPct;
+  final int instanceCount;
+
+  factory AppMetricSample.fromJson(Map<String, dynamic> json) {
+    return AppMetricSample(
+      tsMs: (json['ts_ms'] as num).toInt(),
+      binaryId: (json['binary_id'] as num).toInt(),
+      cpuPct: (json['cpu_pct'] as num).toDouble(),
+      memBytes: (json['mem_bytes'] as num).toInt(),
+      diskReadBps: (json['disk_read_bps'] as num).toInt(),
+      diskWriteBps: (json['disk_write_bps'] as num).toInt(),
+      netRxBps: (json['net_rx_bps'] as num).toInt(),
+      netTxBps: (json['net_tx_bps'] as num).toInt(),
+      gpuPct: (json['gpu_pct'] as num?)?.toDouble(),
+      instanceCount: (json['instance_count'] as num).toInt(),
+    );
+  }
+}
+
+class AppAggregate {
+  const AppAggregate({
+    required this.binaryId,
+    required this.name,
+    required this.path,
+    required this.company,
+    required this.signerCn,
+    required this.isSigned,
+    required this.avgCpuPct,
+    required this.maxCpuPct,
+    required this.avgMemBytes,
+    required this.maxMemBytes,
+    required this.totalDiskReadBytes,
+    required this.totalDiskWriteBytes,
+    required this.totalNetRxBytes,
+    required this.totalNetTxBytes,
+    required this.maxInstanceCount,
+  });
+
+  final int binaryId;
+  final String name;
+  final String path;
+  final String? company;
+  final String? signerCn;
+  final bool isSigned;
+  final double avgCpuPct;
+  final double maxCpuPct;
+  final int avgMemBytes;
+  final int maxMemBytes;
+  final int totalDiskReadBytes;
+  final int totalDiskWriteBytes;
+  final int totalNetRxBytes;
+  final int totalNetTxBytes;
+  final int maxInstanceCount;
+
+  int get totalDiskBytes => totalDiskReadBytes + totalDiskWriteBytes;
+  int get totalNetBytes => totalNetRxBytes + totalNetTxBytes;
+
+  factory AppAggregate.fromJson(Map<String, dynamic> json) {
+    return AppAggregate(
+      binaryId: (json['binary_id'] as num).toInt(),
+      name: json['name'] as String,
+      path: json['path'] as String,
+      company: json['company'] as String?,
+      signerCn: json['signer_cn'] as String?,
+      isSigned: json['is_signed'] as bool? ?? false,
+      avgCpuPct: (json['avg_cpu_pct'] as num).toDouble(),
+      maxCpuPct: (json['max_cpu_pct'] as num).toDouble(),
+      avgMemBytes: (json['avg_mem_bytes'] as num).toInt(),
+      maxMemBytes: (json['max_mem_bytes'] as num).toInt(),
+      totalDiskReadBytes: (json['total_disk_read_bytes'] as num).toInt(),
+      totalDiskWriteBytes: (json['total_disk_write_bytes'] as num).toInt(),
+      totalNetRxBytes: (json['total_net_rx_bytes'] as num).toInt(),
+      totalNetTxBytes: (json['total_net_tx_bytes'] as num).toInt(),
+      maxInstanceCount: (json['max_instance_count'] as num).toInt(),
+    );
+  }
+}
+
+class BinaryInfo {
+  const BinaryInfo({
+    required this.id,
+    required this.path,
+    required this.name,
+    required this.sha256,
+    required this.fileSize,
+    required this.company,
+    required this.description,
+    required this.fileVersion,
+    required this.signerCn,
+    required this.isSigned,
+    required this.firstSeenMs,
+    required this.lastSeenMs,
+  });
+
+  final int id;
+  final String path;
+  final String name;
+  final String? sha256;
+  final int? fileSize;
+  final String? company;
+  final String? description;
+  final String? fileVersion;
+  final String? signerCn;
+  final bool isSigned;
+  final int firstSeenMs;
+  final int lastSeenMs;
+
+  String get publisherLabel {
+    if (signerCn != null && signerCn!.trim().isNotEmpty) return signerCn!.trim();
+    if (company != null && company!.trim().isNotEmpty) return company!.trim();
+    return isSigned ? 'Verified Publisher' : 'Unsigned / Unknown';
+  }
+
+  factory BinaryInfo.fromJson(Map<String, dynamic> json) {
+    return BinaryInfo(
+      id: (json['id'] as num).toInt(),
+      path: json['path'] as String,
+      name: json['name'] as String,
+      sha256: json['sha256'] as String?,
+      fileSize: (json['file_size'] as num?)?.toInt(),
+      company: json['company'] as String?,
+      description: json['description'] as String?,
+      fileVersion: json['file_version'] as String?,
+      signerCn: json['signer_cn'] as String?,
+      isSigned: json['is_signed'] as bool? ?? false,
+      firstSeenMs: (json['first_seen_ms'] as num).toInt(),
+      lastSeenMs: (json['last_seen_ms'] as num).toInt(),
+    );
+  }
+}
+
+class RunningProcess {
+  const RunningProcess({
+    required this.pid,
+    required this.parentPid,
+    required this.binaryId,
+    required this.name,
+    required this.path,
+    required this.user,
+    required this.startTimeMs,
+    required this.cpuPct,
+    required this.memBytes,
+    required this.diskReadBps,
+    required this.diskWriteBps,
+    this.gpuPct,
+    this.isApp = false,
+    this.displayName,
+    this.sigPending = false,
+    required this.isSigned,
+    required this.signerCn,
+  });
+
+  final int pid;
+  final int? parentPid;
+  final int binaryId;
+  final String name;
+  final String path;
+  final String? user;
+  final int startTimeMs;
+  final double cpuPct;
+  final int memBytes;
+  final int diskReadBps;
+  final int diskWriteBps;
+  final double? gpuPct;
+  final bool isApp;
+  final String? displayName;
+  final bool sigPending;
+  final bool isSigned;
+  final String? signerCn;
+
+  int get totalDiskBps => diskReadBps + diskWriteBps;
+
+  factory RunningProcess.fromJson(Map<String, dynamic> json) {
+    return RunningProcess(
+      pid: (json['pid'] as num).toInt(),
+      parentPid: (json['parent_pid'] as num?)?.toInt(),
+      binaryId: (json['binary_id'] as num).toInt(),
+      name: json['name'] as String,
+      path: json['path'] as String,
+      user: json['user'] as String?,
+      startTimeMs: (json['start_time_ms'] as num).toInt(),
+      cpuPct: (json['cpu_pct'] as num).toDouble(),
+      memBytes: (json['mem_bytes'] as num).toInt(),
+      diskReadBps: (json['disk_read_bps'] as num).toInt(),
+      diskWriteBps: (json['disk_write_bps'] as num).toInt(),
+      gpuPct: (json['gpu_pct'] as num?)?.toDouble(),
+      isApp: json['is_app'] as bool? ?? false,
+      displayName: json['display_name'] as String?,
+      sigPending: json['sig_pending'] as bool? ?? false,
+      isSigned: json['is_signed'] as bool? ?? false,
+      signerCn: json['signer_cn'] as String?,
+    );
+  }
+}
+
+class SecurityEvent {
+  const SecurityEvent({
+    required this.id,
+    required this.tsMs,
+    required this.eventType,
+    required this.binaryId,
+    required this.pid,
+    required this.parentPid,
+    required this.severity,
+    required this.summary,
+    required this.detailsJson,
+  });
+
+  final int id;
+  final int tsMs;
+  final EventType eventType;
+  final int? binaryId;
+  final int? pid;
+  final int? parentPid;
+  final Severity severity;
+  final String summary;
+  final String detailsJson;
+
+  Map<String, dynamic>? get parsedDetails {
+    if (detailsJson.trim().isEmpty) return null;
+    try {
+      final decoded = jsonDecode(detailsJson);
+      if (decoded is Map<String, dynamic>) return decoded;
+    } catch (_) {}
+    return null;
+  }
+
+  factory SecurityEvent.fromJson(Map<String, dynamic> json) {
+    return SecurityEvent(
+      id: (json['id'] as num).toInt(),
+      tsMs: (json['ts_ms'] as num).toInt(),
+      eventType: EventType.fromWire(json['event_type'] as String?),
+      binaryId: (json['binary_id'] as num?)?.toInt(),
+      pid: (json['pid'] as num?)?.toInt(),
+      parentPid: (json['parent_pid'] as num?)?.toInt(),
+      severity: Severity.fromWire(json['severity'] as String?),
+      summary: json['summary'] as String? ?? '',
+      detailsJson: json['details_json'] as String? ?? '{}',
+    );
+  }
+}
+
+class TimelinePin {
+  const TimelinePin({
+    required this.id,
+    required this.tsMs,
+    required this.label,
+    required this.note,
+    required this.createdAtMs,
+  });
+
+  final int id;
+  final int tsMs;
+  final String label;
+  final String note;
+  final int createdAtMs;
+
+  factory TimelinePin.fromJson(Map<String, dynamic> json) {
+    return TimelinePin(
+      id: (json['id'] as num).toInt(),
+      tsMs: (json['ts_ms'] as num).toInt(),
+      label: json['label'] as String? ?? '',
+      note: json['note'] as String? ?? '',
+      createdAtMs: (json['created_at_ms'] as num).toInt(),
+    );
+  }
+}
+
+class BinaryDetail {
+  const BinaryDetail({
+    required this.binary,
+    required this.recentEvents,
+    required this.recentMetrics,
+  });
+
+  final BinaryInfo binary;
+  final List<SecurityEvent> recentEvents;
+  final List<AppMetricSample> recentMetrics;
+
+  factory BinaryDetail.fromJson(Map<String, dynamic> json) {
+    return BinaryDetail(
+      binary: BinaryInfo.fromJson(json['binary'] as Map<String, dynamic>),
+      recentEvents: (json['recent_events'] as List<dynamic>? ?? const [])
+          .map((e) => SecurityEvent.fromJson(e as Map<String, dynamic>))
+          .toList(),
+      recentMetrics: (json['recent_metrics'] as List<dynamic>? ?? const [])
+          .map((e) => AppMetricSample.fromJson(e as Map<String, dynamic>))
+          .toList(),
+    );
+  }
+}
+
+class HealthStatus {
+  const HealthStatus({
+    required this.version,
+    required this.uptimeSecs,
+    required this.dataDir,
+    required this.sys1sRows,
+    required this.app1sRows,
+    required this.binaryCount,
+    required this.eventCount,
+    required this.activeModules,
+  });
+
+  final String version;
+  final int uptimeSecs;
+  final String dataDir;
+  final int sys1sRows;
+  final int app1sRows;
+  final int binaryCount;
+  final int eventCount;
+  final List<String> activeModules;
+
+  factory HealthStatus.fromJson(Map<String, dynamic> json) {
+    return HealthStatus(
+      version: json['version'] as String? ?? '0.1.0',
+      uptimeSecs: (json['uptime_secs'] as num? ?? 0).toInt(),
+      dataDir: json['data_dir'] as String? ?? '',
+      sys1sRows: (json['sys_1s_rows'] as num? ?? 0).toInt(),
+      app1sRows: (json['app_1s_rows'] as num? ?? 0).toInt(),
+      binaryCount: (json['binary_count'] as num? ?? 0).toInt(),
+      eventCount: (json['event_count'] as num? ?? 0).toInt(),
+      activeModules: (json['active_modules'] as List<dynamic>? ?? const [])
+          .map((e) => e.toString())
+          .toList(),
+    );
+  }
+}
+
+class LiveSnapshot {
+  const LiveSnapshot({
+    required this.system,
+    required this.processes,
+  });
+
+  final SystemSample system;
+  final List<RunningProcess> processes;
+
+  factory LiveSnapshot.fromJson(Map<String, dynamic> json) {
+    return LiveSnapshot(
+      system: SystemSample.fromJson(json['system'] as Map<String, dynamic>),
+      processes: (json['processes'] as List<dynamic>? ?? const [])
+          .map((e) => RunningProcess.fromJson(e as Map<String, dynamic>))
+          .toList(),
+    );
+  }
+}
+
+sealed class WsMessage {
+  const WsMessage();
+
+  static WsMessage? fromJson(Map<String, dynamic> json) {
+    final kind = json['kind'] as String?;
+    final payload = json['payload'];
+    if (payload is! Map<String, dynamic>) return null;
+    return switch (kind) {
+      'snapshot' => WsSnapshotMessage(LiveSnapshot.fromJson(payload)),
+      'event' => WsEventMessage(SecurityEvent.fromJson(payload)),
+      _ => null,
+    };
+  }
+}
+
+class AppRule {
+  const AppRule({
+    required this.id,
+    required this.name,
+    required this.binaryPath,
+    required this.signerCn,
+    required this.action,
+    required this.enabled,
+    required this.createdAtMs,
+  });
+
+  final int id;
+  final String name;
+  final String? binaryPath;
+  final String? signerCn;
+  final String action;
+  final bool enabled;
+  final int createdAtMs;
+
+  factory AppRule.fromJson(Map<String, dynamic> json) {
+    return AppRule(
+      id: (json['id'] as num).toInt(),
+      name: json['name'] as String,
+      binaryPath: json['binary_path'] as String?,
+      signerCn: json['signer_cn'] as String?,
+      action: json['action'] as String,
+      enabled: json['enabled'] as bool? ?? true,
+      createdAtMs: (json['created_at_ms'] as num).toInt(),
+    );
+  }
+}
+
+class ControlActionResult {
+  const ControlActionResult({
+    required this.ok,
+    required this.message,
+    required this.affectedPids,
+    required this.elevationRequired,
+  });
+
+  final bool ok;
+  final String message;
+  final List<int> affectedPids;
+  final bool elevationRequired;
+
+  factory ControlActionResult.fromJson(Map<String, dynamic> json) {
+    return ControlActionResult(
+      ok: json['ok'] as bool? ?? false,
+      message: json['message'] as String? ?? '',
+      affectedPids: (json['affected_pids'] as List<dynamic>? ?? const [])
+          .map((e) => (e as num).toInt())
+          .toList(),
+      elevationRequired: json['elevation_required'] as bool? ?? false,
+    );
+  }
+}
+
+enum AlertMode {
+  showAlert('show_alert', 'Show Alert'),
+  logOnly('log_only', "Don't Show Alert"),
+  disabled('disabled', 'Disable Detection');
+
+  const AlertMode(this.wireName, this.label);
+
+  final String wireName;
+  final String label;
+
+  static AlertMode fromWire(String? value) {
+    for (final m in AlertMode.values) {
+      if (m.wireName == value) return m;
+    }
+    return AlertMode.logOnly;
+  }
+}
+
+class AlertConfig {
+  const AlertConfig({
+    required this.enabled,
+    required this.doNotDisturb,
+    required this.nativeWindowsToasts,
+    required this.modes,
+    required this.excludedPaths,
+  });
+
+  final bool enabled;
+  final bool doNotDisturb;
+  final bool nativeWindowsToasts;
+  final Map<String, AlertMode> modes;
+  final List<String> excludedPaths;
+
+  factory AlertConfig.defaults() {
+    return const AlertConfig(
+      enabled: true,
+      doNotDisturb: false,
+      nativeWindowsToasts: false,
+      modes: {
+        'binary_first_seen': AlertMode.showAlert,
+        'hash_changed': AlertMode.showAlert,
+        'camera_access': AlertMode.showAlert,
+        'mic_access': AlertMode.showAlert,
+        'hosts_file_changed': AlertMode.showAlert,
+        'new_startup_app': AlertMode.showAlert,
+        'new_browser_extension': AlertMode.showAlert,
+        'unsigned_launch': AlertMode.logOnly,
+        'location_access': AlertMode.logOnly,
+        'timeline_pin': AlertMode.logOnly,
+      },
+      excludedPaths: [],
+    );
+  }
+
+  AlertMode modeFor(String eventKey) => modes[eventKey] ?? AlertMode.logOnly;
+
+  AlertConfig copyWith({
+    bool? enabled,
+    bool? doNotDisturb,
+    bool? nativeWindowsToasts,
+    Map<String, AlertMode>? modes,
+    List<String>? excludedPaths,
+  }) {
+    return AlertConfig(
+      enabled: enabled ?? this.enabled,
+      doNotDisturb: doNotDisturb ?? this.doNotDisturb,
+      nativeWindowsToasts: nativeWindowsToasts ?? this.nativeWindowsToasts,
+      modes: modes ?? this.modes,
+      excludedPaths: excludedPaths ?? this.excludedPaths,
+    );
+  }
+
+  Map<String, dynamic> toJson() {
+    return {
+      'enabled': enabled,
+      'do_not_disturb': doNotDisturb,
+      'native_windows_toasts': nativeWindowsToasts,
+      'modes': modes.map((k, v) => MapEntry(k, v.wireName)),
+      'excluded_paths': excludedPaths,
+    };
+  }
+
+  factory AlertConfig.fromJson(Map<String, dynamic> json) {
+    final rawModes = json['modes'] as Map<String, dynamic>? ?? const {};
+    final parsedModes = <String, AlertMode>{};
+    for (final entry in rawModes.entries) {
+      parsedModes[entry.key] = AlertMode.fromWire(entry.value?.toString());
+    }
+    return AlertConfig(
+      enabled: json['enabled'] as bool? ?? true,
+      doNotDisturb: json['do_not_disturb'] as bool? ?? false,
+      nativeWindowsToasts: json['native_windows_toasts'] as bool? ?? false,
+      modes: parsedModes,
+      excludedPaths: (json['excluded_paths'] as List<dynamic>? ?? const [])
+          .map((e) => e.toString())
+          .toList(),
+    );
+  }
+}
+
+class WsSnapshotMessage extends WsMessage {
+  const WsSnapshotMessage(this.snapshot);
+  final LiveSnapshot snapshot;
+}
+
+class WsEventMessage extends WsMessage {
+  const WsEventMessage(this.event);
+  final SecurityEvent event;
+}

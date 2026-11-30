@@ -1,0 +1,17 @@
+[package]
+name = "opencontrol-collectors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+opencontrol-common = { path = "../opencontrol-common" }
+sysinfo = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+png = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+windows = { workspace = true, features = ["Win32_Security_Cryptography_Catalog"] }

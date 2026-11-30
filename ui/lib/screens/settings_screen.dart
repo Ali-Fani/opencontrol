@@ -1,0 +1,1467 @@
+﻿import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../models/models.dart';
+import '../services/api_client.dart';
+import '../services/error_reporting_service.dart';
+import '../services/update_service.dart';
+import '../state/monitor_controller.dart';
+import '../state/settings_controller.dart';
+import '../state/theme_controller.dart';
+import '../utils/formatters.dart';
+import '../widgets/oc_dropdown.dart';
+import '../widgets/opencontrol_logo.dart';
+
+enum _SettingsSection {
+  general('General', Icons.tune_rounded),
+  appearance('Appearance', Icons.palette_outlined),
+  rulesData('Rules & Data', Icons.storage_outlined),
+  service('Service Health', Icons.monitor_heart_outlined),
+  about('About & Credits', Icons.info_outline_rounded);
+
+  const _SettingsSection(this.label, this.icon);
+
+  final String label;
+  final IconData icon;
+}
+
+class SettingsScreen extends StatefulWidget {
+  const SettingsScreen({
+    super.key,
+    required this.themeController,
+    required this.monitorController,
+    required this.settingsController,
+  });
+
+  final ThemeController themeController;
+  final MonitorController monitorController;
+  final SettingsController settingsController;
+
+  @override
+  State<SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends State<SettingsScreen> {
+  _SettingsSection _section = _SettingsSection.general;
+  final UpdateService _updateService = UpdateService();
+  late final TextEditingController _repoCtrl;
+  bool _checkingUpdate = false;
+  bool _downloadingUpdate = false;
+  double _downloadProgress = 0;
+  UpdateCheckResult? _updateResult;
+  String? _downloadError;
+
+  @override
+  void initState() {
+    super.initState();
+    _repoCtrl = TextEditingController(text: widget.settingsController.updateRepo);
+  }
+
+  @override
+  void dispose() {
+    _repoCtrl.dispose();
+    _updateService.dispose();
+    super.dispose();
+  }
+
+  Future<void> _checkForUpdates() async {
+    setState(() {
+      _checkingUpdate = true;
+      _downloadError = null;
+    });
+    await widget.settingsController.setUpdateRepo(_repoCtrl.text);
+    final res = await _updateService.checkForUpdates(
+      repo: widget.settingsController.updateRepo,
+    );
+    if (!mounted) return;
+    setState(() {
+      _checkingUpdate = false;
+      _updateResult = res;
+    });
+  }
+
+  Future<void> _downloadAndInstall(UpdateInfo info) async {
+    setState(() {
+      _downloadingUpdate = true;
+      _downloadProgress = 0;
+      _downloadError = null;
+    });
+    try {
+      await _updateService.downloadAndInstall(
+        info,
+        onProgress: (p) {
+          if (mounted) setState(() => _downloadProgress = p);
+        },
+      );
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _downloadingUpdate = false;
+          _downloadError = e.toString();
+        });
+      }
+    }
+  }
+
+  static const _landingTabs = [
+    (0, 'Monitor'),
+    (1, 'Apps'),
+    (2, 'Events'),
+    (3, 'Alerts'),
+  ];
+
+  String _landingTabLabel(int idx) {
+    for (final t in _landingTabs) {
+      if (t.$1 == idx) return t.$2;
+    }
+    return 'Monitor';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        widget.themeController,
+        widget.monitorController,
+        widget.settingsController,
+      ]),
+      builder: (context, _) {
+        final theme = Theme.of(context);
+        final accent = theme.colorScheme.primary;
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // Header + Segmented Section Switcher
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 20, 24, 14),
+              child: Row(
+                children: [
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Settings',
+                        style: theme.textTheme.headlineSmall?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        'Startup, defaults, appearance, rules, and local service diagnostics',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const Spacer(),
+                  Container(
+                    padding: const EdgeInsets.all(4),
+                    decoration: BoxDecoration(
+                      color: theme.cardTheme.color,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: theme.dividerTheme.color ?? Colors.white12,
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        for (final sec in _SettingsSection.values)
+                          _SectionTabButton(
+                            label: sec.label,
+                            icon: sec.icon,
+                            selected: _section == sec,
+                            accent: accent,
+                            onTap: () => setState(() => _section = sec),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const Divider(height: 1),
+            Expanded(
+              child: ListView(
+                padding: const EdgeInsets.all(24),
+                children: [
+                  switch (_section) {
+                    _SettingsSection.general => _buildGeneralSection(theme),
+                    _SettingsSection.appearance =>
+                      _buildAppearanceSection(theme),
+                    _SettingsSection.rulesData =>
+                      _buildRulesDataSection(theme),
+                    _SettingsSection.service => _buildServiceSection(theme),
+                    _SettingsSection.about => _buildAboutSection(theme),
+                  },
+                ],
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildGeneralSection(ThemeData theme) {
+    final settings = widget.settingsController;
+    final accent = theme.colorScheme.primary;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Startup & Window',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Control how OpenControl starts when you sign in to Windows.',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 16),
+                _SettingSwitchRow(
+                  icon: Icons.power_settings_new_rounded,
+                  title: 'Launch at Windows startup',
+                  subtitle: settings.launchAtStartup
+                      ? 'Registered in HKCU\\...\\Run (auto-starts on sign-in)'
+                      : 'Starts OpenControl automatically when you log in',
+                  value: settings.launchAtStartup,
+                  onChanged: settings.setLaunchAtStartup,
+                ),
+                if (settings.startupError != null) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    settings.startupError!,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: Colors.redAccent,
+                    ),
+                  ),
+                ],
+                const Divider(height: 24),
+                _SettingSwitchRow(
+                  icon: Icons.minimize_rounded,
+                  title: 'Start minimized to tray',
+                  subtitle:
+                      'Launch quietly in the system tray when started with --minimized',
+                  value: settings.startMinimized,
+                  onChanged: settings.setStartMinimized,
+                ),
+                const Divider(height: 24),
+                _SettingSwitchRow(
+                  icon: Icons.close_fullscreen_rounded,
+                  title: 'Close to system tray',
+                  subtitle:
+                      'Keep OpenControl running in the tray instead of exiting when closing the window',
+                  value: settings.closeToTray,
+                  onChanged: settings.setCloseToTray,
+                ),
+                const Divider(height: 24),
+                _SettingSwitchRow(
+                  icon: Icons.vertical_align_bottom_rounded,
+                  title: 'Minimize to system tray',
+                  subtitle:
+                      'Hide to the system tray instead of the taskbar when minimizing',
+                  value: settings.minimizeToTray,
+                  onChanged: settings.setMinimizeToTray,
+                ),
+                const Divider(height: 24),
+                _SettingSwitchRow(
+                  icon: Icons.notifications_paused_outlined,
+                  title: 'Always show tray icon',
+                  subtitle:
+                      'Keep the OpenControl icon visible in the Windows notification area',
+                  value: settings.showTrayIcon,
+                  onChanged: settings.setShowTrayIcon,
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Defaults & Safety',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 16),
+                _SettingControlRow(
+                  icon: Icons.schedule_rounded,
+                  title: 'Default timeline range',
+                  subtitle:
+                      'Initial history window loaded when OpenControl opens',
+                  control: OcDropdown<TimeRangePreset>(
+                    icon: Icons.schedule_rounded,
+                    label: settings.defaultTimeRange.longLabel,
+                    minMenuWidth: 170,
+                    alignRight: true,
+                    items: [
+                      for (final p in TimeRangePreset.values)
+                        OcMenuItem(
+                          value: p,
+                          label: p.longLabel,
+                          selected: p == settings.defaultTimeRange,
+                        ),
+                    ],
+                    onSelected: (preset) {
+                      settings.setDefaultTimeRange(preset);
+                      widget.monitorController.setTimeRange(preset);
+                    },
+                  ),
+                ),
+                const Divider(height: 24),
+                _SettingControlRow(
+                  icon: Icons.tab_rounded,
+                  title: 'Default landing tab',
+                  subtitle: 'Workspace view shown on application launch',
+                  control: OcDropdown<int>(
+                    label: _landingTabLabel(settings.defaultTabIndex),
+                    minMenuWidth: 150,
+                    alignRight: true,
+                    items: [
+                      for (final t in _landingTabs)
+                        OcMenuItem(
+                          value: t.$1,
+                          label: t.$2,
+                          selected: t.$1 == settings.defaultTabIndex,
+                        ),
+                    ],
+                    onSelected: settings.setDefaultTabIndex,
+                  ),
+                ),
+                const Divider(height: 24),
+                _SettingSwitchRow(
+                  icon: Icons.gpp_maybe_outlined,
+                  title: 'Confirm before killing apps',
+                  subtitle:
+                      'Prompt for confirmation before terminating running processes',
+                  value: settings.confirmBeforeKill,
+                  onChanged: settings.setConfirmBeforeKill,
+                ),
+                const Divider(height: 24),
+                _SettingSwitchRow(
+                  icon: Icons.bug_report_outlined,
+                  title: 'Send anonymous error reports (Opt-in)',
+                  subtitle:
+                      'Reports non-fatal errors and crashes with redacted paths — no PII, no analytics',
+                  value: settings.anonymousErrorReporting,
+                  onChanged: settings.setAnonymousErrorReporting,
+                ),
+                const SizedBox(height: 8),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    onPressed: () {
+                      showDialog<void>(
+                        context: context,
+                        builder: (ctx) => AlertDialog(
+                          title: const Text('Sample Anonymous Error Report'),
+                          content: SizedBox(
+                            width: 480,
+                            child: SelectableText(
+                              ErrorReportingService.samplePayloadJson(),
+                              style: const TextStyle(
+                                fontFamily: 'Consolas',
+                                fontSize: 11.5,
+                              ),
+                            ),
+                          ),
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.of(ctx).pop(),
+                              child: const Text('Close'),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                    icon: const Icon(Icons.visibility_outlined, size: 15),
+                    label: const Text('Preview Sample Report'),
+                  ),
+                ),
+                const SizedBox(height: 18),
+                Row(
+                  children: [
+                    Icon(
+                      Icons.check_circle_outline,
+                      size: 14,
+                      color: accent,
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      'Settings are saved locally to ui_settings.json',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const Spacer(),
+                    OutlinedButton.icon(
+                      onPressed: settings.quitApp,
+                      icon: const Icon(Icons.power_settings_new_rounded,
+                          size: 15),
+                      label: const Text('Quit OpenControl'),
+                    ),
+                    const SizedBox(width: 8),
+                    TextButton.icon(
+                      onPressed: () => settings.resetDefaults(
+                        themeController: widget.themeController,
+                      ),
+                      icon: const Icon(Icons.refresh, size: 16),
+                      label: const Text('Reset Settings to Defaults'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildAppearanceSection(ThemeData theme) {
+    final accent = theme.colorScheme.primary;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(18),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Text(
+                  'Themes',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const Spacer(),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: accent.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    'Saved automatically',
+                    style: TextStyle(
+                      color: accent,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 12,
+              runSpacing: 12,
+              children: AppThemePreset.values.map((preset) {
+                final selected = widget.themeController.themePreset == preset;
+                return _ThemePreviewCard(
+                  preset: preset,
+                  selected: selected,
+                  onTap: () => widget.themeController.setThemePreset(preset),
+                );
+              }).toList(),
+            ),
+            const SizedBox(height: 22),
+            Text('Accent Color', style: theme.textTheme.labelMedium),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 10,
+              runSpacing: 10,
+              children: AccentPreset.values.map((preset) {
+                final selected = widget.themeController.accent == preset;
+                return ChoiceChip(
+                  avatar: CircleAvatar(
+                    backgroundColor: preset.color,
+                    radius: 8,
+                  ),
+                  label: Text(preset.label),
+                  selected: selected,
+                  onSelected: (_) => widget.themeController.setAccent(preset),
+                );
+              }).toList(),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildRulesDataSection(ThemeData theme) {
+    final rules = widget.monitorController.rules;
+    final health = widget.monitorController.health;
+    final dataDir = (health != null && health.dataDir.isNotEmpty)
+        ? health.dataDir
+        : widget.settingsController.defaultDataDir;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Text(
+                      'Active App Control Rules (${rules.length})',
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const Spacer(),
+                    OutlinedButton.icon(
+                      onPressed: widget.monitorController.refreshRules,
+                      icon: const Icon(Icons.refresh, size: 15),
+                      label: const Text('Refresh'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                if (rules.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    child: Text(
+                      'No active rules configured. Use the action menu on any app in Monitor or Apps to disable, block network, or pin CPU priority.',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  )
+                else
+                  Column(
+                    children: [
+                      for (int i = 0; i < rules.length; i++) ...[
+                        if (i > 0) const Divider(height: 12),
+                        _RuleRow(rule: rules[i]),
+                      ],
+                    ],
+                  ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Local Storage & Retention Policy',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  'Telemetry is stored locally in SQLite WAL databases '
+                  '(metadata.db, metrics.db, events.db) with automatic '
+                  '1s â†’ 10s â†’ 1m rollups and background pruning.',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
+                  decoration: BoxDecoration(
+                    color:
+                        theme.scaffoldBackgroundColor.withValues(alpha: 0.55),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: theme.dividerTheme.color ?? Colors.white12,
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.folder_outlined,
+                        size: 16,
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: SelectableText(
+                          dataDir,
+                          style: const TextStyle(
+                            fontFamily: 'Consolas',
+                            fontSize: 12,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      IconButton(
+                        tooltip: 'Copy path',
+                        icon: const Icon(Icons.copy_rounded, size: 16),
+                        onPressed: () {
+                          Clipboard.setData(ClipboardData(text: dataDir));
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text('Data folder path copied'),
+                              duration: Duration(seconds: 2),
+                            ),
+                          );
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 12),
+                FilledButton.tonalIcon(
+                  onPressed: () => widget.settingsController
+                      .openDataFolder(health?.dataDir),
+                  icon: const Icon(Icons.folder_open_outlined, size: 17),
+                  label: const Text('Open Data Folder'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildServiceSection(ThemeData theme) {
+    final health = widget.monitorController.health;
+    final conn = widget.monitorController.connectionStatus;
+    final isConnected = conn == ConnectionStateStatus.connected;
+    final statusColor = isConnected
+        ? const Color(0xFF10B981)
+        : (conn == ConnectionStateStatus.connecting
+            ? Colors.amber
+            : Colors.redAccent);
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(18),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Text(
+                  'OpenControl Service Status',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: statusColor.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    conn.name.toUpperCase(),
+                    style: TextStyle(
+                      color: statusColor,
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+                const Spacer(),
+                OutlinedButton.icon(
+                  onPressed: widget.monitorController.reconnect,
+                  icon: const Icon(Icons.sync_rounded, size: 16),
+                  label: const Text('Reconnect'),
+                ),
+                const SizedBox(width: 8),
+                OutlinedButton.icon(
+                  onPressed: widget.monitorController.refreshHealth,
+                  icon: const Icon(Icons.refresh, size: 16),
+                  label: const Text('Refresh'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            const _InfoRow(
+              label: 'API Endpoint',
+              value: 'http://127.0.0.1:47621/api/v1',
+            ),
+            if (health != null) ...[
+              _InfoRow(label: 'Service Version', value: health.version),
+              _InfoRow(
+                label: 'Uptime',
+                value: Formatters.uptime(health.uptimeSecs),
+              ),
+              _InfoRow(
+                label: 'Data Directory',
+                value: health.dataDir.isNotEmpty
+                    ? health.dataDir
+                    : 'Default AppData',
+              ),
+              _InfoRow(
+                label: 'System 1s Samples',
+                value: Formatters.count(health.sys1sRows),
+              ),
+              _InfoRow(
+                label: 'App 1s Samples',
+                value: Formatters.count(health.app1sRows),
+              ),
+              _InfoRow(
+                label: 'Tracked Binaries',
+                value: Formatters.count(health.binaryCount),
+              ),
+              _InfoRow(
+                label: 'Security Events',
+                value: Formatters.count(health.eventCount),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SizedBox(
+                    width: 180,
+                    child: Text(
+                      'Active Modules',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                  Expanded(
+                    child: Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: health.activeModules
+                          .map(
+                            (m) => Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 3,
+                              ),
+                              decoration: BoxDecoration(
+                                color: theme.colorScheme.primary
+                                    .withValues(alpha: 0.12),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Text(
+                                m,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                  color: theme.colorScheme.primary,
+                                ),
+                              ),
+                            ),
+                          )
+                          .toList(),
+                    ),
+                  ),
+                ],
+              ),
+            ] else
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(
+                  widget.monitorController.lastError ??
+                      'Waiting for OpenControl service on 127.0.0.1:47621...',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  static const _rustCredits = [
+    ('axum', 'HTTP & WebSocket API server', 'MIT'),
+    ('tokio', 'Asynchronous runtime', 'MIT'),
+    ('rusqlite + SQLite', 'Embedded WAL time-series & event DB', 'MIT / Public Domain'),
+    ('sysinfo', 'System CPU, memory, disk & process metrics', 'MIT'),
+    ('windows-rs', 'User-mode Win32 API bindings', 'MIT OR Apache-2.0'),
+    ('serde / serde_json', 'Configuration & wire serialization', 'MIT OR Apache-2.0'),
+    ('sha2 / hex', 'SHA-256 binary digest verification', 'MIT OR Apache-2.0'),
+    ('png', 'Application icon PNG encoding', 'MIT OR Apache-2.0'),
+    ('sentry', 'Optional anonymous error reporting', 'Apache-2.0'),
+    ('chrono / clap / tracing', 'Timestamps, CLI flags & diagnostics', 'MIT / Apache-2.0'),
+  ];
+
+  static const _dartCredits = [
+    ('Flutter', 'Cross-platform UI framework & Windows runner', 'BSD-3-Clause'),
+    ('http', 'Local REST client & GitHub release checks', 'BSD-3-Clause'),
+    ('web_socket_channel', 'Live WebSocket telemetry stream', 'BSD-3-Clause'),
+    ('intl', 'Date, time & number formatting', 'BSD-3-Clause'),
+    ('sentry', 'Optional anonymous UI error reporting', 'MIT'),
+    ('Inno Setup', 'Custom Windows x64 installer packaging', 'Inno Setup License'),
+  ];
+
+  Widget _buildAboutSection(ThemeData theme) {
+    final accent = theme.colorScheme.primary;
+    final settings = widget.settingsController;
+    final updateInfo = _updateResult?.info;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    OpenControlLogo(size: 40, color: accent),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'OpenControl v$kAppVersion',
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '100% Free and Open-Source (GNU GPL v3.0) Windows system monitor, privacy watcher, and application controller.',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const Divider(height: 24),
+                Text(
+                  'GitHub Auto-Updates',
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                _SettingSwitchRow(
+                  icon: Icons.system_update_alt_rounded,
+                  title: 'Check for updates automatically',
+                  subtitle:
+                      'Query GitHub Releases on startup for newer installer or portable builds',
+                  value: settings.autoCheckUpdates,
+                  onChanged: settings.setAutoCheckUpdates,
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _repoCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'GitHub Repository (owner/repo)',
+                          hintText: kDefaultGithubRepo,
+                        ),
+                        onSubmitted: (_) => _checkForUpdates(),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    FilledButton.tonalIcon(
+                      onPressed: _checkingUpdate ? null : _checkForUpdates,
+                      icon: _checkingUpdate
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.refresh_rounded, size: 16),
+                      label: Text(
+                        _checkingUpdate ? 'Checking...' : 'Check for Updates',
+                      ),
+                    ),
+                  ],
+                ),
+                if (_updateResult != null) ...[
+                  const SizedBox(height: 12),
+                  if (_updateResult!.error != null)
+                    Text(
+                      _updateResult!.error!,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: Colors.amber,
+                      ),
+                    )
+                  else if (_updateResult!.hasUpdate && updateInfo != null)
+                    Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: accent.withValues(alpha: 0.10),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: accent.withValues(alpha: 0.35),
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Icon(Icons.new_releases_outlined,
+                                  size: 18, color: accent),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  'Update available: ${updateInfo.latestVersion} (${updateInfo.assetName})',
+                                  style: theme.textTheme.labelLarge?.copyWith(
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                              FilledButton.icon(
+                                onPressed: _downloadingUpdate
+                                    ? null
+                                    : () => _downloadAndInstall(updateInfo),
+                                icon: const Icon(Icons.download_rounded,
+                                    size: 16),
+                                label: Text(
+                                  _downloadingUpdate
+                                      ? 'Downloading...'
+                                      : (updateInfo.isInstaller
+                                          ? 'Download & Install'
+                                          : 'Download ZIP'),
+                                ),
+                              ),
+                            ],
+                          ),
+                          if (_downloadingUpdate) ...[
+                            const SizedBox(height: 8),
+                            LinearProgressIndicator(value: _downloadProgress),
+                          ],
+                          if (_downloadError != null) ...[
+                            const SizedBox(height: 6),
+                            Text(
+                              _downloadError!,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: Colors.redAccent,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    )
+                  else
+                    Row(
+                      children: [
+                        const Icon(
+                          Icons.check_circle_outline,
+                          size: 16,
+                          color: Color(0xFF10B981),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          'You are running the latest version (v$kAppVersion).',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: const Color(0xFF10B981),
+                          ),
+                        ),
+                      ],
+                    ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Open-Source Libraries & Credits',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'OpenControl is made possible by these open-source projects:',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  'Rust Backend Crates',
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                    color: accent,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                for (final item in _rustCredits)
+                  _CreditRow(
+                    name: item.$1,
+                    purpose: item.$2,
+                    license: item.$3,
+                  ),
+                const SizedBox(height: 14),
+                Text(
+                  'Flutter UI & Packaging',
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                    color: accent,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                for (final item in _dartCredits)
+                  _CreditRow(
+                    name: item.$1,
+                    purpose: item.$2,
+                    license: item.$3,
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _CreditRow extends StatelessWidget {
+  const _CreditRow({
+    required this.name,
+    required this.purpose,
+    required this.license,
+  });
+
+  final String name;
+  final String purpose;
+  final String license;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        children: [
+          SizedBox(
+            width: 170,
+            child: Text(
+              name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          Expanded(
+            child: Text(
+              purpose,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+            decoration: BoxDecoration(
+              color: theme.colorScheme.onSurface.withValues(alpha: 0.06),
+              borderRadius: BorderRadius.circular(5),
+            ),
+            child: Text(
+              license,
+              style: TextStyle(
+                fontSize: 10,
+                fontWeight: FontWeight.w600,
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SectionTabButton extends StatelessWidget {
+  const _SectionTabButton({
+    required this.label,
+    required this.icon,
+    required this.selected,
+    required this.accent,
+    required this.onTap,
+  });
+
+  final String label;
+  final IconData icon;
+  final bool selected;
+  final Color accent;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return InkWell(
+      borderRadius: BorderRadius.circular(7),
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 100),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+        decoration: BoxDecoration(
+          color: selected ? accent.withValues(alpha: 0.16) : Colors.transparent,
+          borderRadius: BorderRadius.circular(7),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 15,
+              color: selected ? accent : theme.colorScheme.onSurfaceVariant,
+            ),
+            const SizedBox(width: 6),
+            Text(
+              label,
+              style: theme.textTheme.labelMedium?.copyWith(
+                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                color: selected ? accent : theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+}
+
+class _SettingSwitchRow extends StatelessWidget {
+  const _SettingSwitchRow({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.value,
+    required this.onChanged,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final bool value;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return _SettingControlRow(
+      icon: icon,
+      title: title,
+      subtitle: subtitle,
+      control: Switch(value: value, onChanged: onChanged),
+    );
+  }
+}
+
+class _SettingControlRow extends StatelessWidget {
+  const _SettingControlRow({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.control,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final Widget control;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Row(
+      children: [
+        Container(
+          width: 34,
+          height: 34,
+          decoration: BoxDecoration(
+            color: theme.colorScheme.onSurface.withValues(alpha: 0.05),
+            borderRadius: BorderRadius.circular(8),
+          ),
+          alignment: Alignment.center,
+          child: Icon(
+            icon,
+            size: 18,
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                title,
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                subtitle,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(width: 12),
+        control,
+      ],
+    );
+  }
+}
+
+class _RuleRow extends StatelessWidget {
+  const _RuleRow({required this.rule});
+
+  final AppRule rule;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final Color badgeColor = switch (rule.action) {
+      'disable' => Colors.redAccent,
+      'block_network' => Colors.amber,
+      _ => theme.colorScheme.primary,
+    };
+    return Row(
+      children: [
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                rule.name,
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              if (rule.binaryPath != null)
+                Text(
+                  rule.binaryPath!,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontFamily: 'Consolas',
+                    fontSize: 11,
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+            ],
+          ),
+        ),
+        const SizedBox(width: 10),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+          decoration: BoxDecoration(
+            color: badgeColor.withValues(alpha: 0.14),
+            borderRadius: BorderRadius.circular(6),
+          ),
+          child: Text(
+            rule.action,
+            style: TextStyle(
+              color: badgeColor,
+              fontSize: 11,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _InfoRow extends StatelessWidget {
+  const _InfoRow({required this.label, required this.value});
+
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 5),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 180,
+            child: Text(
+              label,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+          Expanded(
+            child: SelectableText(
+              value,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ThemePreviewCard extends StatelessWidget {
+  const _ThemePreviewCard({
+    required this.preset,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final AppThemePreset preset;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isLight = preset.brightness == Brightness.light;
+    final textColor = isLight ? const Color(0xFF0F172A) : Colors.white;
+    final subColor =
+        isLight ? const Color(0xFF64748B) : const Color(0xFF94A3B8);
+
+    return InkWell(
+      borderRadius: BorderRadius.circular(12),
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        width: 196,
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: preset.scaffoldBg,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: selected ? theme.colorScheme.primary : preset.borderColor,
+            width: selected ? 2 : 1,
+          ),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Container(
+              height: 36,
+              padding: const EdgeInsets.all(6),
+              decoration: BoxDecoration(
+                color: preset.cardBg,
+                borderRadius: BorderRadius.circular(7),
+                border: Border.all(color: preset.borderColor),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Container(
+                      height: 8,
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(4),
+                        gradient: LinearGradient(
+                          colors: [
+                            preset.defaultAccent.color,
+                            preset.midHeat,
+                            preset.peakHeat,
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  if (selected)
+                    Icon(
+                      Icons.check_circle,
+                      size: 16,
+                      color: theme.colorScheme.primary,
+                    )
+                  else
+                    Container(
+                      width: 14,
+                      height: 14,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: preset.defaultAccent.color,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              preset.label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: textColor,
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 2),
+            Text(
+              preset.subtitle,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: subColor,
+                fontSize: 11,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+}

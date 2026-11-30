@@ -1,0 +1,567 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod api;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use clap::Parser;
+use opencontrol_collectors::{IconCache, PrivacyWatcher, SystemCollector};
+use opencontrol_common::{
+    AlertConfig, AlertMode, AppConfig, AppMetricSample, BinaryUpsertOutcome, CpuPriority,
+    EventType, LiveSnapshot, RunningProcess, SecurityEvent, Severity, TelemetryConfig, WsMessage,
+};
+use opencontrol_storage::Storage;
+use tokio::sync::{RwLock, broadcast};
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Parser)]
+#[command(name = "opencontrol-service", version, about = "OpenControl Windows monitoring service")]
+struct Cli {
+    /// Run in developer mode (foreground console, %LOCALAPPDATA%\OpenControl data dir)
+    #[arg(long)]
+    dev: bool,
+
+    /// HTTP/WebSocket bind port (default 47621)
+    #[arg(long, default_value_t = 47621)]
+    port: u16,
+
+    /// Override data directory for SQLite databases
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+
+    /// Run collector for N seconds, print DB row counts, and exit
+    #[arg(long)]
+    smoke_test: Option<u64>,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let mut config = AppConfig::new(cli.dev || cli.smoke_test.is_some());
+    config.bind_addr = format!("127.0.0.1:{}", cli.port);
+    if let Some(dir) = cli.data_dir {
+        config.data_dir = dir;
+    }
+
+    let storage = Storage::open(&config)?;
+    let collector_inner = SystemCollector::new();
+    if let Ok(existing_bins) = storage.list_binaries(None, false, 5000) {
+        collector_inner.seed_signatures(&existing_bins);
+    }
+    let collector = Arc::new(Mutex::new(collector_inner));
+    let latest_snapshot: Arc<RwLock<Option<LiveSnapshot>>> = Arc::new(RwLock::new(None));
+    let (ws_tx, _) = broadcast::channel::<WsMessage>(256);
+
+    let alerts_path = config.data_dir.join("alerts.json");
+    let initial_alert_config: AlertConfig = std::fs::read_to_string(&alerts_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let alert_config = Arc::new(RwLock::new(initial_alert_config));
+
+    let telemetry_path = config.data_dir.join("telemetry.json");
+    let initial_telemetry: TelemetryConfig = std::fs::read_to_string(&telemetry_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let telemetry_enabled = Arc::new(AtomicBool::new(initial_telemetry.enabled));
+    let _sentry_guard = init_anonymous_sentry(telemetry_enabled.clone());
+
+    let auth_token = Arc::new(generate_auth_token()?);
+    let token_path = config.data_dir.join("auth.token");
+    if let Err(e) = std::fs::write(&token_path, auth_token.as_str()) {
+        tracing::warn!(error = %e, path = %token_path.display(), "failed to write local auth token");
+    }
+
+    if let Some(secs) = cli.smoke_test {
+        tracing::info!(secs, data_dir = %config.data_dir.display(), "running OpenControl smoke test");
+        for i in 0..secs.max(1) {
+            let snap = collect_once(collector.clone(), storage.clone(), ws_tx.clone()).await?;
+            tracing::info!(
+                tick = i + 1,
+                cpu_pct = snap.system.cpu_pct,
+                mem_used_mb = snap.system.mem_used_bytes / (1024 * 1024),
+                processes = snap.system.process_count,
+                "smoke tick recorded"
+            );
+            *latest_snapshot.write().await = Some(snap);
+            if i + 1 < secs {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        let (sys_rows, app_rows, bin_count, ev_count) = storage.get_stats()?;
+        println!(
+            "SMOKE_TEST_OK sys_1s_rows={sys_rows} app_1s_rows={app_rows} binary_count={bin_count} event_count={ev_count}"
+        );
+        return Ok(());
+    }
+
+    // Spawn 1-second collector loop
+    {
+        let collector = collector.clone();
+        let storage = storage.clone();
+        let latest_snapshot = latest_snapshot.clone();
+        let ws_tx = ws_tx.clone();
+        let interval = Duration::from_millis(config.sample_interval_ms.max(250));
+        tokio::spawn(async move {
+            loop {
+                let tick_start = Instant::now();
+                match collect_once(collector.clone(), storage.clone(), ws_tx.clone()).await {
+                    Ok(snap) => {
+                        *latest_snapshot.write().await = Some(snap.clone());
+                        let _ = ws_tx.send(WsMessage::Snapshot(snap));
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "collector tick failed");
+                        sentry::capture_message(
+                            &format!("collector tick failed: {e}"),
+                            sentry::Level::Error,
+                        );
+                    }
+                }
+                let elapsed = tick_start.elapsed();
+                if elapsed < interval {
+                    tokio::time::sleep(interval - elapsed).await;
+                }
+            }
+        });
+    }
+
+    // Spawn 60-second rollup & retention loop
+    {
+        let storage = storage.clone();
+        let retention = config.retention.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let st = storage.clone();
+                let ret = retention.clone();
+                let now_ms = Utc::now().timestamp_millis();
+                if let Err(e) =
+                    tokio::task::spawn_blocking(move || st.run_rollup_and_prune(now_ms, &ret)).await
+                {
+                    tracing::error!(error = %e, "rollup task join failed");
+                    sentry::capture_message(
+                        &format!("rollup task join failed: {e}"),
+                        sentry::Level::Error,
+                    );
+                }
+            }
+        });
+    }
+
+    // Spawn 3-second privacy & integrity watcher loop (Cam/Mic/Loc, Hosts, Startup, Extensions)
+    {
+        let watcher = Arc::new(Mutex::new(PrivacyWatcher::new()));
+        let storage = storage.clone();
+        let ws_tx = ws_tx.clone();
+        let alert_cfg = alert_config.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                let cfg_snapshot = alert_cfg.read().await.clone();
+                let w = watcher.clone();
+                let st = storage.clone();
+                let tx = ws_tx.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let ts_ms = Utc::now().timestamp_millis();
+                    let events = match w.lock() {
+                        Ok(mut guard) => guard.poll(ts_ms),
+                        Err(_) => return,
+                    };
+                    for mut ev in events {
+                        let mode = cfg_snapshot
+                            .modes
+                            .get(ev.event_type.as_str())
+                            .copied()
+                            .unwrap_or(AlertMode::LogOnly);
+                        if mode == AlertMode::Disabled {
+                            continue;
+                        }
+                        if let Ok(id) = st.insert_event(&ev) {
+                            ev.id = id;
+                            let _ = tx.send(WsMessage::Event(ev));
+                        }
+                    }
+                })
+                .await;
+            }
+        });
+    }
+
+    let state = api::AppState {
+        storage,
+        config: config.clone(),
+        started_at: Instant::now(),
+        latest_snapshot,
+        ws_tx,
+        icon_cache: IconCache::new(),
+        alert_config,
+        telemetry_enabled,
+        auth_token,
+    };
+
+    let app = api::router(state);
+    let listener = tokio::net::TcpListener::bind(&config.bind_addr).await?;
+    tracing::info!(addr = %config.bind_addr, "opencontrol-service listening");
+    axum::serve(listener, app).await?;
+
+    Ok(())
+}
+
+async fn collect_once(
+    collector: Arc<Mutex<SystemCollector>>,
+    storage: Storage,
+    ws_tx: broadcast::Sender<WsMessage>,
+) -> Result<LiveSnapshot, String> {
+    tokio::task::spawn_blocking(move || -> Result<LiveSnapshot, String> {
+        let ts_ms = Utc::now().timestamp_millis();
+        let tick = {
+            let mut guard = collector
+                .lock()
+                .map_err(|e| format!("collector lock poisoned: {e}"))?;
+            guard.sample(ts_ms)
+        };
+
+        storage
+            .insert_system_sample(&tick.system)
+            .map_err(|e| e.to_string())?;
+
+        // Upsert binaries & aggregate per-binary metrics
+        let mut path_to_binary_id: HashMap<String, i64> = HashMap::new();
+        let mut app_agg: HashMap<i64, AppMetricSample> = HashMap::new();
+        let mut running_processes = Vec::with_capacity(tick.processes.len());
+        let mut pending_events = Vec::new();
+
+        for proc in &tick.processes {
+            let binary_id = if let Some(&id) = path_to_binary_id.get(&proc.path) {
+                id
+            } else {
+                let (id, outcome) = storage
+                    .upsert_binary(
+                        &proc.path,
+                        &proc.name,
+                        proc.metadata.sha256.as_deref(),
+                        proc.metadata.file_size,
+                        proc.metadata.company.as_deref(),
+                        proc.metadata.description.as_deref(),
+                        proc.metadata.file_version.as_deref(),
+                        proc.metadata.signer_cn.as_deref(),
+                        proc.metadata.is_signed,
+                        ts_ms,
+                    )
+                    .map_err(|e| e.to_string())?;
+
+                match outcome {
+                    BinaryUpsertOutcome::FirstSeen => {
+                        pending_events.push(SecurityEvent {
+                            id: 0,
+                            ts_ms,
+                            event_type: EventType::BinaryFirstSeen,
+                            binary_id: Some(id),
+                            pid: Some(proc.pid),
+                            parent_pid: proc.parent_pid,
+                            severity: if proc.metadata.is_signed {
+                                Severity::Info
+                            } else {
+                                Severity::Notice
+                            },
+                            summary: format!("New binary observed: {}", proc.name),
+                            details_json: serde_json::json!({
+                                "path": proc.path,
+                                "is_signed": proc.metadata.is_signed,
+                                "signer_cn": proc.metadata.signer_cn,
+                            })
+                            .to_string(),
+                        });
+                    }
+                    BinaryUpsertOutcome::HashChanged => {
+                        pending_events.push(SecurityEvent {
+                            id: 0,
+                            ts_ms,
+                            event_type: EventType::HashChanged,
+                            binary_id: Some(id),
+                            pid: Some(proc.pid),
+                            parent_pid: proc.parent_pid,
+                            severity: Severity::Warning,
+                            summary: format!("Binary updated / hash changed: {}", proc.name),
+                            details_json: serde_json::json!({
+                                "path": proc.path,
+                                "sha256": proc.metadata.sha256,
+                            })
+                            .to_string(),
+                        });
+                    }
+                    BinaryUpsertOutcome::Existing => {}
+                }
+
+                path_to_binary_id.insert(proc.path.clone(), id);
+                id
+            };
+
+            let entry = app_agg.entry(binary_id).or_insert_with(|| AppMetricSample {
+                ts_ms,
+                binary_id,
+                cpu_pct: 0.0,
+                mem_bytes: 0,
+                disk_read_bps: 0,
+                disk_write_bps: 0,
+                net_rx_bps: 0,
+                net_tx_bps: 0,
+                gpu_pct: None,
+                instance_count: 0,
+            });
+            entry.cpu_pct += proc.cpu_pct;
+            entry.mem_bytes = entry.mem_bytes.saturating_add(proc.mem_bytes);
+            entry.disk_read_bps = entry.disk_read_bps.saturating_add(proc.disk_read_bps);
+            entry.disk_write_bps = entry.disk_write_bps.saturating_add(proc.disk_write_bps);
+            if let Some(g) = proc.gpu_pct {
+                entry.gpu_pct = Some(entry.gpu_pct.unwrap_or(0.0) + g);
+            }
+            entry.instance_count += 1;
+
+            running_processes.push(RunningProcess {
+                pid: proc.pid,
+                parent_pid: proc.parent_pid,
+                binary_id,
+                name: proc.name.clone(),
+                path: proc.path.clone(),
+                user: proc.user.clone(),
+                start_time_ms: proc.start_time_ms,
+                cpu_pct: proc.cpu_pct,
+                mem_bytes: proc.mem_bytes,
+                disk_read_bps: proc.disk_read_bps,
+                disk_write_bps: proc.disk_write_bps,
+                gpu_pct: proc.gpu_pct,
+                is_app: proc.is_app,
+                display_name: proc.metadata.description.clone(),
+                sig_pending: !proc.path.is_empty() && !proc.metadata.inspected,
+                is_signed: proc.metadata.is_signed,
+                signer_cn: proc.metadata.signer_cn.clone(),
+            });
+        }
+
+        let app_samples: Vec<AppMetricSample> = app_agg.into_values().collect();
+        storage
+            .insert_app_samples(&app_samples)
+            .map_err(|e| e.to_string())?;
+
+        for started in &tick.started_pids {
+            let binary_id = path_to_binary_id.get(&started.path).copied();
+            let is_unsigned = started.metadata.inspected && !started.metadata.is_signed;
+            pending_events.push(SecurityEvent {
+                id: 0,
+                ts_ms,
+                event_type: if is_unsigned {
+                    EventType::UnsignedLaunch
+                } else {
+                    EventType::ProcessStart
+                },
+                binary_id,
+                pid: Some(started.pid),
+                parent_pid: started.parent_pid,
+                severity: if is_unsigned {
+                    Severity::Warning
+                } else {
+                    Severity::Info
+                },
+                summary: if is_unsigned {
+                    format!("Unsigned process started: {} (PID {})", started.name, started.pid)
+                } else {
+                    format!("Process started: {} (PID {})", started.name, started.pid)
+                },
+                details_json: serde_json::json!({
+                    "path": started.path,
+                    "is_signed": started.metadata.is_signed,
+                    "signer_cn": started.metadata.signer_cn,
+                })
+                .to_string(),
+            });
+        }
+
+        for (pid, name) in &tick.exited_pids {
+            pending_events.push(SecurityEvent {
+                id: 0,
+                ts_ms,
+                event_type: EventType::ProcessExit,
+                binary_id: None,
+                pid: Some(*pid),
+                parent_pid: None,
+                severity: Severity::Info,
+                summary: format!("Process exited: {name} (PID {pid})"),
+                details_json: "{}".to_string(),
+            });
+        }
+
+        for mut ev in pending_events {
+            if let Ok(id) = storage.insert_event(&ev) {
+                ev.id = id;
+                let _ = ws_tx.send(WsMessage::Event(ev));
+            }
+        }
+
+        // Enforce active disable & CPU priority rules on running processes
+        if let Ok(active_rules) = storage.list_rules(true)
+            && !active_rules.is_empty()
+        {
+            let mut disabled_paths: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut priority_paths: HashMap<String, CpuPriority> = HashMap::new();
+
+            for r in active_rules {
+                if let Some(path) = r.binary_path {
+                    let key = path.to_lowercase();
+                    if r.action == "disable" {
+                        disabled_paths.insert(key);
+                    } else if let Some(lvl) = r.action.strip_prefix("priority:")
+                        && let Some(prio) = CpuPriority::from_str(lvl)
+                    {
+                        priority_paths.insert(key, prio);
+                    }
+                }
+            }
+
+            if !disabled_paths.is_empty() {
+                let to_kill: Vec<u32> = running_processes
+                    .iter()
+                    .filter(|p| disabled_paths.contains(&p.path.to_lowercase()))
+                    .map(|p| p.pid)
+                    .collect();
+                if !to_kill.is_empty() {
+                    let _ = opencontrol_controls::kill_pids(&to_kill);
+                }
+            }
+
+            if !priority_paths.is_empty() && !tick.started_pids.is_empty() {
+                for started in &tick.started_pids {
+                    if let Some(&prio) = priority_paths.get(&started.path.to_lowercase()) {
+                        let _ = opencontrol_controls::set_pids_priority(&[started.pid], prio);
+                    }
+                }
+            }
+        }
+
+        Ok(LiveSnapshot {
+            system: tick.system,
+            processes: running_processes,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn init_anonymous_sentry(telemetry_enabled: Arc<AtomicBool>) -> sentry::ClientInitGuard {
+    let dsn_raw = option_env!("OPENCONTROL_SENTRY_DSN")
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("OPENCONTROL_SENTRY_DSN")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            std::env::var("SENTRY_DSN")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+
+    let dsn = dsn_raw.and_then(|s| s.parse().ok());
+
+    sentry::init(sentry::ClientOptions {
+        dsn,
+        release: sentry::release_name!(),
+        send_default_pii: false,
+        auto_session_tracking: false,
+        traces_sample_rate: 0.0,
+        max_breadcrumbs: 0,
+        before_send: Some(Arc::new(move |mut event: sentry::protocol::Event<'static>| {
+            if !telemetry_enabled.load(Ordering::Relaxed) {
+                return None;
+            }
+            event.server_name = None;
+            event.user = None;
+            event.request = None;
+            event.breadcrumbs.values.clear();
+            event
+                .tags
+                .insert("component".to_string(), "service".to_string());
+            if let Some(msg) = event.message.take() {
+                event.message = Some(scrub_windows_paths(&msg));
+            }
+            for ex in &mut event.exception.values {
+                if let Some(val) = ex.value.take() {
+                    ex.value = Some(scrub_windows_paths(&val));
+                }
+            }
+            Some(event)
+        })),
+        ..Default::default()
+    })
+}
+
+fn scrub_windows_paths(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let lower = input.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if i + 9 <= bytes.len()
+            && bytes[i].is_ascii_alphabetic()
+            && &lower_bytes[i + 1..i + 9] == b":\\users\\"
+        {
+            out.push_str(r"C:\Users\<redacted>");
+            i += 9;
+            while i < bytes.len()
+                && !matches!(
+                    bytes[i],
+                    b'\\' | b'/' | b'"' | b'\'' | b' ' | b'\t' | b'\r' | b'\n'
+                )
+            {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn generate_auth_token() -> Result<String, std::io::Error> {
+    let mut buf = [0u8; 32];
+    getrandom::getrandom(&mut buf)
+        .map_err(|e| std::io::Error::other(format!("getrandom failed: {e}")))?;
+    Ok(hex::encode(buf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scrub_windows_paths;
+
+    #[test]
+    fn scrub_windows_paths_redacts_usernames() {
+        let raw = r"Failed to open C:\Users\Alice\AppData\Local\OpenControl\metrics.db and d:\users\Bob.Smith\file.txt";
+        let scrubbed = scrub_windows_paths(raw);
+        assert!(!scrubbed.contains("Alice"));
+        assert!(!scrubbed.contains("Bob.Smith"));
+        assert!(scrubbed.contains(r"C:\Users\<redacted>\AppData\Local\OpenControl\metrics.db"));
+        assert!(scrubbed.contains(r"C:\Users\<redacted>\file.txt"));
+    }
+}

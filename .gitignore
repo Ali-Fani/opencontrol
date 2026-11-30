@@ -1,0 +1,25 @@
+# Target
+/target/
+/dist/
+**/*.rs.bk
+Cargo.lock
+
+# SQLite databases & runtime data
+*.db
+*.db-wal
+*.db-shm
+data/
+
+# Flutter / Dart
+ui/build/
+ui/.dart_tool/
+ui/.flutter-plugins
+ui/.flutter-plugins-dependencies
+ui/windows/flutter/ephemeral/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+.env
