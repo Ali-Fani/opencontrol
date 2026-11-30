@@ -125,32 +125,29 @@ class _OpenControlAppState extends State<OpenControlApp> {
                               ),
                               const VerticalDivider(width: 1),
                               Expanded(
-                                child: IndexedStack(
-                                  index: _selectedIndex,
-                                  children: [
-                                    MonitorScreen(
+                                child: switch (_selectedIndex) {
+                                  0 => MonitorScreen(
                                       controller: widget.monitorController,
                                     ),
-                                    AppsScreen(
+                                  1 => AppsScreen(
                                       api: widget.api,
                                       controller: widget.monitorController,
                                     ),
-                                    EventsScreen(
+                                  2 => EventsScreen(
                                       api: widget.api,
                                       controller: widget.monitorController,
                                     ),
-                                    AlertsScreen(
+                                  3 => AlertsScreen(
                                       controller: widget.monitorController,
                                     ),
-                                    SettingsScreen(
+                                  _ => SettingsScreen(
                                       themeController: widget.themeController,
                                       monitorController:
                                           widget.monitorController,
                                       settingsController:
                                           widget.settingsController,
                                     ),
-                                  ],
-                                ),
+                                },
                               ),
                             ],
                           ),

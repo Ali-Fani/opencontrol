@@ -440,7 +440,8 @@ class _TimelineChartState extends State<TimelineChart>
                       child: Stack(
                         clipBehavior: Clip.none,
                         children: [
-                          CustomPaint(
+                          RepaintBoundary(
+                            child: CustomPaint(
                             size: Size(width, widget.height),
                             painter: _SteppedTimelinePainter(
                               samples: visible,
@@ -471,6 +472,7 @@ class _TimelineChartState extends State<TimelineChart>
                               rightPad: _rightPad,
                               topPad: _topPad,
                               bottomPad: _bottomPad,
+                            ),
                             ),
                           ),
                           if (hoveredSample != null && hoverOffset != null)

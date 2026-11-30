@@ -162,12 +162,17 @@ class _MonitorScreenState extends State<MonitorScreen> {
         final isNarrow = MediaQuery.sizeOf(context).width < 1150;
         final hasDrawer = ctrl.selectedBinaryId != null;
 
-        final mainContent = Padding(
-          padding: const EdgeInsets.all(20),
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              final chartHeight = constraints.maxHeight < 620 ? 155.0 : 240.0;
-              return Column(
+        final mainContent = LayoutBuilder(
+          builder: (context, constraints) {
+            final isCompactHeight = constraints.maxHeight < 680;
+            final outerPad = isCompactHeight ? 12.0 : 20.0;
+            final gap = isCompactHeight ? 10.0 : 14.0;
+            final chartHeight = isCompactHeight
+                ? (constraints.maxHeight * 0.23).clamp(105.0, 240.0)
+                : 240.0;
+            return Padding(
+              padding: EdgeInsets.all(outerPad),
+              child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   _MetricSelectorRow(
@@ -175,7 +180,7 @@ class _MonitorScreenState extends State<MonitorScreen> {
                     activeTab: ctrl.activeTab,
                     onSelect: _onMetricTabSelected,
                   ),
-                  const SizedBox(height: 14),
+                  SizedBox(height: gap),
                   Card(
                     child: Padding(
                       padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
@@ -213,16 +218,16 @@ class _MonitorScreenState extends State<MonitorScreen> {
                       ),
                     ),
                   ),
-                  const SizedBox(height: 14),
+                  SizedBox(height: gap),
                   Expanded(
                     child: Card(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
                           Padding(
-                            padding: const EdgeInsets.symmetric(
+                            padding: EdgeInsets.symmetric(
                               horizontal: 16,
-                              vertical: 10,
+                              vertical: isCompactHeight ? 6 : 10,
                             ),
                             child: LayoutBuilder(
                               builder: (context, constraints) {
@@ -318,9 +323,9 @@ class _MonitorScreenState extends State<MonitorScreen> {
                     ),
                   ),
                 ],
-              );
-            },
-          ),
+              ),
+            );
+          },
         );
 
         if (isNarrow) {
@@ -386,59 +391,65 @@ class _MetricSelectorRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final cpuCard = _MetricCard(
-      tab: MonitorTab.cpu,
-      selected: activeTab == MonitorTab.cpu,
-      primaryValue: latest != null ? Formatters.pct(latest!.cpuPct) : '—',
-      subtitle: '${latest?.processCount ?? 0} procs',
-      icon: Icons.memory,
-      onTap: () => onSelect(MonitorTab.cpu),
-    );
-    final memCard = _MetricCard(
-      tab: MonitorTab.memory,
-      selected: activeTab == MonitorTab.memory,
-      primaryValue: latest != null ? Formatters.pct(latest!.memPct) : '—',
-      subtitle: latest != null
-          ? '${Formatters.bytes(latest!.memUsedBytes)} / ${Formatters.bytes(latest!.memTotalBytes)}'
-          : '—',
-      icon: Icons.sd_storage_outlined,
-      onTap: () => onSelect(MonitorTab.memory),
-    );
-    final diskCard = _MetricCard(
-      tab: MonitorTab.disk,
-      selected: activeTab == MonitorTab.disk,
-      primaryValue:
-          latest != null ? Formatters.bps(latest!.totalDiskBps) : '—',
-      subtitle: latest != null
-          ? 'R ${Formatters.bps(latest!.diskReadBps)} · W ${Formatters.bps(latest!.diskWriteBps)}'
-          : '—',
-      icon: Icons.disc_full_outlined,
-      onTap: () => onSelect(MonitorTab.disk),
-    );
-    final netCard = _MetricCard(
-      tab: MonitorTab.network,
-      selected: activeTab == MonitorTab.network,
-      primaryValue:
-          latest != null ? Formatters.bps(latest!.totalNetBps) : '—',
-      subtitle: latest != null
-          ? '↓ ${Formatters.bps(latest!.netRxBps)} · ↑ ${Formatters.bps(latest!.netTxBps)}'
-          : '—',
-      icon: Icons.wifi_tethering,
-      onTap: () => onSelect(MonitorTab.network),
-    );
-    final gpuCard = _MetricCard(
-      tab: MonitorTab.gpu,
-      selected: activeTab == MonitorTab.gpu,
-      primaryValue:
-          latest?.gpuPct != null ? Formatters.pct(latest!.gpuPct!) : 'N/A',
-      subtitle: 'GPU utilization',
-      icon: Icons.developer_board,
-      onTap: () => onSelect(MonitorTab.gpu),
-    );
-
     return LayoutBuilder(
       builder: (context, constraints) {
-        if (constraints.maxWidth < 980) {
+        final compact = constraints.maxWidth < 980;
+        final cpuCard = _MetricCard(
+          tab: MonitorTab.cpu,
+          selected: activeTab == MonitorTab.cpu,
+          primaryValue: latest != null ? Formatters.pct(latest!.cpuPct) : '—',
+          subtitle: '${latest?.processCount ?? 0} procs',
+          icon: Icons.memory,
+          compact: compact,
+          onTap: () => onSelect(MonitorTab.cpu),
+        );
+        final memCard = _MetricCard(
+          tab: MonitorTab.memory,
+          selected: activeTab == MonitorTab.memory,
+          primaryValue: latest != null ? Formatters.pct(latest!.memPct) : '—',
+          subtitle: latest != null
+              ? '${Formatters.bytes(latest!.memUsedBytes)} / ${Formatters.bytes(latest!.memTotalBytes)}'
+              : '—',
+          icon: Icons.sd_storage_outlined,
+          compact: compact,
+          onTap: () => onSelect(MonitorTab.memory),
+        );
+        final diskCard = _MetricCard(
+          tab: MonitorTab.disk,
+          selected: activeTab == MonitorTab.disk,
+          primaryValue:
+              latest != null ? Formatters.bps(latest!.totalDiskBps) : '—',
+          subtitle: latest != null
+              ? 'R ${Formatters.bps(latest!.diskReadBps)} · W ${Formatters.bps(latest!.diskWriteBps)}'
+              : '—',
+          icon: Icons.disc_full_outlined,
+          compact: compact,
+          onTap: () => onSelect(MonitorTab.disk),
+        );
+        final netCard = _MetricCard(
+          tab: MonitorTab.network,
+          selected: activeTab == MonitorTab.network,
+          primaryValue:
+              latest != null ? Formatters.bps(latest!.totalNetBps) : '—',
+          subtitle: latest != null
+              ? '↓ ${Formatters.bps(latest!.netRxBps)} · ↑ ${Formatters.bps(latest!.netTxBps)}'
+              : '—',
+          icon: Icons.wifi_tethering,
+          compact: compact,
+          onTap: () => onSelect(MonitorTab.network),
+        );
+        final gpuCard = _MetricCard(
+          tab: MonitorTab.gpu,
+          selected: activeTab == MonitorTab.gpu,
+          primaryValue:
+              latest?.gpuPct != null ? Formatters.pct(latest!.gpuPct!) : 'N/A',
+          subtitle: 'GPU utilization',
+          icon: Icons.developer_board,
+          compact: compact,
+          onTap: () => onSelect(MonitorTab.gpu),
+        );
+
+        if (compact) {
           return Column(
             children: [
               Row(
@@ -450,7 +461,7 @@ class _MetricSelectorRow extends StatelessWidget {
                   Expanded(child: diskCard),
                 ],
               ),
-              const SizedBox(height: 10),
+              const SizedBox(height: 8),
               Row(
                 children: [
                   Expanded(child: netCard),
@@ -488,6 +499,7 @@ class _MetricCard extends StatelessWidget {
     required this.subtitle,
     required this.icon,
     required this.onTap,
+    this.compact = false,
   });
 
   final MonitorTab tab;
@@ -496,6 +508,7 @@ class _MetricCard extends StatelessWidget {
   final String subtitle;
   final IconData icon;
   final VoidCallback onTap;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -506,7 +519,10 @@ class _MetricCard extends StatelessWidget {
       onTap: onTap,
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 160),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+        padding: EdgeInsets.symmetric(
+          horizontal: compact ? 10 : 14,
+          vertical: compact ? 7 : 12,
+        ),
         decoration: BoxDecoration(
           color: selected
               ? Formatters.withOpacityCompat(accent, 0.11)
@@ -547,14 +563,15 @@ class _MetricCard extends StatelessWidget {
                 ),
               ],
             ),
-            const SizedBox(height: 6),
+            SizedBox(height: compact ? 2 : 6),
             Text(
               primaryValue,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: theme.textTheme.titleLarge?.copyWith(
-                fontWeight: FontWeight.w700,
-              ),
+              style: (compact
+                      ? theme.textTheme.titleMedium
+                      : theme.textTheme.titleLarge)
+                  ?.copyWith(fontWeight: FontWeight.w700),
             ),
             const SizedBox(height: 2),
             Text(

@@ -66,6 +66,7 @@ Future<void> _pumpAndVerifyNoOverflow(
 
 void main() {
   const testSizes = [
+    Size(887, 581), // Inner viewport inside OpenControlApp at 960x620
     Size(960, 620),
     Size(1440, 900),
   ];

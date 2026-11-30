@@ -41,6 +41,7 @@ class FlutterWindow : public Win32Window {
   void ShowFromTray(HWND hwnd);
   void HideToTray(HWND hwnd);
   void ShowTrayContextMenu(HWND hwnd);
+  void SetMaxButtonHovered(bool hovered);
 
   NOTIFYICONDATAW tray_data_{};
   HWND child_hwnd_ = nullptr;
@@ -49,6 +50,8 @@ class FlutterWindow : public Win32Window {
   bool minimize_to_tray_ = false;
   bool show_tray_icon_ = true;
   bool force_quit_ = false;
+  bool max_button_hovered_ = false;
+  bool last_maximized_ = false;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_
