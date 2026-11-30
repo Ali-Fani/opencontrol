@@ -265,9 +265,51 @@ pub struct HealthStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiskSample {
+    pub ts_ms: i64,
+    pub disk_id: String,
+    pub label: String,
+    pub read_bps: u64,
+    pub write_bps: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raid_group: Option<String>,
+    #[serde(default)]
+    pub is_raid_virtual: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetIfSample {
+    pub ts_ms: i64,
+    pub if_id: String,
+    pub label: String,
+    pub rx_bps: u64,
+    pub tx_bps: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_if_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PerDeviceConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub excluded_disks: Vec<String>,
+    #[serde(default)]
+    pub excluded_interfaces: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveSnapshot {
     pub system: SystemSample,
     pub processes: Vec<RunningProcess>,
+    #[serde(default)]
+    pub disks: Vec<DiskSample>,
+    #[serde(default)]
+    pub interfaces: Vec<NetIfSample>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

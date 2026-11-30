@@ -20,7 +20,8 @@ use chrono::Utc;
 use opencontrol_collectors::IconCache;
 use opencontrol_common::{
     AlertConfig, AppConfig, ControlActionResult, CpuPriority, EventType, HealthStatus,
-    LiveSnapshot, SecurityEvent, Severity, SortMetric, TelemetryConfig, TimelinePin, WsMessage,
+    LiveSnapshot, PerDeviceConfig, SecurityEvent, Severity, SortMetric, TelemetryConfig,
+    TimelinePin, WsMessage,
 };
 use opencontrol_storage::Storage;
 use serde::Deserialize;
@@ -36,6 +37,7 @@ pub struct AppState {
     pub icon_cache: IconCache,
     pub alert_config: Arc<RwLock<AlertConfig>>,
     pub telemetry_enabled: Arc<AtomicBool>,
+    pub per_device_config: Arc<RwLock<PerDeviceConfig>>,
     pub auth_token: Arc<String>,
 }
 
@@ -47,6 +49,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/live", get(live))
         .route("/api/v1/history/system", get(history_system))
         .route("/api/v1/history/apps", get(history_apps))
+        .route("/api/v1/history/disks", get(history_disks))
+        .route(
+            "/api/v1/history/network-interfaces",
+            get(history_network_interfaces),
+        )
         .route("/api/v1/binaries", get(list_binaries))
         .route("/api/v1/binaries/{id}", get(get_binary_detail))
         .route("/api/v1/binaries/{id}/icon", get(get_binary_icon))
@@ -64,6 +71,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/telemetry/config",
             get(get_telemetry_config).put(update_telemetry_config),
+        )
+        .route(
+            "/api/v1/settings/per-device-metrics",
+            get(get_per_device_config).put(update_per_device_config),
         )
         .route("/api/v1/ws", get(ws_handler))
         .layer(middleware::from_fn_with_state(auth_state, require_auth))
@@ -207,6 +218,70 @@ async fn history_apps(
             .map_err(internal_err)?;
 
     Ok(Json(apps))
+}
+
+#[derive(Debug, Deserialize)]
+struct DiskHistoryParams {
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    disk_id: Option<String>,
+    max_points: Option<usize>,
+}
+
+async fn history_disks(
+    State(state): State<AppState>,
+    Query(q): Query<DiskHistoryParams>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let now = Utc::now().timestamp_millis();
+    let to_ms = q.to_ms.unwrap_or(now);
+    let from_ms = q.from_ms.unwrap_or(to_ms - 3_600_000);
+    let max_points = q.max_points.unwrap_or(600).clamp(10, 5000);
+    let disk_id = q
+        .disk_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let storage = state.storage.clone();
+    let samples = tokio::task::spawn_blocking(move || {
+        storage.query_disk_history(from_ms, to_ms, disk_id.as_deref(), max_points)
+    })
+    .await
+    .map_err(internal_err)?
+    .map_err(internal_err)?;
+
+    Ok(Json(samples))
+}
+
+#[derive(Debug, Deserialize)]
+struct NetIfHistoryParams {
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    if_id: Option<String>,
+    max_points: Option<usize>,
+}
+
+async fn history_network_interfaces(
+    State(state): State<AppState>,
+    Query(q): Query<NetIfHistoryParams>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let now = Utc::now().timestamp_millis();
+    let to_ms = q.to_ms.unwrap_or(now);
+    let from_ms = q.from_ms.unwrap_or(to_ms - 3_600_000);
+    let max_points = q.max_points.unwrap_or(600).clamp(10, 5000);
+    let if_id = q
+        .if_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let storage = state.storage.clone();
+    let samples = tokio::task::spawn_blocking(move || {
+        storage.query_net_if_history(from_ms, to_ms, if_id.as_deref(), max_points)
+    })
+    .await
+    .map_err(internal_err)?
+    .map_err(internal_err)?;
+
+    Ok(Json(samples))
 }
 
 #[derive(Debug, Deserialize)]
@@ -719,6 +794,27 @@ async fn update_telemetry_config(
     state
         .telemetry_enabled
         .store(new_cfg.enabled, Ordering::Relaxed);
+    Ok(Json(new_cfg))
+}
+
+async fn get_per_device_config(State(state): State<AppState>) -> Json<PerDeviceConfig> {
+    let guard = state.per_device_config.read().await;
+    Json(guard.clone())
+}
+
+async fn update_per_device_config(
+    State(state): State<AppState>,
+    Json(new_cfg): Json<PerDeviceConfig>,
+) -> Result<Json<PerDeviceConfig>, (StatusCode, String)> {
+    let mut guard = state.per_device_config.write().await;
+    let path = state.config.data_dir.join("per_device_metrics.json");
+    let serialized = serde_json::to_string_pretty(&new_cfg).map_err(internal_err)?;
+    tokio::task::spawn_blocking(move || std::fs::write(path, serialized))
+        .await
+        .map_err(internal_err)?
+        .map_err(internal_err)?;
+
+    *guard = new_cfg.clone();
     Ok(Json(new_cfg))
 }
 

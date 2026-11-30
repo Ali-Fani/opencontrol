@@ -4,7 +4,8 @@ use chrono::Utc;
 use opencontrol_common::config::RetentionConfig;
 use opencontrol_common::models::{
     AppAggregate, AppMetricSample, AppRule, BinaryDetail, BinaryInfo, BinaryUpsertOutcome,
-    EventType, SecurityEvent, Severity, SortMetric, SystemSample, TimelinePin,
+    DiskSample, EventType, NetIfSample, SecurityEvent, Severity, SortMetric, SystemSample,
+    TimelinePin,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params, types::Value};
 
@@ -147,7 +148,7 @@ fn query_sys_table(
     Ok(out)
 }
 
-fn downsample_samples(samples: Vec<SystemSample>, max_points: usize) -> Vec<SystemSample> {
+fn downsample_vec<T: Clone>(samples: Vec<T>, max_points: usize) -> Vec<T> {
     if max_points == 0 || samples.len() <= max_points {
         return samples;
     }
@@ -161,6 +162,174 @@ fn downsample_samples(samples: Vec<SystemSample>, max_points: usize) -> Vec<Syst
         result.push(samples[idx].clone());
     }
     result
+}
+
+fn downsample_samples(samples: Vec<SystemSample>, max_points: usize) -> Vec<SystemSample> {
+    downsample_vec(samples, max_points)
+}
+
+fn downsample_grouped_by_device<T: Clone, F, K>(
+    samples: Vec<T>,
+    max_points: usize,
+    key_fn: F,
+    ts_fn: K,
+) -> Vec<T>
+where
+    F: Fn(&T) -> &str,
+    K: Fn(&T) -> i64,
+{
+    if max_points == 0 || samples.is_empty() {
+        return samples;
+    }
+    let mut groups: HashMap<String, Vec<T>> = HashMap::new();
+    for s in samples {
+        groups.entry(key_fn(&s).to_string()).or_default().push(s);
+    }
+    let mut out = Vec::new();
+    for (_id, group) in groups {
+        out.extend(downsample_vec(group, max_points));
+    }
+    out.sort_by(|a, b| ts_fn(a).cmp(&ts_fn(b)).then_with(|| key_fn(a).cmp(key_fn(b))));
+    out
+}
+
+fn select_table_for_span<'a>(
+    span_ms: i64,
+    t1s: &'a str,
+    t10s: &'a str,
+    t1m: &'a str,
+) -> &'a str {
+    if span_ms <= ONE_HOUR_MS {
+        t1s
+    } else if span_ms <= 24 * ONE_HOUR_MS {
+        t10s
+    } else {
+        t1m
+    }
+}
+
+fn query_disk_table(
+    conn: &Connection,
+    table: &str,
+    from_ms: i64,
+    to_ms: i64,
+    disk_id: Option<&str>,
+) -> Result<Vec<DiskSample>> {
+    let mut out = Vec::new();
+    if let Some(id) = disk_id {
+        let sql = format!(
+            "SELECT ts_ms, disk_id, label, read_bps, write_bps, raid_group, is_raid_virtual
+             FROM {table}
+             WHERE ts_ms >= ?1 AND ts_ms <= ?2 AND disk_id = ?3
+             ORDER BY ts_ms ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![from_ms, to_ms, id], |row| {
+            let read_bps: i64 = row.get(3)?;
+            let write_bps: i64 = row.get(4)?;
+            let is_raid_virtual: i64 = row.get(6)?;
+            Ok(DiskSample {
+                ts_ms: row.get(0)?,
+                disk_id: row.get(1)?,
+                label: row.get(2)?,
+                read_bps: read_bps.max(0) as u64,
+                write_bps: write_bps.max(0) as u64,
+                raid_group: row.get(5)?,
+                is_raid_virtual: is_raid_virtual != 0,
+            })
+        })?;
+        for r in rows {
+            out.push(r?);
+        }
+    } else {
+        let sql = format!(
+            "SELECT ts_ms, disk_id, label, read_bps, write_bps, raid_group, is_raid_virtual
+             FROM {table}
+             WHERE ts_ms >= ?1 AND ts_ms <= ?2
+             ORDER BY ts_ms ASC, disk_id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![from_ms, to_ms], |row| {
+            let read_bps: i64 = row.get(3)?;
+            let write_bps: i64 = row.get(4)?;
+            let is_raid_virtual: i64 = row.get(6)?;
+            Ok(DiskSample {
+                ts_ms: row.get(0)?,
+                disk_id: row.get(1)?,
+                label: row.get(2)?,
+                read_bps: read_bps.max(0) as u64,
+                write_bps: write_bps.max(0) as u64,
+                raid_group: row.get(5)?,
+                is_raid_virtual: is_raid_virtual != 0,
+            })
+        })?;
+        for r in rows {
+            out.push(r?);
+        }
+    }
+    Ok(out)
+}
+
+fn query_net_if_table(
+    conn: &Connection,
+    table: &str,
+    from_ms: i64,
+    to_ms: i64,
+    if_id: Option<&str>,
+) -> Result<Vec<NetIfSample>> {
+    let mut out = Vec::new();
+    if let Some(id) = if_id {
+        let sql = format!(
+            "SELECT ts_ms, if_id, label, rx_bps, tx_bps
+             FROM {table}
+             WHERE ts_ms >= ?1 AND ts_ms <= ?2 AND if_id = ?3
+             ORDER BY ts_ms ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![from_ms, to_ms, id], |row| {
+            let rx_bps: i64 = row.get(3)?;
+            let tx_bps: i64 = row.get(4)?;
+            Ok(NetIfSample {
+                ts_ms: row.get(0)?,
+                if_id: row.get(1)?,
+                label: row.get(2)?,
+                rx_bps: rx_bps.max(0) as u64,
+                tx_bps: tx_bps.max(0) as u64,
+                parent_if_id: None,
+                if_kind: None,
+                description: None,
+            })
+        })?;
+        for r in rows {
+            out.push(r?);
+        }
+    } else {
+        let sql = format!(
+            "SELECT ts_ms, if_id, label, rx_bps, tx_bps
+             FROM {table}
+             WHERE ts_ms >= ?1 AND ts_ms <= ?2
+             ORDER BY ts_ms ASC, if_id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![from_ms, to_ms], |row| {
+            let rx_bps: i64 = row.get(3)?;
+            let tx_bps: i64 = row.get(4)?;
+            Ok(NetIfSample {
+                ts_ms: row.get(0)?,
+                if_id: row.get(1)?,
+                label: row.get(2)?,
+                rx_bps: rx_bps.max(0) as u64,
+                tx_bps: tx_bps.max(0) as u64,
+                parent_if_id: None,
+                if_kind: None,
+                description: None,
+            })
+        })?;
+        for r in rows {
+            out.push(r?);
+        }
+    }
+    Ok(out)
 }
 
 struct RawAppAggregate {
@@ -403,6 +572,62 @@ impl Storage {
         Ok(())
     }
 
+    /// Insert a batch of 1s per-disk metric samples in a single transaction.
+    pub fn insert_disk_samples(&self, samples: &[DiskSample]) -> Result<()> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_metrics()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO disk_metrics_1s (
+                    ts_ms, disk_id, label, read_bps, write_bps, raid_group, is_raid_virtual
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for s in samples {
+                stmt.execute(params![
+                    s.ts_ms,
+                    s.disk_id,
+                    s.label,
+                    s.read_bps as i64,
+                    s.write_bps as i64,
+                    s.raid_group.as_deref(),
+                    i64::from(s.is_raid_virtual),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Insert a batch of 1s per-network-interface metric samples in a single transaction.
+    pub fn insert_net_if_samples(&self, samples: &[NetIfSample]) -> Result<()> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_metrics()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO net_if_metrics_1s (
+                    ts_ms, if_id, label, rx_bps, tx_bps
+                ) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for s in samples {
+                stmt.execute(params![
+                    s.ts_ms,
+                    s.if_id,
+                    s.label,
+                    s.rx_bps as i64,
+                    s.tx_bps as i64,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Insert a security event and return its assigned row ID.
     pub fn insert_event(&self, event: &SecurityEvent) -> Result<i64> {
         let conn = self.lock_events()?;
@@ -443,6 +668,124 @@ impl Storage {
         }
 
         Ok(downsample_samples(samples, max_points))
+    }
+
+    /// Query per-disk metric history over `[from_ms, to_ms]`, optionally filtered to a single `disk_id`.
+    pub fn query_disk_history(
+        &self,
+        from_ms: i64,
+        to_ms: i64,
+        disk_id: Option<&str>,
+        max_points: usize,
+    ) -> Result<Vec<DiskSample>> {
+        let conn = self.lock_metrics()?;
+        let span_ms = (to_ms - from_ms).max(0);
+        let preferred = select_table_for_span(
+            span_ms,
+            "disk_metrics_1s",
+            "disk_metrics_10s",
+            "disk_metrics_1m",
+        );
+
+        let mut samples = query_disk_table(&conn, preferred, from_ms, to_ms, disk_id)?;
+        if samples.is_empty() {
+            for table in ["disk_metrics_1s", "disk_metrics_10s", "disk_metrics_1m"] {
+                if table == preferred {
+                    continue;
+                }
+                samples = query_disk_table(&conn, table, from_ms, to_ms, disk_id)?;
+                if !samples.is_empty() {
+                    break;
+                }
+            }
+        } else if preferred == "disk_metrics_10s" && disk_id.is_none() {
+            let present: std::collections::HashSet<String> =
+                samples.iter().map(|s| s.disk_id.clone()).collect();
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT disk_id FROM disk_metrics_1s WHERE ts_ms >= ?1 AND ts_ms <= ?2",
+            )?;
+            let ids = stmt.query_map(params![from_ms, to_ms], |r| r.get::<_, String>(0))?;
+            for id_res in ids {
+                let id = id_res?;
+                if !present.contains(&id) {
+                    samples.extend(query_disk_table(
+                        &conn,
+                        "disk_metrics_1s",
+                        from_ms,
+                        to_ms,
+                        Some(&id),
+                    )?);
+                }
+            }
+        }
+
+        Ok(downsample_grouped_by_device(
+            samples,
+            max_points,
+            |s| &s.disk_id,
+            |s| s.ts_ms,
+        ))
+    }
+
+    /// Query per-network-interface metric history over `[from_ms, to_ms]`, optionally filtered to `if_id`.
+    pub fn query_net_if_history(
+        &self,
+        from_ms: i64,
+        to_ms: i64,
+        if_id: Option<&str>,
+        max_points: usize,
+    ) -> Result<Vec<NetIfSample>> {
+        let conn = self.lock_metrics()?;
+        let span_ms = (to_ms - from_ms).max(0);
+        let preferred = select_table_for_span(
+            span_ms,
+            "net_if_metrics_1s",
+            "net_if_metrics_10s",
+            "net_if_metrics_1m",
+        );
+
+        let mut samples = query_net_if_table(&conn, preferred, from_ms, to_ms, if_id)?;
+        if samples.is_empty() {
+            for table in [
+                "net_if_metrics_1s",
+                "net_if_metrics_10s",
+                "net_if_metrics_1m",
+            ] {
+                if table == preferred {
+                    continue;
+                }
+                samples = query_net_if_table(&conn, table, from_ms, to_ms, if_id)?;
+                if !samples.is_empty() {
+                    break;
+                }
+            }
+        } else if preferred == "net_if_metrics_10s" && if_id.is_none() {
+            let present: std::collections::HashSet<String> =
+                samples.iter().map(|s| s.if_id.clone()).collect();
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT if_id FROM net_if_metrics_1s WHERE ts_ms >= ?1 AND ts_ms <= ?2",
+            )?;
+            let ids = stmt.query_map(params![from_ms, to_ms], |r| r.get::<_, String>(0))?;
+            for id_res in ids {
+                let id = id_res?;
+                if !present.contains(&id) {
+                    samples.extend(query_net_if_table(
+                        &conn,
+                        "net_if_metrics_1s",
+                        from_ms,
+                        to_ms,
+                        Some(&id),
+                    )?);
+                }
+            }
+        }
+
+        Ok(downsample_grouped_by_device(
+            samples,
+            max_points,
+            |s| &s.if_id,
+            |s| s.ts_ms,
+        ))
     }
 
     /// Aggregate top applications over `[from_ms, to_ms]` and join binary metadata.
@@ -919,6 +1262,73 @@ impl Storage {
                 [],
             )?;
 
+            let cutoff_1s_aligned = (cutoff_1s / 10_000) * 10_000;
+            let cutoff_10s_aligned = (cutoff_10s / 60_000) * 60_000;
+
+            // Rollup 1s -> 10s (disk)
+            tx.execute(
+                "INSERT OR REPLACE INTO disk_metrics_10s (
+                    ts_ms, disk_id, label, read_bps, write_bps, raid_group, is_raid_virtual
+                )
+                SELECT (ts_ms / 10000) * 10000 AS bucket_ts,
+                       disk_id,
+                       MAX(label),
+                       CAST(AVG(read_bps) AS INTEGER),
+                       CAST(AVG(write_bps) AS INTEGER),
+                       MAX(raid_group),
+                       MAX(is_raid_virtual)
+                FROM disk_metrics_1s
+                GROUP BY bucket_ts, disk_id",
+                [],
+            )?;
+
+            // Rollup 10s -> 1m (disk)
+            tx.execute(
+                "INSERT OR REPLACE INTO disk_metrics_1m (
+                    ts_ms, disk_id, label, read_bps, write_bps, raid_group, is_raid_virtual
+                )
+                SELECT (ts_ms / 60000) * 60000 AS bucket_ts,
+                       disk_id,
+                       MAX(label),
+                       CAST(AVG(read_bps) AS INTEGER),
+                       CAST(AVG(write_bps) AS INTEGER),
+                       MAX(raid_group),
+                       MAX(is_raid_virtual)
+                FROM disk_metrics_10s
+                GROUP BY bucket_ts, disk_id",
+                [],
+            )?;
+
+            // Rollup 1s -> 10s (net_if)
+            tx.execute(
+                "INSERT OR REPLACE INTO net_if_metrics_10s (
+                    ts_ms, if_id, label, rx_bps, tx_bps
+                )
+                SELECT (ts_ms / 10000) * 10000 AS bucket_ts,
+                       if_id,
+                       MAX(label),
+                       CAST(AVG(rx_bps) AS INTEGER),
+                       CAST(AVG(tx_bps) AS INTEGER)
+                FROM net_if_metrics_1s
+                GROUP BY bucket_ts, if_id",
+                [],
+            )?;
+
+            // Rollup 10s -> 1m (net_if)
+            tx.execute(
+                "INSERT OR REPLACE INTO net_if_metrics_1m (
+                    ts_ms, if_id, label, rx_bps, tx_bps
+                )
+                SELECT (ts_ms / 60000) * 60000 AS bucket_ts,
+                       if_id,
+                       MAX(label),
+                       CAST(AVG(rx_bps) AS INTEGER),
+                       CAST(AVG(tx_bps) AS INTEGER)
+                FROM net_if_metrics_10s
+                GROUP BY bucket_ts, if_id",
+                [],
+            )?;
+
             // Prune expired rows
             tx.execute(
                 "DELETE FROM sys_metrics_1s WHERE ts_ms < ?1",
@@ -929,6 +1339,14 @@ impl Storage {
                 params![cutoff_1s],
             )?;
             tx.execute(
+                "DELETE FROM disk_metrics_1s WHERE ts_ms < ?1",
+                params![cutoff_1s_aligned],
+            )?;
+            tx.execute(
+                "DELETE FROM net_if_metrics_1s WHERE ts_ms < ?1",
+                params![cutoff_1s_aligned],
+            )?;
+            tx.execute(
                 "DELETE FROM sys_metrics_10s WHERE ts_ms < ?1",
                 params![cutoff_10s],
             )?;
@@ -937,11 +1355,27 @@ impl Storage {
                 params![cutoff_10s],
             )?;
             tx.execute(
+                "DELETE FROM disk_metrics_10s WHERE ts_ms < ?1",
+                params![cutoff_10s_aligned],
+            )?;
+            tx.execute(
+                "DELETE FROM net_if_metrics_10s WHERE ts_ms < ?1",
+                params![cutoff_10s_aligned],
+            )?;
+            tx.execute(
                 "DELETE FROM sys_metrics_1m WHERE ts_ms < ?1",
                 params![cutoff_1m],
             )?;
             tx.execute(
                 "DELETE FROM app_metrics_1m WHERE ts_ms < ?1",
+                params![cutoff_1m],
+            )?;
+            tx.execute(
+                "DELETE FROM disk_metrics_1m WHERE ts_ms < ?1",
+                params![cutoff_1m],
+            )?;
+            tx.execute(
+                "DELETE FROM net_if_metrics_1m WHERE ts_ms < ?1",
                 params![cutoff_1m],
             )?;
 

@@ -165,6 +165,104 @@ pub fn open_metrics_db(path: &Path) -> Result<Connection> {
         CREATE INDEX IF NOT EXISTS idx_app_metrics_1m_ts ON app_metrics_1m(ts_ms);
         CREATE INDEX IF NOT EXISTS idx_app_metrics_1m_bin_ts ON app_metrics_1m(binary_id, ts_ms);",
     )?;
+
+    let user_version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if user_version < 1 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS disk_metrics_1s (
+                ts_ms INTEGER NOT NULL,
+                disk_id TEXT NOT NULL,
+                label TEXT NOT NULL,
+                read_bps INTEGER NOT NULL,
+                write_bps INTEGER NOT NULL,
+                PRIMARY KEY (ts_ms, disk_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_disk_metrics_1s_ts ON disk_metrics_1s(ts_ms);
+            CREATE INDEX IF NOT EXISTS idx_disk_metrics_1s_id_ts ON disk_metrics_1s(disk_id, ts_ms);
+
+            CREATE TABLE IF NOT EXISTS disk_metrics_10s (
+                ts_ms INTEGER NOT NULL,
+                disk_id TEXT NOT NULL,
+                label TEXT NOT NULL,
+                read_bps INTEGER NOT NULL,
+                write_bps INTEGER NOT NULL,
+                PRIMARY KEY (ts_ms, disk_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_disk_metrics_10s_ts ON disk_metrics_10s(ts_ms);
+            CREATE INDEX IF NOT EXISTS idx_disk_metrics_10s_id_ts ON disk_metrics_10s(disk_id, ts_ms);
+
+            CREATE TABLE IF NOT EXISTS disk_metrics_1m (
+                ts_ms INTEGER NOT NULL,
+                disk_id TEXT NOT NULL,
+                label TEXT NOT NULL,
+                read_bps INTEGER NOT NULL,
+                write_bps INTEGER NOT NULL,
+                PRIMARY KEY (ts_ms, disk_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_disk_metrics_1m_ts ON disk_metrics_1m(ts_ms);
+            CREATE INDEX IF NOT EXISTS idx_disk_metrics_1m_id_ts ON disk_metrics_1m(disk_id, ts_ms);
+
+            CREATE TABLE IF NOT EXISTS net_if_metrics_1s (
+                ts_ms INTEGER NOT NULL,
+                if_id TEXT NOT NULL,
+                label TEXT NOT NULL,
+                rx_bps INTEGER NOT NULL,
+                tx_bps INTEGER NOT NULL,
+                PRIMARY KEY (ts_ms, if_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_net_if_metrics_1s_ts ON net_if_metrics_1s(ts_ms);
+            CREATE INDEX IF NOT EXISTS idx_net_if_metrics_1s_id_ts ON net_if_metrics_1s(if_id, ts_ms);
+
+            CREATE TABLE IF NOT EXISTS net_if_metrics_10s (
+                ts_ms INTEGER NOT NULL,
+                if_id TEXT NOT NULL,
+                label TEXT NOT NULL,
+                rx_bps INTEGER NOT NULL,
+                tx_bps INTEGER NOT NULL,
+                PRIMARY KEY (ts_ms, if_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_net_if_metrics_10s_ts ON net_if_metrics_10s(ts_ms);
+            CREATE INDEX IF NOT EXISTS idx_net_if_metrics_10s_id_ts ON net_if_metrics_10s(if_id, ts_ms);
+
+            CREATE TABLE IF NOT EXISTS net_if_metrics_1m (
+                ts_ms INTEGER NOT NULL,
+                if_id TEXT NOT NULL,
+                label TEXT NOT NULL,
+                rx_bps INTEGER NOT NULL,
+                tx_bps INTEGER NOT NULL,
+                PRIMARY KEY (ts_ms, if_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_net_if_metrics_1m_ts ON net_if_metrics_1m(ts_ms);
+            CREATE INDEX IF NOT EXISTS idx_net_if_metrics_1m_id_ts ON net_if_metrics_1m(if_id, ts_ms);
+
+            PRAGMA user_version = 1;",
+        )?;
+    }
+
+    if user_version < 2 {
+        for table in ["disk_metrics_1s", "disk_metrics_10s", "disk_metrics_1m"] {
+            let has_raid_group: bool = {
+                let mut stmt = conn.prepare(&format!("PRAGMA table_info({table});"))?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                let mut found = false;
+                for name in rows {
+                    if name? == "raid_group" {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            };
+            if !has_raid_group {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN raid_group TEXT;
+                     ALTER TABLE {table} ADD COLUMN is_raid_virtual INTEGER NOT NULL DEFAULT 0;"
+                ))?;
+            }
+        }
+        conn.execute_batch("PRAGMA user_version = 2;")?;
+    }
+
     Ok(conn)
 }
 
