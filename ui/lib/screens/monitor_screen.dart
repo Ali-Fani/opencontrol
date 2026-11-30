@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 
 import '../models/models.dart';
 import '../state/monitor_controller.dart';
+import '../state/settings_controller.dart';
+import '../state/theme_controller.dart';
 import '../utils/formatters.dart';
 import '../widgets/app_action_menu.dart';
 import '../widgets/app_icon.dart';
@@ -16,9 +18,14 @@ enum _AppSortColumn { name, cpu, memory, disk, instances }
 enum _SortMode { activeMetric, publisher, appType }
 
 class MonitorScreen extends StatefulWidget {
-  const MonitorScreen({super.key, required this.controller});
+  const MonitorScreen({
+    super.key,
+    required this.controller,
+    this.settingsController,
+  });
 
   final MonitorController controller;
+  final SettingsController? settingsController;
 
   @override
   State<MonitorScreen> createState() => _MonitorScreenState();
@@ -140,17 +147,78 @@ class _MonitorScreenState extends State<MonitorScreen> {
     noteController.dispose();
   }
 
+  String _displayDiskLabel(MonitorController ctrl, String id) {
+    final alias = widget.settingsController?.deviceAlias('disk:$id');
+    if (alias != null && alias.isNotEmpty) return alias;
+    return ctrl.diskLabelFor(id);
+  }
+
+  String _displayIfLabel(MonitorController ctrl, String id) {
+    final alias = widget.settingsController?.deviceAlias('net:$id');
+    if (alias != null && alias.isNotEmpty) return alias;
+    return ctrl.ifLabelFor(id);
+  }
+
+  Future<void> _showRenameDeviceDialog(
+    BuildContext context, {
+    required String aliasKey,
+    required String hardwareLabel,
+  }) async {
+    final settings = widget.settingsController;
+    if (settings == null) return;
+    final currentAlias = settings.deviceAlias(aliasKey);
+
+    final result = await showDialog<(String, String?)>(
+      context: context,
+      builder: (_) => _RenameDeviceDialog(
+        hardwareLabel: hardwareLabel,
+        initialAlias: currentAlias,
+      ),
+    );
+
+    if (result == null) return;
+    final (action, value) = result;
+    bool ok = true;
+    if (action == 'save') {
+      ok = await settings.setDeviceAlias(aliasKey, value);
+    } else if (action == 'reset') {
+      ok = await settings.setDeviceAlias(aliasKey, null);
+    }
+    if (!ok && context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Failed to save device alias: ${settings.lastSaveError ?? 'write error'}',
+          ),
+          action: SnackBarAction(
+            label: 'Retry',
+            onPressed: () {
+              settings.setDeviceAlias(
+                aliasKey,
+                action == 'reset' ? null : value,
+              );
+            },
+          ),
+        ),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    final listenable = widget.settingsController != null
+        ? Listenable.merge([widget.controller, widget.settingsController!])
+        : widget.controller;
     return ListenableBuilder(
-      listenable: widget.controller,
+      listenable: listenable,
       builder: (context, _) {
         final ctrl = widget.controller;
         final accent = Theme.of(context).colorScheme.primary;
+        final chartSamples = ctrl.chartSamples;
         SystemSample? selectedSample;
-        if (ctrl.selectedTimestampMs != null && ctrl.samples.isNotEmpty) {
+        if (ctrl.selectedTimestampMs != null && chartSamples.isNotEmpty) {
           var bestDist = 1 << 60;
-          for (final s in ctrl.samples) {
+          for (final s in chartSamples) {
             final d = (s.tsMs - ctrl.selectedTimestampMs!).abs();
             if (d < bestDist) {
               bestDist = d;
@@ -158,7 +226,58 @@ class _MonitorScreenState extends State<MonitorScreen> {
             }
           }
         }
-        final latest = _hoveredSample ?? selectedSample ?? ctrl.latestSample;
+        final hasSelectedDisk = ctrl.perDeviceMetricsEnabled &&
+            ctrl.activeTab == MonitorTab.disk &&
+            ctrl.selectedDiskId != null;
+        final hasSelectedIf = ctrl.perDeviceMetricsEnabled &&
+            ctrl.activeTab == MonitorTab.network &&
+            ctrl.selectedIfId != null;
+        final chartLatest = chartSamples.isNotEmpty
+            ? chartSamples.last
+            : ((hasSelectedDisk || hasSelectedIf) ? null : ctrl.latestSample);
+        final latest = _hoveredSample ?? selectedSample ?? chartLatest;
+        final sysLatest = _hoveredSample ?? selectedSample ?? ctrl.latestSample;
+
+        int? selectedDiskRead;
+        int? selectedDiskWrite;
+        if (hasSelectedDisk) {
+          if (latest != null) {
+            selectedDiskRead = latest.diskReadBps;
+            selectedDiskWrite = latest.diskWriteBps;
+          } else {
+            for (final d in ctrl.liveDisks) {
+              if (d.diskId == ctrl.selectedDiskId) {
+                selectedDiskRead = d.readBps;
+                selectedDiskWrite = d.writeBps;
+                break;
+              }
+            }
+          }
+        }
+
+        int? selectedNetRx;
+        int? selectedNetTx;
+        if (hasSelectedIf) {
+          if (latest != null) {
+            selectedNetRx = latest.netRxBps;
+            selectedNetTx = latest.netTxBps;
+          } else {
+            for (final n in ctrl.liveInterfaces) {
+              if (n.ifId == ctrl.selectedIfId) {
+                selectedNetRx = n.rxBps;
+                selectedNetTx = n.txBps;
+                break;
+              }
+            }
+          }
+        }
+        final showDiskBreakdown = ctrl.perDeviceMetricsEnabled &&
+            ctrl.activeTab == MonitorTab.disk &&
+            ctrl.liveDisks.isNotEmpty;
+        final showNetBreakdown = ctrl.perDeviceMetricsEnabled &&
+            ctrl.activeTab == MonitorTab.network &&
+            ctrl.liveInterfaces.isNotEmpty;
+
         final isNarrow = MediaQuery.sizeOf(context).width < 1150;
         final hasDrawer = ctrl.selectedBinaryId != null;
 
@@ -176,7 +295,14 @@ class _MonitorScreenState extends State<MonitorScreen> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   _MetricSelectorRow(
-                    latest: latest,
+                    latest: sysLatest,
+                    overrideDiskRead: hasSelectedDisk ? selectedDiskRead : null,
+                    overrideDiskWrite:
+                        hasSelectedDisk ? selectedDiskWrite : null,
+                    hasSelectedDisk: hasSelectedDisk,
+                    overrideNetRx: hasSelectedIf ? selectedNetRx : null,
+                    overrideNetTx: hasSelectedIf ? selectedNetTx : null,
+                    hasSelectedIf: hasSelectedIf,
                     activeTab: ctrl.activeTab,
                     onSelect: _onMetricTabSelected,
                   ),
@@ -189,16 +315,44 @@ class _MonitorScreenState extends State<MonitorScreen> {
                         children: [
                           _TimeControlBar(
                             controller: ctrl,
+                            resolveDiskLabel: (id) =>
+                                _displayDiskLabel(ctrl, id),
+                            resolveIfLabel: (id) => _displayIfLabel(ctrl, id),
+                            onRenameSelectedDevice:
+                                widget.settingsController == null
+                                    ? null
+                                    : () {
+                                        if (ctrl.activeTab == MonitorTab.disk &&
+                                            ctrl.selectedDiskId != null) {
+                                          final id = ctrl.selectedDiskId!;
+                                          _showRenameDeviceDialog(
+                                            context,
+                                            aliasKey: 'disk:$id',
+                                            hardwareLabel:
+                                                ctrl.diskLabelFor(id),
+                                          );
+                                        } else if (ctrl.activeTab ==
+                                                MonitorTab.network &&
+                                            ctrl.selectedIfId != null) {
+                                          final id = ctrl.selectedIfId!;
+                                          _showRenameDeviceDialog(
+                                            context,
+                                            aliasKey: 'net:$id',
+                                            hardwareLabel: ctrl.ifLabelFor(id),
+                                          );
+                                        }
+                                      },
                             onPinPressed: () => _showPinDialog(context),
                           ),
                           const SizedBox(height: 10),
                           TimelineChart(
-                            samples: ctrl.samples,
+                            samples: chartSamples,
                             rangeStartMs: ctrl.rangeStartMs,
                             rangeEndMs: ctrl.rangeEndMs,
                             viewStartMs: ctrl.activeViewportMs.$1,
                             viewEndMs: ctrl.activeViewportMs.$2,
                             isLive: ctrl.isLive,
+                            liveReferenceTsMs: ctrl.latestSample?.tsMs,
                             selectedTimestampMs: ctrl.selectedTimestampMs,
                             activeTab: ctrl.activeTab,
                             pins: ctrl.pins,
@@ -214,6 +368,73 @@ class _MonitorScreenState extends State<MonitorScreen> {
                               }
                             },
                           ),
+                          if (ctrl.activeDeviceHistoryError != null) ...[
+                            const SizedBox(height: 8),
+                            Row(
+                              children: [
+                                Icon(
+                                  Icons.error_outline_rounded,
+                                  size: 14,
+                                  color: Theme.of(context).colorScheme.error,
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    'Failed to load device history: ${ctrl.activeDeviceHistoryError}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .labelSmall
+                                        ?.copyWith(
+                                          color: Theme.of(context)
+                                              .colorScheme
+                                              .error,
+                                        ),
+                                  ),
+                                ),
+                                TextButton(
+                                  onPressed: ctrl.retrySelectedDeviceHistory,
+                                  child: const Text('Retry'),
+                                ),
+                              ],
+                            ),
+                          ],
+                          if (showDiskBreakdown) ...[
+                            const SizedBox(height: 10),
+                            _PerDeviceBreakdownBar.disks(
+                              disks: ctrl.liveDisks,
+                              selectedId: ctrl.selectedDiskId,
+                              resolveLabel: (id) => _displayDiskLabel(ctrl, id),
+                              onSelect: (id) => ctrl.setSelectedDiskId(
+                                ctrl.selectedDiskId == id ? null : id,
+                              ),
+                              onRename: widget.settingsController == null
+                                  ? null
+                                  : (id) => _showRenameDeviceDialog(
+                                        context,
+                                        aliasKey: 'disk:$id',
+                                        hardwareLabel: ctrl.diskLabelFor(id),
+                                      ),
+                            ),
+                          ] else if (showNetBreakdown) ...[
+                            const SizedBox(height: 10),
+                            _PerDeviceBreakdownBar.interfaces(
+                              interfaces: ctrl.liveInterfaces,
+                              selectedId: ctrl.selectedIfId,
+                              resolveLabel: (id) => _displayIfLabel(ctrl, id),
+                              onSelect: (id) => ctrl.setSelectedIfId(
+                                ctrl.selectedIfId == id ? null : id,
+                              ),
+                              onRename: widget.settingsController == null
+                                  ? null
+                                  : (id) => _showRenameDeviceDialog(
+                                        context,
+                                        aliasKey: 'net:$id',
+                                        hardwareLabel: ctrl.ifLabelFor(id),
+                                      ),
+                            ),
+                          ],
                         ],
                       ),
                     ),
@@ -383,11 +604,23 @@ class _MetricSelectorRow extends StatelessWidget {
     required this.latest,
     required this.activeTab,
     required this.onSelect,
+    this.overrideDiskRead,
+    this.overrideDiskWrite,
+    this.hasSelectedDisk = false,
+    this.overrideNetRx,
+    this.overrideNetTx,
+    this.hasSelectedIf = false,
   });
 
   final SystemSample? latest;
   final MonitorTab activeTab;
   final ValueChanged<MonitorTab> onSelect;
+  final int? overrideDiskRead;
+  final int? overrideDiskWrite;
+  final bool hasSelectedDisk;
+  final int? overrideNetRx;
+  final int? overrideNetTx;
+  final bool hasSelectedIf;
 
   @override
   Widget build(BuildContext context) {
@@ -417,11 +650,18 @@ class _MetricSelectorRow extends StatelessWidget {
         final diskCard = _MetricCard(
           tab: MonitorTab.disk,
           selected: activeTab == MonitorTab.disk,
-          primaryValue:
-              latest != null ? Formatters.bps(latest!.totalDiskBps) : '—',
-          subtitle: latest != null
-              ? 'R ${Formatters.bps(latest!.diskReadBps)} · W ${Formatters.bps(latest!.diskWriteBps)}'
-              : '—',
+          primaryValue: hasSelectedDisk
+              ? (overrideDiskRead != null && overrideDiskWrite != null
+                  ? Formatters.bps(overrideDiskRead! + overrideDiskWrite!)
+                  : '—')
+              : (latest != null ? Formatters.bps(latest!.totalDiskBps) : '—'),
+          subtitle: hasSelectedDisk
+              ? (overrideDiskRead != null && overrideDiskWrite != null
+                  ? 'R ${Formatters.bps(overrideDiskRead!)} · W ${Formatters.bps(overrideDiskWrite!)}'
+                  : 'No device sample')
+              : (latest != null
+                  ? 'R ${Formatters.bps(latest!.diskReadBps)} · W ${Formatters.bps(latest!.diskWriteBps)}'
+                  : '—'),
           icon: Icons.disc_full_outlined,
           compact: compact,
           onTap: () => onSelect(MonitorTab.disk),
@@ -429,11 +669,18 @@ class _MetricSelectorRow extends StatelessWidget {
         final netCard = _MetricCard(
           tab: MonitorTab.network,
           selected: activeTab == MonitorTab.network,
-          primaryValue:
-              latest != null ? Formatters.bps(latest!.totalNetBps) : '—',
-          subtitle: latest != null
-              ? '↓ ${Formatters.bps(latest!.netRxBps)} · ↑ ${Formatters.bps(latest!.netTxBps)}'
-              : '—',
+          primaryValue: hasSelectedIf
+              ? (overrideNetRx != null && overrideNetTx != null
+                  ? Formatters.bps(overrideNetRx! + overrideNetTx!)
+                  : '—')
+              : (latest != null ? Formatters.bps(latest!.totalNetBps) : '—'),
+          subtitle: hasSelectedIf
+              ? (overrideNetRx != null && overrideNetTx != null
+                  ? '↓ ${Formatters.bps(overrideNetRx!)} · ↑ ${Formatters.bps(overrideNetTx!)}'
+                  : 'No device sample')
+              : (latest != null
+                  ? '↓ ${Formatters.bps(latest!.netRxBps)} · ↑ ${Formatters.bps(latest!.netTxBps)}'
+                  : '—'),
           icon: Icons.wifi_tethering,
           compact: compact,
           onTap: () => onSelect(MonitorTab.network),
@@ -592,15 +839,144 @@ class _MetricCard extends StatelessWidget {
 class _TimeControlBar extends StatelessWidget {
   const _TimeControlBar({
     required this.controller,
+    required this.resolveDiskLabel,
+    required this.resolveIfLabel,
+    this.onRenameSelectedDevice,
     required this.onPinPressed,
   });
 
   final MonitorController controller;
+  final String Function(String id) resolveDiskLabel;
+  final String Function(String id) resolveIfLabel;
+  final VoidCallback? onRenameSelectedDevice;
   final VoidCallback onPinPressed;
+
+  List<OcMenuItem<String?>> _buildDiskMenuItems() {
+    final liveById = {for (final d in controller.liveDisks) d.diskId: d};
+    final standalone = <String>[];
+    final raidGroups = <String, List<String>>{};
+
+    for (final id in controller.knownDiskIds) {
+      final group = liveById[id]?.raidGroup;
+      if (group == null) {
+        standalone.add(id);
+      } else {
+        raidGroups.putIfAbsent(group, () => []).add(id);
+      }
+    }
+
+    final items = <OcMenuItem<String?>>[
+      OcMenuItem<String?>(
+        value: null,
+        label: 'All Disks',
+        selected: controller.selectedDiskId == null,
+      ),
+      for (final id in standalone)
+        OcMenuItem<String?>(
+          value: id,
+          label: resolveDiskLabel(id),
+          selected: controller.selectedDiskId == id,
+        ),
+    ];
+
+    var firstGroup = true;
+    for (final entry in raidGroups.entries) {
+      final members = List<String>.from(entry.value)
+        ..sort((a, b) {
+          final av = liveById[a]?.isRaidVirtual ?? false;
+          final bv = liveById[b]?.isRaidVirtual ?? false;
+          if (av == bv) return 0;
+          return av ? -1 : 1;
+        });
+      for (var i = 0; i < members.length; i++) {
+        final id = members[i];
+        final isVirtual = liveById[id]?.isRaidVirtual ?? false;
+        items.add(
+          OcMenuItem<String?>(
+            value: id,
+            label: resolveDiskLabel(id),
+            icon: isVirtual ? Icons.layers_outlined : Icons.disc_full_outlined,
+            dividerBefore: i == 0 && (firstGroup || standalone.isNotEmpty),
+            selected: controller.selectedDiskId == id,
+          ),
+        );
+      }
+      firstGroup = false;
+    }
+
+    return items;
+  }
+
+  List<OcMenuItem<String?>> _buildNetMenuItems() {
+    final liveById = {for (final n in controller.liveInterfaces) n.ifId: n};
+    final visibleSet = controller.knownIfIds.toSet();
+    final childrenByParent = <String, List<String>>{};
+    final roots = <String>[];
+
+    for (final id in controller.knownIfIds) {
+      final parent = liveById[id]?.parentIfId;
+      if (parent != null && visibleSet.contains(parent)) {
+        childrenByParent.putIfAbsent(parent, () => []).add(id);
+      } else {
+        roots.add(id);
+      }
+    }
+
+    IconData iconFor(String id) {
+      final kind = liveById[id]?.ifKind;
+      if (kind == 'filter') return Icons.filter_alt_outlined;
+      if (kind == 'virtual') return Icons.hub_outlined;
+      final lower = id.toLowerCase();
+      if (lower.contains('wi-fi') || lower.contains('wifi')) {
+        return Icons.wifi;
+      }
+      return Icons.settings_ethernet;
+    }
+
+    final items = <OcMenuItem<String?>>[
+      OcMenuItem<String?>(
+        value: null,
+        label: 'All Interfaces',
+        selected: controller.selectedIfId == null,
+      ),
+    ];
+
+    for (var rIdx = 0; rIdx < roots.length; rIdx++) {
+      final rootId = roots[rIdx];
+      final children = childrenByParent[rootId] ?? const [];
+      items.add(
+        OcMenuItem<String?>(
+          value: rootId,
+          label: resolveIfLabel(rootId),
+          icon: iconFor(rootId),
+          dividerBefore: rIdx > 0 && children.isNotEmpty,
+          selected: controller.selectedIfId == rootId,
+        ),
+      );
+      for (final childId in children) {
+        items.add(
+          OcMenuItem<String?>(
+            value: childId,
+            label: resolveIfLabel(childId),
+            icon: iconFor(childId),
+            selected: controller.selectedIfId == childId,
+          ),
+        );
+      }
+    }
+
+    return items;
+  }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final showRename = onRenameSelectedDevice != null &&
+        controller.perDeviceMetricsEnabled &&
+        ((controller.activeTab == MonitorTab.disk &&
+                controller.selectedDiskId != null) ||
+            (controller.activeTab == MonitorTab.network &&
+                controller.selectedIfId != null));
     return Row(
       children: [
         OcDropdown<TimeRangePreset>(
@@ -618,6 +994,50 @@ class _TimeControlBar extends StatelessWidget {
           ],
           onSelected: controller.setTimeRange,
         ),
+        if (controller.perDeviceMetricsEnabled &&
+            controller.activeTab == MonitorTab.disk) ...[
+          const SizedBox(width: 8),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 230),
+            child: OcDropdown<String?>(
+              icon: Icons.disc_full_outlined,
+              label: controller.selectedDiskId == null
+                  ? 'All Disks'
+                  : resolveDiskLabel(controller.selectedDiskId!),
+              tooltip: 'Filter by disk',
+              minMenuWidth: 220,
+              items: _buildDiskMenuItems(),
+              onSelected: controller.setSelectedDiskId,
+            ),
+          ),
+        ] else if (controller.perDeviceMetricsEnabled &&
+            controller.activeTab == MonitorTab.network) ...[
+          const SizedBox(width: 8),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 230),
+            child: OcDropdown<String?>(
+              icon: Icons.wifi_tethering,
+              label: controller.selectedIfId == null
+                  ? 'All Interfaces'
+                  : resolveIfLabel(controller.selectedIfId!),
+              tooltip: 'Filter by network interface',
+              minMenuWidth: 220,
+              items: _buildNetMenuItems(),
+              onSelected: controller.setSelectedIfId,
+            ),
+          ),
+        ],
+        if (showRename) ...[
+          const SizedBox(width: 4),
+          IconButton(
+            onPressed: onRenameSelectedDevice,
+            tooltip: 'Rename selected device',
+            icon: const Icon(Icons.edit_outlined, size: 16),
+            visualDensity: VisualDensity.compact,
+            padding: const EdgeInsets.all(6),
+            constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+          ),
+        ],
         const SizedBox(width: 8),
         if (controller.loadingHistory)
           const SizedBox(
@@ -657,6 +1077,366 @@ class _TimeControlBar extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+class _DevicePillData {
+  const _DevicePillData({
+    required this.id,
+    required this.label,
+    required this.tooltipBase,
+    required this.rateText,
+    required this.totalBps,
+    required this.icon,
+    this.groupKey,
+    this.isGroupPrimary = false,
+    this.badgeText,
+  });
+
+  final String id;
+  final String label;
+  final String tooltipBase;
+  final String rateText;
+  final int totalBps;
+  final IconData icon;
+  final String? groupKey;
+  final bool isGroupPrimary;
+  final String? badgeText;
+}
+
+class _PerDeviceBreakdownBar extends StatelessWidget {
+  const _PerDeviceBreakdownBar._({
+    required this.items,
+    required this.selectedId,
+    required this.onSelect,
+    this.onRename,
+  });
+
+  factory _PerDeviceBreakdownBar.disks({
+    required List<DiskSample> disks,
+    required String? selectedId,
+    required String Function(String id) resolveLabel,
+    required ValueChanged<String> onSelect,
+    ValueChanged<String>? onRename,
+  }) {
+    return _PerDeviceBreakdownBar._(
+      items: [
+        for (final d in disks)
+          () {
+            final hw = d.label.isNotEmpty ? d.label : d.diskId;
+            final tooltipBase = d.isRaidVirtual
+                ? '$hw — Combined array throughput'
+                : (d.raidGroup != null
+                    ? '$hw\nMember of ${d.raidGroup}'
+                    : hw);
+            return _DevicePillData(
+              id: d.diskId,
+              label: resolveLabel(d.diskId),
+              tooltipBase: tooltipBase,
+              rateText:
+                  'R ${Formatters.bps(d.readBps)} · W ${Formatters.bps(d.writeBps)}',
+              totalBps: d.totalBps,
+              icon: d.isRaidVirtual
+                  ? Icons.layers_outlined
+                  : Icons.disc_full_outlined,
+              groupKey: d.raidGroup,
+              isGroupPrimary: d.isRaidVirtual,
+              badgeText: d.raidGroup != null ? 'RAID' : null,
+            );
+          }(),
+      ],
+      selectedId: selectedId,
+      onSelect: onSelect,
+      onRename: onRename,
+    );
+  }
+
+  factory _PerDeviceBreakdownBar.interfaces({
+    required List<NetIfSample> interfaces,
+    required String? selectedId,
+    required String Function(String id) resolveLabel,
+    required ValueChanged<String> onSelect,
+    ValueChanged<String>? onRename,
+  }) {
+    final visibleIds = {for (final n in interfaces) n.ifId};
+    final parentsWithChildren = <String>{
+      for (final n in interfaces)
+        if (n.parentIfId != null && visibleIds.contains(n.parentIfId))
+          n.parentIfId!,
+    };
+
+    return _PerDeviceBreakdownBar._(
+      items: [
+        for (final n in interfaces)
+          () {
+            final hw = n.label.isNotEmpty ? n.label : n.ifId;
+            final desc = n.description;
+            final hasParent =
+                n.parentIfId != null && visibleIds.contains(n.parentIfId);
+            final isParentGroup = parentsWithChildren.contains(n.ifId);
+            final groupKey =
+                isParentGroup ? n.ifId : (hasParent ? n.parentIfId : null);
+
+            final kind = n.ifKind;
+            final IconData icon;
+            if (kind == 'filter') {
+              icon = Icons.filter_alt_outlined;
+            } else if (kind == 'virtual') {
+              icon = Icons.hub_outlined;
+            } else if (n.ifId.toLowerCase().contains('wi-fi') ||
+                n.ifId.toLowerCase().contains('wifi')) {
+              icon = Icons.wifi;
+            } else {
+              icon = Icons.settings_ethernet;
+            }
+
+            final String? badge = kind == 'filter'
+                ? 'FILTER'
+                : (kind == 'virtual' ? 'VIRT' : null);
+
+            final titleWithDesc =
+                (desc != null && desc.isNotEmpty && desc != hw)
+                    ? '$hw — $desc'
+                    : hw;
+            final tooltipBase = hasParent
+                ? '$titleWithDesc\nVia ${n.parentIfId}'
+                : titleWithDesc;
+
+            return _DevicePillData(
+              id: n.ifId,
+              label: resolveLabel(n.ifId),
+              tooltipBase: tooltipBase,
+              rateText:
+                  '↓ ${Formatters.bps(n.rxBps)} · ↑ ${Formatters.bps(n.txBps)}',
+              totalBps: n.totalBps,
+              icon: icon,
+              groupKey: groupKey,
+              isGroupPrimary: isParentGroup,
+              badgeText: badge,
+            );
+          }(),
+      ],
+      selectedId: selectedId,
+      onSelect: onSelect,
+      onRename: onRename,
+    );
+  }
+
+  final List<_DevicePillData> items;
+  final String? selectedId;
+  final ValueChanged<String> onSelect;
+  final ValueChanged<String>? onRename;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final ocColors = theme.extension<OpenControlColors>();
+    final accent = ocColors?.chartAccent ?? theme.colorScheme.primary;
+    final borderBase =
+        theme.dividerTheme.color ?? theme.colorScheme.outlineVariant;
+    final trackColor = theme.colorScheme.onSurface.withValues(alpha: 0.10);
+    final maxBps = items.fold<int>(
+      0,
+      (prev, item) => math.max(prev, item.totalBps),
+    );
+
+    final standalone = <_DevicePillData>[];
+    final groups = <String, List<_DevicePillData>>{};
+    for (final item in items) {
+      if (item.groupKey == null) {
+        standalone.add(item);
+      } else {
+        groups.putIfAbsent(item.groupKey!, () => []).add(item);
+      }
+    }
+
+    Widget pillFor(_DevicePillData item, {bool showBadge = true}) => _buildPill(
+          context: context,
+          theme: theme,
+          accent: accent,
+          borderBase: borderBase,
+          trackColor: trackColor,
+          item: item,
+          selected: item.id == selectedId,
+          showBadge: showBadge,
+          fraction:
+              maxBps > 0 ? (item.totalBps / maxBps).clamp(0.0, 1.0) : 0.0,
+        );
+
+    final children = <Widget>[];
+    for (final item in standalone) {
+      if (children.isNotEmpty) children.add(const SizedBox(width: 8));
+      children.add(pillFor(item));
+    }
+
+    for (final entry in groups.entries) {
+      if (children.isNotEmpty) children.add(const SizedBox(width: 10));
+      final primaries = entry.value.where((e) => e.isGroupPrimary).toList();
+      final members = entry.value.where((e) => !e.isGroupPrimary).toList();
+      final groupWidgets = <Widget>[];
+
+      for (final p in primaries) {
+        if (groupWidgets.isNotEmpty) groupWidgets.add(const SizedBox(width: 6));
+        groupWidgets.add(pillFor(p, showBadge: true));
+      }
+      if (primaries.isNotEmpty && members.isNotEmpty) {
+        groupWidgets.add(
+          Container(
+            width: 1,
+            height: 36,
+            margin: const EdgeInsets.symmetric(horizontal: 6),
+            color: accent.withValues(alpha: 0.24),
+          ),
+        );
+      }
+      for (var i = 0; i < members.length; i++) {
+        if (i > 0) groupWidgets.add(const SizedBox(width: 6));
+        // For RAID groups, member disks omit the redundant RAID badge; for
+        // network groups, virtual/filter children keep their VIRT/FILTER badge.
+        final showMemberBadge = members[i].badgeText != 'RAID';
+        groupWidgets.add(pillFor(members[i], showBadge: showMemberBadge));
+      }
+
+      children.add(
+        Container(
+          padding: const EdgeInsets.all(5),
+          decoration: BoxDecoration(
+            color: accent.withValues(alpha: 0.05),
+            borderRadius: BorderRadius.circular(11),
+            border: Border.all(
+              color: accent.withValues(alpha: 0.28),
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: groupWidgets,
+          ),
+        ),
+      );
+    }
+
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Row(children: children),
+    );
+  }
+
+  Widget _buildPill({
+    required BuildContext context,
+    required ThemeData theme,
+    required Color accent,
+    required Color borderBase,
+    required Color trackColor,
+    required _DevicePillData item,
+    required bool selected,
+    required double fraction,
+    bool showBadge = true,
+  }) {
+    final tooltipMsg = onRename != null
+        ? '${item.tooltipBase}\nRight-click to rename'
+        : item.tooltipBase;
+    return Tooltip(
+      message: tooltipMsg,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(9),
+        onTap: () => onSelect(item.id),
+        onSecondaryTap: onRename != null ? () => onRename!(item.id) : null,
+        child: AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        constraints: const BoxConstraints(minWidth: 152, maxWidth: 224),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+        decoration: BoxDecoration(
+          color: selected
+              ? accent.withValues(alpha: 0.12)
+              : theme.scaffoldBackgroundColor.withValues(alpha: 0.55),
+          borderRadius: BorderRadius.circular(9),
+          border: Border.all(
+            color: selected ? accent : borderBase,
+            width: selected ? 1.4 : 1,
+          ),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  item.icon,
+                  size: 13,
+                  color:
+                      selected ? accent : theme.colorScheme.onSurfaceVariant,
+                ),
+                const SizedBox(width: 5),
+                Flexible(
+                  child: Text(
+                    item.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: selected
+                          ? accent
+                          : theme.colorScheme.onSurface,
+                    ),
+                  ),
+                ),
+                if (showBadge && item.badgeText != null) ...[
+                  const SizedBox(width: 5),
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                    decoration: BoxDecoration(
+                      color: accent.withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: Text(
+                      item.badgeText!,
+                      style: TextStyle(
+                        fontSize: 9,
+                        fontWeight: FontWeight.w700,
+                        color: accent,
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+            const SizedBox(height: 3),
+            Text(
+              item.rateText,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.labelSmall?.copyWith(
+                fontSize: 10.5,
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 5),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(2),
+              child: Container(
+                height: 3,
+                width: double.infinity,
+                color: trackColor,
+                alignment: Alignment.centerLeft,
+                child: FractionallySizedBox(
+                  widthFactor: fraction,
+                  child: Container(
+                    height: 3,
+                    color: selected
+                        ? accent
+                        : accent.withValues(alpha: 0.65),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
     );
   }
 }
@@ -1479,6 +2259,85 @@ class _TableHeaderRow extends StatelessWidget {
           _headerCell(context, fourthLabel, _AppSortColumn.instances),
         ],
       ),
+    );
+  }
+}
+
+class _RenameDeviceDialog extends StatefulWidget {
+  const _RenameDeviceDialog({
+    required this.hardwareLabel,
+    required this.initialAlias,
+  });
+
+  final String hardwareLabel;
+  final String? initialAlias;
+
+  @override
+  State<_RenameDeviceDialog> createState() => _RenameDeviceDialogState();
+}
+
+class _RenameDeviceDialogState extends State<_RenameDeviceDialog> {
+  late final TextEditingController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = TextEditingController(text: widget.initialAlias ?? '');
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final hasExisting =
+        widget.initialAlias != null && widget.initialAlias!.isNotEmpty;
+    return AlertDialog(
+      title: const Text('Rename Device'),
+      content: SizedBox(
+        width: 380,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              widget.hardwareLabel,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _ctrl,
+              autofocus: true,
+              decoration: const InputDecoration(
+                labelText: 'Custom alias',
+                hintText: 'e.g. OS NVMe, Games HDD, Home Wi-Fi',
+              ),
+              onSubmitted: (_) =>
+                  Navigator.of(context).pop(('save', _ctrl.text)),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        if (hasExisting)
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(('reset', null)),
+            child: const Text('Reset'),
+          ),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(('save', _ctrl.text)),
+          child: const Text('Save'),
+        ),
+      ],
     );
   }
 }

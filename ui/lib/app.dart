@@ -128,6 +128,8 @@ class _OpenControlAppState extends State<OpenControlApp> {
                                 child: switch (_selectedIndex) {
                                   0 => MonitorScreen(
                                       controller: widget.monitorController,
+                                      settingsController:
+                                          widget.settingsController,
                                     ),
                                   1 => AppsScreen(
                                       api: widget.api,

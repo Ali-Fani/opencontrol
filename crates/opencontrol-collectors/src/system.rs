@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use opencontrol_common::{BinaryInfo, SystemSample};
+use opencontrol_common::{BinaryInfo, DiskSample, NetIfSample, SystemSample};
 use sysinfo::{Networks, ProcessesToUpdate, System};
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -10,7 +10,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
+use crate::disk::DiskCollector;
 use crate::gpu::GpuCollector;
+use crate::network::NetworkTopology;
 use crate::signature::{AsyncSignatureCache, BinaryMetadata};
 
 #[derive(Debug, Clone)]
@@ -36,6 +38,8 @@ pub struct CollectorTick {
     pub processes: Vec<CollectedProcess>,
     pub started_pids: Vec<CollectedProcess>,
     pub exited_pids: Vec<(u32, String)>,
+    pub disks: Vec<DiskSample>,
+    pub interfaces: Vec<NetIfSample>,
 }
 
 /// Pluggable process lifecycle source (polling today, ETW in a future phase).
@@ -93,6 +97,8 @@ pub struct SystemCollector {
     sys: System,
     networks: Networks,
     gpu: GpuCollector,
+    disk: Option<DiskCollector>,
+    net_topology: Option<NetworkTopology>,
     sig_cache: AsyncSignatureCache,
     event_source: Box<dyn ProcessEventSource>,
     last_sample_at: Instant,
@@ -114,6 +120,8 @@ impl SystemCollector {
             sys,
             networks,
             gpu: GpuCollector::new(),
+            disk: None,
+            net_topology: None,
             sig_cache: AsyncSignatureCache::new(),
             event_source,
             last_sample_at: Instant::now(),
@@ -125,6 +133,10 @@ impl SystemCollector {
     }
 
     pub fn sample(&mut self, ts_ms: i64) -> CollectorTick {
+        self.sample_with_options(ts_ms, false)
+    }
+
+    pub fn sample_with_options(&mut self, ts_ms: i64, collect_per_device: bool) -> CollectorTick {
         let now = Instant::now();
         let elapsed_secs = now
             .duration_since(self.last_sample_at)
@@ -136,6 +148,13 @@ impl SystemCollector {
         self.sys.refresh_memory();
         self.sys.refresh_processes(ProcessesToUpdate::All, true);
         self.networks.refresh(true);
+        if collect_per_device {
+            self.net_topology
+                .get_or_insert_with(NetworkTopology::new)
+                .refresh_if_stale();
+        } else {
+            self.net_topology = None;
+        }
         let gpu_sample = self.gpu.sample();
         let app_pids = visible_window_pids();
 
@@ -146,12 +165,66 @@ impl SystemCollector {
 
         let mut total_net_rx: u64 = 0;
         let mut total_net_tx: u64 = 0;
-        for (_iface, data) in self.networks.iter() {
-            total_net_rx = total_net_rx.saturating_add(data.received());
-            total_net_tx = total_net_tx.saturating_add(data.transmitted());
+        let mut interfaces = Vec::new();
+        for (iface, data) in self.networks.iter() {
+            let rx = data.received();
+            let tx = data.transmitted();
+            let meta = self.net_topology.as_ref().and_then(|t| t.meta_for(iface));
+            let is_filter = meta
+                .map(|m| m.if_kind == "filter")
+                .unwrap_or_else(|| iface.contains("Filter Driver") || iface.contains("Packet Driver"));
+            if !is_filter {
+                total_net_rx = total_net_rx.saturating_add(rx);
+                total_net_tx = total_net_tx.saturating_add(tx);
+            }
+            if collect_per_device {
+                interfaces.push(NetIfSample {
+                    ts_ms,
+                    if_id: iface.clone(),
+                    label: iface.clone(),
+                    rx_bps: (rx as f64 / elapsed_secs) as u64,
+                    tx_bps: (tx as f64 / elapsed_secs) as u64,
+                    parent_if_id: meta.and_then(|m| m.parent_if_id.clone()),
+                    if_kind: meta.map(|m| m.if_kind.clone()).or_else(|| {
+                        if is_filter {
+                            Some("filter".to_string())
+                        } else {
+                            None
+                        }
+                    }),
+                    description: meta.and_then(|m| m.description.clone()),
+                });
+            }
+        }
+        if collect_per_device {
+            interfaces.sort_by(|a, b| {
+                let rank = |k: Option<&str>| match k {
+                    Some("physical") => 0u8,
+                    Some("virtual") => 1u8,
+                    Some("filter") => 2u8,
+                    _ => 3u8,
+                };
+                rank(a.if_kind.as_deref())
+                    .cmp(&rank(b.if_kind.as_deref()))
+                    .then_with(|| a.if_id.cmp(&b.if_id))
+            });
         }
         let net_rx_bps = (total_net_rx as f64 / elapsed_secs) as u64;
         let net_tx_bps = (total_net_tx as f64 / elapsed_secs) as u64;
+
+        let disks = if collect_per_device {
+            if self.disk.as_ref().is_none_or(|d| !d.is_valid()) {
+                self.disk = Some(DiskCollector::new());
+            }
+            self.disk
+                .as_mut()
+                .map(|d| d.sample(ts_ms))
+                .unwrap_or_default()
+        } else {
+            // Drop PDH query handle when disabled so there is zero overhead.
+            self.disk = None;
+            Vec::new()
+        };
 
         let mut total_disk_read: u64 = 0;
         let mut total_disk_write: u64 = 0;
@@ -222,6 +295,8 @@ impl SystemCollector {
             processes,
             started_pids,
             exited_pids,
+            disks,
+            interfaces,
         }
     }
 }
@@ -315,5 +390,21 @@ mod tests {
     #[test]
     fn visible_window_pids_runs_without_panic() {
         let _pids = visible_window_pids();
+    }
+
+    #[test]
+    fn system_collector_per_device_toggle_respects_flag() {
+        let mut collector = SystemCollector::new();
+        let disabled_tick = collector.sample_with_options(1_700_000_000_000, false);
+        assert!(disabled_tick.disks.is_empty());
+        assert!(disabled_tick.interfaces.is_empty());
+
+        let enabled_tick = collector.sample_with_options(1_700_000_001_000, true);
+        assert!(
+            enabled_tick
+                .disks
+                .iter()
+                .all(|d| !d.disk_id.eq_ignore_ascii_case("_Total"))
+        );
     }
 }
