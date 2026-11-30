@@ -39,6 +39,12 @@ class SettingsController extends ChangeNotifier {
   Map<String, String> _deviceAliases = {};
   Set<String> _excludedDisks = {};
   Set<String> _excludedInterfaces = {};
+  bool _perDeviceSyncInFlight = false;
+  bool _perDeviceSyncQueued = false;
+  bool _perDeviceSyncPending = false;
+  bool _perDeviceSyncFailed = false;
+  String? _perDeviceSyncError;
+  String? _lastSaveError;
 
   bool get launchAtStartup => _launchAtStartup;
   bool get startMinimized => _startMinimized;
@@ -61,6 +67,10 @@ class SettingsController extends ChangeNotifier {
   Set<String> get excludedInterfaces => Set.unmodifiable(_excludedInterfaces);
   bool isDiskHidden(String id) => _excludedDisks.contains(id);
   bool isInterfaceHidden(String id) => _excludedInterfaces.contains(id);
+  bool get perDeviceSyncPending => _perDeviceSyncPending;
+  bool get perDeviceSyncFailed => _perDeviceSyncFailed;
+  String? get perDeviceSyncError => _perDeviceSyncError;
+  String? get lastSaveError => _lastSaveError;
   PerDeviceConfig get perDeviceConfig => PerDeviceConfig(
         enabled: _perDeviceMetrics,
         excludedDisks: _excludedDisks.toList(),
@@ -198,12 +208,17 @@ class SettingsController extends ChangeNotifier {
     await _syncTrayToNative();
     await ErrorReportingService.instance
         .configure(enabled: _anonymousErrorReporting);
-    _monitorController?.setPerDeviceConfig(perDeviceConfig);
+    _monitorController = monitorController ?? _monitorController;
+    if (_monitorController != null) {
+      _monitorController!.onConnectedResync = () {
+        if (_loaded) {
+          _syncPerDeviceConfig();
+        }
+      };
+    }
+    _syncPerDeviceConfig();
     if (_api != null) {
       _api!.setTelemetryEnabled(_anonymousErrorReporting).catchError((_) {});
-      _api!
-          .updatePerDeviceConfig(perDeviceConfig)
-          .catchError((_) => perDeviceConfig);
     }
     notifyListeners();
   }
@@ -226,7 +241,7 @@ class SettingsController extends ChangeNotifier {
     } catch (_) {}
   }
 
-  Future<void> _saveToDisk() async {
+  Future<bool> _saveToDisk() async {
     try {
       final dir = Directory(defaultDataDir);
       if (!await dir.exists()) {
@@ -254,7 +269,12 @@ class SettingsController extends ChangeNotifier {
         if (_savedAccent != null) 'accent': _savedAccent!.name,
       };
       await _settingsFile.writeAsString(jsonEncode(payload));
-    } catch (_) {}
+      _lastSaveError = null;
+      return true;
+    } catch (e) {
+      _lastSaveError = e.toString();
+      return false;
+    }
   }
 
   Future<void> setLaunchAtStartup(bool enabled) async {
@@ -329,9 +349,45 @@ class SettingsController extends ChangeNotifier {
   void _syncPerDeviceConfig() {
     final cfg = perDeviceConfig;
     _monitorController?.setPerDeviceConfig(cfg);
-    if (_api != null) {
-      _api!.updatePerDeviceConfig(cfg).catchError((_) => cfg);
+    if (_api == null) return;
+    _perDeviceSyncPending = true;
+    _perDeviceSyncFailed = false;
+    _perDeviceSyncError = null;
+    if (_perDeviceSyncInFlight) {
+      _perDeviceSyncQueued = true;
+      return;
     }
+    _runSerializedPerDeviceSync();
+  }
+
+  Future<void> _runSerializedPerDeviceSync() async {
+    if (_perDeviceSyncInFlight || _api == null) return;
+    _perDeviceSyncInFlight = true;
+    try {
+      do {
+        _perDeviceSyncQueued = false;
+        final desired = perDeviceConfig;
+        try {
+          await _api!.updatePerDeviceConfig(desired);
+          if (!_perDeviceSyncQueued) {
+            _perDeviceSyncPending = false;
+            _perDeviceSyncFailed = false;
+            _perDeviceSyncError = null;
+          }
+        } catch (e) {
+          _perDeviceSyncPending = true;
+          _perDeviceSyncFailed = true;
+          _perDeviceSyncError = e.toString();
+        }
+        notifyListeners();
+      } while (_perDeviceSyncQueued);
+    } finally {
+      _perDeviceSyncInFlight = false;
+    }
+  }
+
+  Future<void> retryPerDeviceSync() async {
+    _syncPerDeviceConfig();
   }
 
   Future<void> setPerDeviceMetrics(bool value) async {
@@ -384,17 +440,29 @@ class SettingsController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> setDeviceAlias(String key, String? alias) async {
+  Future<bool> setDeviceAlias(String key, String? alias) async {
     final trimmed = alias?.trim() ?? '';
+    final hadKey = _deviceAliases.containsKey(key);
+    final prevValue = _deviceAliases[key];
     if (trimmed.isEmpty) {
-      if (!_deviceAliases.containsKey(key)) return;
+      if (!hadKey) return true;
       _deviceAliases.remove(key);
     } else {
-      if (_deviceAliases[key] == trimmed) return;
+      if (prevValue == trimmed) return true;
       _deviceAliases[key] = trimmed;
     }
-    await _saveToDisk();
+    final saved = await _saveToDisk();
+    if (!saved) {
+      if (hadKey && prevValue != null) {
+        _deviceAliases[key] = prevValue;
+      } else {
+        _deviceAliases.remove(key);
+      }
+      notifyListeners();
+      return false;
+    }
     notifyListeners();
+    return true;
   }
 
   Future<void> setAnonymousErrorReporting(

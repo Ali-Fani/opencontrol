@@ -806,6 +806,7 @@ async fn update_per_device_config(
     State(state): State<AppState>,
     Json(new_cfg): Json<PerDeviceConfig>,
 ) -> Result<Json<PerDeviceConfig>, (StatusCode, String)> {
+    let mut guard = state.per_device_config.write().await;
     let path = state.config.data_dir.join("per_device_metrics.json");
     let serialized = serde_json::to_string_pretty(&new_cfg).map_err(internal_err)?;
     tokio::task::spawn_blocking(move || std::fs::write(path, serialized))
@@ -813,7 +814,7 @@ async fn update_per_device_config(
         .map_err(internal_err)?
         .map_err(internal_err)?;
 
-    *state.per_device_config.write().await = new_cfg.clone();
+    *guard = new_cfg.clone();
     Ok(Json(new_cfg))
 }
 

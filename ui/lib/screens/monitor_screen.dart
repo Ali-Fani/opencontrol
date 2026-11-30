@@ -178,10 +178,29 @@ class _MonitorScreenState extends State<MonitorScreen> {
 
     if (result == null) return;
     final (action, value) = result;
+    bool ok = true;
     if (action == 'save') {
-      await settings.setDeviceAlias(aliasKey, value);
+      ok = await settings.setDeviceAlias(aliasKey, value);
     } else if (action == 'reset') {
-      await settings.setDeviceAlias(aliasKey, null);
+      ok = await settings.setDeviceAlias(aliasKey, null);
+    }
+    if (!ok && context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Failed to save device alias: ${settings.lastSaveError ?? 'write error'}',
+          ),
+          action: SnackBarAction(
+            label: 'Retry',
+            onPressed: () {
+              settings.setDeviceAlias(
+                aliasKey,
+                action == 'reset' ? null : value,
+              );
+            },
+          ),
+        ),
+      );
     }
   }
 
@@ -207,10 +226,51 @@ class _MonitorScreenState extends State<MonitorScreen> {
             }
           }
         }
+        final hasSelectedDisk = ctrl.perDeviceMetricsEnabled &&
+            ctrl.activeTab == MonitorTab.disk &&
+            ctrl.selectedDiskId != null;
+        final hasSelectedIf = ctrl.perDeviceMetricsEnabled &&
+            ctrl.activeTab == MonitorTab.network &&
+            ctrl.selectedIfId != null;
         final chartLatest = chartSamples.isNotEmpty
             ? chartSamples.last
-            : ctrl.latestSample;
+            : ((hasSelectedDisk || hasSelectedIf) ? null : ctrl.latestSample);
         final latest = _hoveredSample ?? selectedSample ?? chartLatest;
+        final sysLatest = _hoveredSample ?? selectedSample ?? ctrl.latestSample;
+
+        int? selectedDiskRead;
+        int? selectedDiskWrite;
+        if (hasSelectedDisk) {
+          if (latest != null) {
+            selectedDiskRead = latest.diskReadBps;
+            selectedDiskWrite = latest.diskWriteBps;
+          } else {
+            for (final d in ctrl.liveDisks) {
+              if (d.diskId == ctrl.selectedDiskId) {
+                selectedDiskRead = d.readBps;
+                selectedDiskWrite = d.writeBps;
+                break;
+              }
+            }
+          }
+        }
+
+        int? selectedNetRx;
+        int? selectedNetTx;
+        if (hasSelectedIf) {
+          if (latest != null) {
+            selectedNetRx = latest.netRxBps;
+            selectedNetTx = latest.netTxBps;
+          } else {
+            for (final n in ctrl.liveInterfaces) {
+              if (n.ifId == ctrl.selectedIfId) {
+                selectedNetRx = n.rxBps;
+                selectedNetTx = n.txBps;
+                break;
+              }
+            }
+          }
+        }
         final showDiskBreakdown = ctrl.perDeviceMetricsEnabled &&
             ctrl.activeTab == MonitorTab.disk &&
             ctrl.liveDisks.isNotEmpty;
@@ -227,7 +287,14 @@ class _MonitorScreenState extends State<MonitorScreen> {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     _MetricSelectorRow(
-                      latest: latest,
+                      latest: sysLatest,
+                      overrideDiskRead: hasSelectedDisk ? selectedDiskRead : null,
+                      overrideDiskWrite:
+                          hasSelectedDisk ? selectedDiskWrite : null,
+                      hasSelectedDisk: hasSelectedDisk,
+                      overrideNetRx: hasSelectedIf ? selectedNetRx : null,
+                      overrideNetTx: hasSelectedIf ? selectedNetTx : null,
+                      hasSelectedIf: hasSelectedIf,
                       activeTab: ctrl.activeTab,
                       onSelect: _onMetricTabSelected,
                     ),
@@ -280,6 +347,7 @@ class _MonitorScreenState extends State<MonitorScreen> {
                               viewStartMs: ctrl.activeViewportMs.$1,
                               viewEndMs: ctrl.activeViewportMs.$2,
                               isLive: ctrl.isLive,
+                              liveReferenceTsMs: ctrl.latestSample?.tsMs,
                               selectedTimestampMs: ctrl.selectedTimestampMs,
                               activeTab: ctrl.activeTab,
                               pins: ctrl.pins,
@@ -294,6 +362,38 @@ class _MonitorScreenState extends State<MonitorScreen> {
                                 }
                               },
                             ),
+                            if (ctrl.activeDeviceHistoryError != null) ...[
+                              const SizedBox(height: 8),
+                              Row(
+                                children: [
+                                  Icon(
+                                    Icons.error_outline_rounded,
+                                    size: 14,
+                                    color: Theme.of(context).colorScheme.error,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Expanded(
+                                    child: Text(
+                                      'Failed to load device history: ${ctrl.activeDeviceHistoryError}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .labelSmall
+                                          ?.copyWith(
+                                            color: Theme.of(context)
+                                                .colorScheme
+                                                .error,
+                                          ),
+                                    ),
+                                  ),
+                                  TextButton(
+                                    onPressed: ctrl.retrySelectedDeviceHistory,
+                                    child: const Text('Retry'),
+                                  ),
+                                ],
+                              ),
+                            ],
                             if (showDiskBreakdown) ...[
                               const SizedBox(height: 10),
                               _PerDeviceBreakdownBar.disks(
@@ -452,11 +552,23 @@ class _MetricSelectorRow extends StatelessWidget {
     required this.latest,
     required this.activeTab,
     required this.onSelect,
+    this.overrideDiskRead,
+    this.overrideDiskWrite,
+    this.hasSelectedDisk = false,
+    this.overrideNetRx,
+    this.overrideNetTx,
+    this.hasSelectedIf = false,
   });
 
   final SystemSample? latest;
   final MonitorTab activeTab;
   final ValueChanged<MonitorTab> onSelect;
+  final int? overrideDiskRead;
+  final int? overrideDiskWrite;
+  final bool hasSelectedDisk;
+  final int? overrideNetRx;
+  final int? overrideNetTx;
+  final bool hasSelectedIf;
 
   @override
   Widget build(BuildContext context) {
@@ -492,12 +604,20 @@ class _MetricSelectorRow extends StatelessWidget {
           child: _MetricCard(
             tab: MonitorTab.disk,
             selected: activeTab == MonitorTab.disk,
-            primaryValue: latest != null
-                ? Formatters.bps(latest!.totalDiskBps)
-                : '—',
-            subtitle: latest != null
-                ? 'R ${Formatters.bps(latest!.diskReadBps)} · W ${Formatters.bps(latest!.diskWriteBps)}'
-                : '—',
+            primaryValue: hasSelectedDisk
+                ? (overrideDiskRead != null && overrideDiskWrite != null
+                    ? Formatters.bps(overrideDiskRead! + overrideDiskWrite!)
+                    : '—')
+                : (latest != null
+                    ? Formatters.bps(latest!.totalDiskBps)
+                    : '—'),
+            subtitle: hasSelectedDisk
+                ? (overrideDiskRead != null && overrideDiskWrite != null
+                    ? 'R ${Formatters.bps(overrideDiskRead!)} · W ${Formatters.bps(overrideDiskWrite!)}'
+                    : 'No device sample')
+                : (latest != null
+                    ? 'R ${Formatters.bps(latest!.diskReadBps)} · W ${Formatters.bps(latest!.diskWriteBps)}'
+                    : '—'),
             icon: Icons.disc_full_outlined,
             onTap: () => onSelect(MonitorTab.disk),
           ),
@@ -507,12 +627,20 @@ class _MetricSelectorRow extends StatelessWidget {
           child: _MetricCard(
             tab: MonitorTab.network,
             selected: activeTab == MonitorTab.network,
-            primaryValue: latest != null
-                ? Formatters.bps(latest!.totalNetBps)
-                : '—',
-            subtitle: latest != null
-                ? '↓ ${Formatters.bps(latest!.netRxBps)} · ↑ ${Formatters.bps(latest!.netTxBps)}'
-                : '—',
+            primaryValue: hasSelectedIf
+                ? (overrideNetRx != null && overrideNetTx != null
+                    ? Formatters.bps(overrideNetRx! + overrideNetTx!)
+                    : '—')
+                : (latest != null
+                    ? Formatters.bps(latest!.totalNetBps)
+                    : '—'),
+            subtitle: hasSelectedIf
+                ? (overrideNetRx != null && overrideNetTx != null
+                    ? '↓ ${Formatters.bps(overrideNetRx!)} · ↑ ${Formatters.bps(overrideNetTx!)}'
+                    : 'No device sample')
+                : (latest != null
+                    ? '↓ ${Formatters.bps(latest!.netRxBps)} · ↑ ${Formatters.bps(latest!.netTxBps)}'
+                    : '—'),
             icon: Icons.wifi_tethering,
             onTap: () => onSelect(MonitorTab.network),
           ),
@@ -788,28 +916,34 @@ class _TimeControlBar extends StatelessWidget {
         if (controller.perDeviceMetricsEnabled &&
             controller.activeTab == MonitorTab.disk) ...[
           const SizedBox(width: 8),
-          OcDropdown<String?>(
-            icon: Icons.disc_full_outlined,
-            label: controller.selectedDiskId == null
-                ? 'All Disks'
-                : resolveDiskLabel(controller.selectedDiskId!),
-            tooltip: 'Filter by disk',
-            minMenuWidth: 220,
-            items: _buildDiskMenuItems(),
-            onSelected: controller.setSelectedDiskId,
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 230),
+            child: OcDropdown<String?>(
+              icon: Icons.disc_full_outlined,
+              label: controller.selectedDiskId == null
+                  ? 'All Disks'
+                  : resolveDiskLabel(controller.selectedDiskId!),
+              tooltip: 'Filter by disk',
+              minMenuWidth: 220,
+              items: _buildDiskMenuItems(),
+              onSelected: controller.setSelectedDiskId,
+            ),
           ),
         ] else if (controller.perDeviceMetricsEnabled &&
             controller.activeTab == MonitorTab.network) ...[
           const SizedBox(width: 8),
-          OcDropdown<String?>(
-            icon: Icons.wifi_tethering,
-            label: controller.selectedIfId == null
-                ? 'All Interfaces'
-                : resolveIfLabel(controller.selectedIfId!),
-            tooltip: 'Filter by network interface',
-            minMenuWidth: 220,
-            items: _buildNetMenuItems(),
-            onSelected: controller.setSelectedIfId,
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 230),
+            child: OcDropdown<String?>(
+              icon: Icons.wifi_tethering,
+              label: controller.selectedIfId == null
+                  ? 'All Interfaces'
+                  : resolveIfLabel(controller.selectedIfId!),
+              tooltip: 'Filter by network interface',
+              minMenuWidth: 220,
+              items: _buildNetMenuItems(),
+              onSelected: controller.setSelectedIfId,
+            ),
           ),
         ],
         if (showRename) ...[

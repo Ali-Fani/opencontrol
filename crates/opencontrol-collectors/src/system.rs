@@ -98,7 +98,7 @@ pub struct SystemCollector {
     networks: Networks,
     gpu: GpuCollector,
     disk: Option<DiskCollector>,
-    net_topology: NetworkTopology,
+    net_topology: Option<NetworkTopology>,
     sig_cache: AsyncSignatureCache,
     event_source: Box<dyn ProcessEventSource>,
     last_sample_at: Instant,
@@ -121,7 +121,7 @@ impl SystemCollector {
             networks,
             gpu: GpuCollector::new(),
             disk: None,
-            net_topology: NetworkTopology::new(),
+            net_topology: None,
             sig_cache: AsyncSignatureCache::new(),
             event_source,
             last_sample_at: Instant::now(),
@@ -148,7 +148,13 @@ impl SystemCollector {
         self.sys.refresh_memory();
         self.sys.refresh_processes(ProcessesToUpdate::All, true);
         self.networks.refresh(true);
-        self.net_topology.refresh_if_stale();
+        if collect_per_device {
+            self.net_topology
+                .get_or_insert_with(NetworkTopology::new)
+                .refresh_if_stale();
+        } else {
+            self.net_topology = None;
+        }
         let gpu_sample = self.gpu.sample();
         let app_pids = visible_window_pids();
 
@@ -163,7 +169,7 @@ impl SystemCollector {
         for (iface, data) in self.networks.iter() {
             let rx = data.received();
             let tx = data.transmitted();
-            let meta = self.net_topology.meta_for(iface);
+            let meta = self.net_topology.as_ref().and_then(|t| t.meta_for(iface));
             let is_filter = meta
                 .map(|m| m.if_kind == "filter")
                 .unwrap_or_else(|| iface.contains("Filter Driver") || iface.contains("Packet Driver"));
@@ -207,7 +213,13 @@ impl SystemCollector {
         let net_tx_bps = (total_net_tx as f64 / elapsed_secs) as u64;
 
         let disks = if collect_per_device {
-            self.disk.get_or_insert_with(DiskCollector::new).sample(ts_ms)
+            if self.disk.as_ref().is_none_or(|d| !d.is_valid()) {
+                self.disk = Some(DiskCollector::new());
+            }
+            self.disk
+                .as_mut()
+                .map(|d| d.sample(ts_ms))
+                .unwrap_or_default()
         } else {
             // Drop PDH query handle when disabled so there is zero overhead.
             self.disk = None;

@@ -20,6 +20,8 @@ use windows::Win32::System::Registry::{
 use windows::core::PCWSTR;
 
 const PDH_MORE_DATA: u32 = 0x8000_07D2;
+const PDH_CSTATUS_VALID_DATA: u32 = 0x0000_0000;
+const PDH_CSTATUS_NEW_DATA: u32 = 0x0000_0001;
 const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
 
 struct RegKeyGuard(HKEY);
@@ -333,11 +335,14 @@ impl DiskCollector {
         }
     }
 
+    pub fn is_valid(&self) -> bool {
+        !self.query.is_invalid()
+            && !self.read_counter.is_invalid()
+            && !self.write_counter.is_invalid()
+    }
+
     pub fn sample(&mut self, ts_ms: i64) -> Vec<DiskSample> {
-        if self.query.is_invalid()
-            || self.read_counter.is_invalid()
-            || self.write_counter.is_invalid()
-        {
+        if !self.is_valid() {
             return Vec::new();
         }
 
@@ -478,7 +483,10 @@ where
 
     let items = unsafe { std::slice::from_raw_parts(items_ptr, item_count as usize) };
     for item in items {
-        if item.FmtValue.CStatus != 0 || item.szName.is_null() {
+        let status = item.FmtValue.CStatus;
+        if (status != PDH_CSTATUS_VALID_DATA && status != PDH_CSTATUS_NEW_DATA)
+            || item.szName.is_null()
+        {
             continue;
         }
         let val = unsafe { item.FmtValue.Anonymous.doubleValue };

@@ -239,6 +239,30 @@ pub fn open_metrics_db(path: &Path) -> Result<Connection> {
         )?;
     }
 
+    if user_version < 2 {
+        for table in ["disk_metrics_1s", "disk_metrics_10s", "disk_metrics_1m"] {
+            let has_raid_group: bool = {
+                let mut stmt = conn.prepare(&format!("PRAGMA table_info({table});"))?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                let mut found = false;
+                for name in rows {
+                    if name? == "raid_group" {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            };
+            if !has_raid_group {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN raid_group TEXT;
+                     ALTER TABLE {table} ADD COLUMN is_raid_virtual INTEGER NOT NULL DEFAULT 0;"
+                ))?;
+            }
+        }
+        conn.execute_batch("PRAGMA user_version = 2;")?;
+    }
+
     Ok(conn)
 }
 

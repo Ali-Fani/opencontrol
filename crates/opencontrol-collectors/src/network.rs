@@ -31,10 +31,6 @@ fn utf16_z_to_string(slice: &[u16]) -> String {
     String::from_utf16_lossy(&slice[..end]).trim().to_string()
 }
 
-fn is_filter_name(alias: &str) -> bool {
-    alias.contains("Filter Driver") || alias.contains("Packet Driver")
-}
-
 fn mac_matches(a: &[u8], b: &[u8]) -> bool {
     if a.len() < 6 || b.len() < 6 {
         return false;
@@ -44,10 +40,11 @@ fn mac_matches(a: &[u8], b: &[u8]) -> bool {
 
 /// Classifies raw NIC rows into `physical`, `virtual`, and `filter` and links
 /// virtual / NDIS filter adapters to their backing physical NIC.
+/// OS flags (`is_hardware`, `is_filter`) take precedence over alias-name heuristics.
 pub fn classify_nic_rows(rows: &[RawNicRow]) -> HashMap<String, NicMeta> {
     let mut physicals: Vec<&RawNicRow> = rows
         .iter()
-        .filter(|r| r.is_hardware && !r.is_filter && !r.alias.is_empty() && !is_filter_name(&r.alias))
+        .filter(|r| r.is_hardware && !r.is_filter && !r.alias.is_empty())
         .collect();
     physicals.sort_by(|a, b| a.alias.cmp(&b.alias));
 
@@ -69,7 +66,7 @@ pub fn classify_nic_rows(rows: &[RawNicRow]) -> HashMap<String, NicMeta> {
             Some(row.description.trim().to_string())
         };
 
-        if row.is_hardware && !row.is_filter && !is_filter_name(&row.alias) {
+        if row.is_hardware && !row.is_filter {
             out.insert(
                 row.alias.clone(),
                 NicMeta {
@@ -81,11 +78,7 @@ pub fn classify_nic_rows(rows: &[RawNicRow]) -> HashMap<String, NicMeta> {
             continue;
         }
 
-        let kind = if row.is_filter || is_filter_name(&row.alias) {
-            "filter"
-        } else {
-            "virtual"
-        };
+        let kind = if row.is_filter { "filter" } else { "virtual" };
 
         // Resolve parent physical NIC:
         // 1) `<PhysicalAlias>-...` prefix (standard for NDIS LightWeight/Packet Filter Drivers)
@@ -292,6 +285,17 @@ mod tests {
                 .as_deref(),
             Some("Ethernet")
         );
+
+        let hw_with_filter_name = vec![RawNicRow {
+            alias: "Ethernet Filter Driver".into(),
+            description: "Realtek Hardware NIC".into(),
+            is_hardware: true,
+            is_filter: false,
+            is_up: true,
+            mac: vec![0x00, 0xD8, 0x61, 0xA9, 0xCA, 0x4E],
+        }];
+        let hw_map = classify_nic_rows(&hw_with_filter_name);
+        assert_eq!(hw_map["Ethernet Filter Driver"].if_kind, "physical");
     }
 
     #[test]

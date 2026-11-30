@@ -288,11 +288,15 @@ class _OcDropdownState<T> extends State<OcDropdown<T>> {
                     fontWeight: FontWeight.w500,
                   ),
                 ),
-              Text(
-                widget.label,
-                style: theme.textTheme.labelMedium?.copyWith(
-                  color: onSurface,
-                  fontWeight: FontWeight.w600,
+              Flexible(
+                child: Text(
+                  widget.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: onSurface,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
               const SizedBox(width: 5),

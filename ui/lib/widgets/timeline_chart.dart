@@ -19,6 +19,7 @@ class TimelineChart extends StatefulWidget {
     required this.viewStartMs,
     required this.viewEndMs,
     required this.isLive,
+    this.liveReferenceTsMs,
     this.selectedTimestampMs,
     required this.activeTab,
     required this.pins,
@@ -37,6 +38,7 @@ class TimelineChart extends StatefulWidget {
   final int viewStartMs;
   final int viewEndMs;
   final bool isLive;
+  final int? liveReferenceTsMs;
   final int? selectedTimestampMs;
   final MonitorTab activeTab;
   final List<TimelinePin> pins;
@@ -101,9 +103,11 @@ class _TimelineChartState extends State<TimelineChart>
   }
 
   void _syncClockOffset({bool snap = false}) {
-    if (widget.samples.isNotEmpty) {
+    final refTs = widget.liveReferenceTsMs ??
+        (widget.samples.isNotEmpty ? widget.samples.last.tsMs : null);
+    if (refTs != null) {
       final monotonicNow = _baseWallMs + _lastElapsedMs;
-      final latestTs = widget.samples.last.tsMs.toDouble();
+      final latestTs = refTs.toDouble();
       final desired = latestTs - monotonicNow;
       if (snap || (desired - _clockOffsetMs).abs() > 2500.0) {
         _clockOffsetMs = desired;
@@ -156,9 +160,11 @@ class _TimelineChartState extends State<TimelineChart>
   @override
   void didUpdateWidget(covariant TimelineChart oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.samples.isNotEmpty &&
-        (oldWidget.samples.isEmpty ||
-            widget.samples.last.tsMs != oldWidget.samples.last.tsMs)) {
+    final newRefTs = widget.liveReferenceTsMs ??
+        (widget.samples.isNotEmpty ? widget.samples.last.tsMs : null);
+    final oldRefTs = oldWidget.liveReferenceTsMs ??
+        (oldWidget.samples.isNotEmpty ? oldWidget.samples.last.tsMs : null);
+    if (newRefTs != null && newRefTs != oldRefTs) {
       _syncClockOffset();
     }
     if (widget.activeTab != oldWidget.activeTab) {

@@ -459,16 +459,6 @@ class OpenControlApiClient {
     return PerDeviceConfig.fromJson(data);
   }
 
-  Future<bool> getPerDeviceMetricsEnabled() async {
-    final cfg = await getPerDeviceConfig();
-    return cfg.enabled;
-  }
-
-  Future<bool> setPerDeviceMetricsEnabled(bool enabled) async {
-    final cfg = await updatePerDeviceConfig(PerDeviceConfig(enabled: enabled));
-    return cfg.enabled;
-  }
-
   void dispose() {
     _disposed = true;
     _reconnectTimer?.cancel();

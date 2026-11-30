@@ -1502,10 +1502,29 @@ extension _DevicesSettingsSection on _SettingsScreenState {
     );
     if (result == null) return;
     final (action, value) = result;
+    bool ok = true;
     if (action == 'save') {
-      await settings.setDeviceAlias(aliasKey, value);
+      ok = await settings.setDeviceAlias(aliasKey, value);
     } else if (action == 'reset') {
-      await settings.setDeviceAlias(aliasKey, null);
+      ok = await settings.setDeviceAlias(aliasKey, null);
+    }
+    if (!ok && context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Failed to save device alias: ${settings.lastSaveError ?? 'write error'}',
+          ),
+          action: SnackBarAction(
+            label: 'Retry',
+            onPressed: () {
+              settings.setDeviceAlias(
+                aliasKey,
+                action == 'reset' ? null : value,
+              );
+            },
+          ),
+        ),
+      );
     }
   }
 
@@ -1518,12 +1537,11 @@ extension _DevicesSettingsSection on _SettingsScreenState {
     final diskIds = monitor.allKnownDiskIds;
     final ifIds = monitor.allKnownIfIds;
 
-    final filterDriverIds = ifIds
-        .where(
-          (id) =>
-              id.contains('Filter Driver') || id.contains('Packet Driver'),
-        )
-        .toList();
+    final filterDriverIds = ifIds.where((id) {
+      final kind = liveIfs[id]?.ifKind;
+      if (kind != null) return kind == 'filter';
+      return id.contains('Filter Driver') || id.contains('Packet Driver');
+    }).toList();
     final hasVisibleFilterDrivers = filterDriverIds.any(
       (id) => !settings.isInterfaceHidden(id),
     );
@@ -1580,6 +1598,33 @@ extension _DevicesSettingsSection on _SettingsScreenState {
                     ),
                   ],
                 ),
+                if (settings.perDeviceSyncFailed) ...[
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Icon(
+                        Icons.sync_problem_rounded,
+                        size: 14,
+                        color: theme.colorScheme.error,
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          'Device settings pending sync with service: ${settings.perDeviceSyncError ?? 'connection error'}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: theme.colorScheme.error,
+                          ),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: settings.retryPerDeviceSync,
+                        child: const Text('Retry'),
+                      ),
+                    ],
+                  ),
+                ],
               ],
             ),
           ),
@@ -1688,52 +1733,90 @@ extension _DevicesSettingsSection on _SettingsScreenState {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Column(
+                LayoutBuilder(
+                  builder: (ctx, constraints) {
+                    final heading = Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Network Interfaces',
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          'Hide virtual packet/filter drivers or unused adapters',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    );
+
+                    final actions = <Widget>[
+                      if (hasVisibleFilterDrivers)
+                        OutlinedButton.icon(
+                          onPressed: () {
+                            final merged = {
+                              ...settings.excludedInterfaces,
+                              ...filterDriverIds,
+                            };
+                            settings.setExcludedInterfaces(merged);
+                          },
+                          icon: const Icon(
+                            Icons.filter_alt_off_outlined,
+                            size: 15,
+                          ),
+                          label: const Text('Hide Filter Drivers'),
+                        ),
+                      if (settings.excludedInterfaces.isNotEmpty)
+                        TextButton.icon(
+                          onPressed: settings.showAllInterfaces,
+                          icon:
+                              const Icon(Icons.visibility_outlined, size: 15),
+                          label: Text(
+                            'Show All (${settings.excludedInterfaces.length} hidden)',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                    ];
+
+                    if (constraints.maxWidth < 640) {
+                      return Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(
-                            'Network Interfaces',
-                            style: theme.textTheme.titleMedium?.copyWith(
-                              fontWeight: FontWeight.w600,
+                          heading,
+                          if (actions.isNotEmpty) ...[
+                            const SizedBox(height: 10),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 6,
+                              children: actions,
                             ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            'Hide virtual packet/filter drivers or unused adapters',
-                            style: theme.textTheme.bodySmall?.copyWith(
-                              color: theme.colorScheme.onSurfaceVariant,
+                          ],
+                        ],
+                      );
+                    }
+
+                    return Row(
+                      children: [
+                        Expanded(child: heading),
+                        if (actions.isNotEmpty) ...[
+                          const SizedBox(width: 8),
+                          Flexible(
+                            child: Wrap(
+                              spacing: 8,
+                              runSpacing: 6,
+                              alignment: WrapAlignment.end,
+                              children: actions,
                             ),
                           ),
                         ],
-                      ),
-                    ),
-                    if (hasVisibleFilterDrivers)
-                      OutlinedButton.icon(
-                        onPressed: () {
-                          final merged = {
-                            ...settings.excludedInterfaces,
-                            ...filterDriverIds,
-                          };
-                          settings.setExcludedInterfaces(merged);
-                        },
-                        icon: const Icon(Icons.filter_alt_off_outlined,
-                            size: 15),
-                        label: const Text('Hide Filter Drivers'),
-                      ),
-                    if (settings.excludedInterfaces.isNotEmpty) ...[
-                      const SizedBox(width: 8),
-                      TextButton.icon(
-                        onPressed: settings.showAllInterfaces,
-                        icon: const Icon(Icons.visibility_outlined, size: 15),
-                        label: Text(
-                          'Show All (${settings.excludedInterfaces.length} hidden)',
-                        ),
-                      ),
-                    ],
-                  ],
+                      ],
+                    );
+                  },
                 ),
                 const SizedBox(height: 14),
                 if (!settings.perDeviceMetrics)

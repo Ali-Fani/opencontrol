@@ -540,7 +540,7 @@ fn test_metrics_db_forward_migration_from_v0_preserves_data_and_wal() {
     let user_version: i64 = conn
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .expect("query user_version");
-    assert_eq!(user_version, 1);
+    assert_eq!(user_version, 2);
 
     let journal_mode: String = conn
         .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
@@ -637,4 +637,31 @@ fn test_disk_and_net_if_history_rollups_and_pruning() {
         .query_net_if_history(base_ts, base_ts + 7_200_000, Some("Wi-Fi"), 0)
         .expect("query rolled wifi");
     assert_eq!(rolled_wifi.len(), 3);
+
+    // Insert a brand-new disk only in 1s and verify > 1h query still includes it via missing-device fallback
+    storage
+        .insert_disk_samples(&[DiskSample {
+            ts_ms: base_ts + 3_700_000,
+            disk_id: "raid:0+2".into(),
+            label: "RAID (Disk 0 + Disk 2)".into(),
+            read_bps: 42_000,
+            write_bps: 8_000,
+            raid_group: Some("RAID (Disk 0 + Disk 2)".into()),
+            is_raid_virtual: true,
+        }])
+        .expect("insert raid virtual sample");
+
+    let all_rolled_and_new = storage
+        .query_disk_history(base_ts, base_ts + 7_200_000, None, 0)
+        .expect("query all disks with missing-device fallback");
+    let raid_rows: Vec<_> = all_rolled_and_new
+        .iter()
+        .filter(|s| s.disk_id == "raid:0+2")
+        .collect();
+    assert_eq!(raid_rows.len(), 1);
+    assert!(raid_rows[0].is_raid_virtual);
+    assert_eq!(
+        raid_rows[0].raid_group.as_deref(),
+        Some("RAID (Disk 0 + Disk 2)")
+    );
 }
