@@ -1,18 +1,50 @@
+<div align="center">
+
+<img src="assets/opencontrol_icon.png" alt="OpenControl Logo" width="96" height="96" />
+
 # OpenControl
 
-**OpenControl** is a Free and Open-Source (`GPL-3.0-only`) Windows 10/11 system performance monitor, historical task manager, privacy watcher, and application controller.
+**100% Free & Open-Source Windows 10/11 System Monitor, Historical Task Manager, Privacy Watcher & Application Controller**
 
-## Architecture (Zero-Driver-First)
+[![CI](https://github.com/Ali-Fani/opencontrol/actions/workflows/ci.yml/badge.svg)](https://github.com/Ali-Fani/opencontrol/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Ali-Fani/opencontrol?color=7C83FF&label=Release&logo=github)](https://github.com/Ali-Fani/opencontrol/releases)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-10B981.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-06B6D4.svg?logo=windows)](https://github.com/Ali-Fani/opencontrol/releases)
+[![Backend: Rust](https://img.shields.io/badge/Backend-Rust%202024-F59E0B.svg?logo=rust)](crates/)
+[![UI: Flutter](https://img.shields.io/badge/UI-Flutter%20Windows-38BDF8.svg?logo=flutter)](ui/)
 
-OpenControl avoids requiring an expensive EV/WHQL-signed kernel driver so anyone can build, audit, and contribute from source:
+</div>
 
-- **Backend (`crates/`)**: Rust workspace (`opencontrol-common`, `opencontrol-storage`, `opencontrol-collectors`, `opencontrol-controls`, `opencontrol-service`)
-  - Shared-read SQLite WAL databases (`metadata.db`, `metrics.db`, `events.db`) with automatic `1s` → `10s` → `1m` rollups.
-  - Native Windows collectors (`sysinfo`, PDH GPU counters, `WinVerifyTrust` + `CryptCAT` + MSIX Authenticode verification, PE `VersionInfo`, SHA-256 caching, `ExtractIconExW` icon cache, and Privacy Watchers for Webcam/Mic/Location/Hosts/Startup/Browser Extensions).
-  - Local Axum HTTP + WebSocket API on `127.0.0.1:47621`.
-- **Desktop UI (`ui/`)**: Flutter for Windows (zero-native-plugin custom Win32 frame, 60fps conveyor-belt timeline chart, 6 themes, rich alert toasts with timed snooze, and built-in GitHub auto-updater).
+---
 
-## Application Structure
+> [!NOTE]
+> **Zero-Driver-First & 100% FOSS:** OpenControl runs entirely on user-mode Windows APIs—no expensive EV/WHQL-signed `.sys` kernel drivers, no paywalls, and no Developer Mode symlinks required to build from source.
+
+## ✨ Highlights
+
+| | Feature | Details |
+| :-: | :--- | :--- |
+| 📈 | **60fps Conveyor-Belt Timeline** | Smooth sub-millisecond scrolling across **CPU, Memory, Disk I/O, Network & GPU** with usage heat gradients, drag-to-zoom, mini-scrubber, and **Top-5 Apps Hover Overlay** (`HH:MM:SS`). |
+| ⚡ | **Active App Controls** | **Kill**, **Disable**, **Block Network** (`netsh advfirewall`), and **Pin CPU Priority** per application—enforced automatically by the background service. |
+| 🛡️ | **Privacy & Integrity Watchers** | Real-time detection for **Webcam**, **Microphone**, **Location**, **Hosts File**, **Startup Apps**, **Browser Extensions**, **New / Updated Binaries**, and **Unsigned Launches**. |
+| 🔔 | **Rich Alert Toasts & Snooze** | Hover-to-pause desktop toasts with app icon, PID, publisher/unsigned badge, 1-click **Exclude** / **Kill**, and **Snooze** presets (`15m`, `30m`, `1h`, or `DND`). |
+| 🎨 | **6 Desktop Themes** | `Midnight Indigo`, `Obsidian Emerald`, `Nord Frost`, `Catppuccin Mocha`, `Carbon OLED`, and `Daylight Clean` light mode + custom accent colors. |
+| 📥 | **System Tray & Auto-Updates** | Native Win32 system tray (`Close to tray`, `Minimize to tray`, `Start minimized`), Windows startup toggle, and built-in **GitHub Releases Auto-Updater**. |
+| 🔒 | **Local Security & Opt-In Errors** | Loopback-only (`127.0.0.1:47621`) API protected by a per-boot CSPRNG bearer token (`auth.token`), plus optional, strictly redacted anonymous error reporting. |
+
+---
+
+## 🏗️ Architecture
+
+```mermaid
+flowchart LR
+    UI["Flutter Windows UI<br/>(Custom Win32 Frame & Tray)"] <-->|"127.0.0.1:47621<br/>Bearer Token + WS/HTTP"| SVC["opencontrol-service<br/>(Axum + Tokio Daemon)"]
+    SVC --> COL["opencontrol-collectors<br/>(sysinfo, PDH GPU, Authenticode, Icons, Watchers)"]
+    SVC --> CTRL["opencontrol-controls<br/>(Process Kill, Priority, Firewall)"]
+    SVC --> DB[("SQLite WAL<br/>metadata.db · metrics.db · events.db<br/>1s → 10s → 1m rollups")]
+```
+
+## 📁 Application Structure
 
 ```text
 opencontrol/
@@ -28,28 +60,34 @@ opencontrol/
 │   ├── lib/
 │   │   ├── main.dart, app.dart       # Bootstrap, bundled service launcher, sidebar shell
 │   │   ├── models/models.dart        # Dart wire models
-│   │   ├── services/                 # api_client.dart, update_service.dart (GitHub updater)
+│   │   ├── services/                 # api_client.dart, update_service.dart, error_reporting_service.dart
 │   │   ├── state/                    # monitor_controller, settings_controller, theme_controller
 │   │   ├── screens/                  # monitor, apps, events, alerts, settings
 │   │   └── widgets/                  # timeline_chart, custom_title_bar, logo, oc_dropdown, etc.
-│   └── windows/runner/flutter_window.cpp  # Native Win32 borderless frame & MethodChannel
+│   └── windows/runner/flutter_window.cpp  # Native Win32 borderless frame, tray & MethodChannel
 ├── installer/opencontrol.iss         # Custom Inno Setup Windows x64 installer
-├── scripts/stage_release.ps1         # Release build, portable ZIP, installer & SHA256SUMS
+├── scripts/                          # stage_release.ps1 & generate_icon.ps1
 └── .github/workflows/                # ci.yml (PR/main checks) & release.yml (tag releases)
 ```
 
-## Packaging & Installation
+---
 
-- **Windows Installer (`.exe`)**: Built with Inno Setup (`installer/opencontrol.iss`) — installs per-user by default (with optional all-users elevation), bundles both `opencontrol_ui.exe` and `opencontrol-service.exe`, supports optional Windows startup registration, and cleanly handles silent in-place upgrades.
-- **Portable ZIP (`.zip`)**: Self-contained `OpenControl-vX.Y.Z-windows-x64-portable.zip` containing the Flutter bundle and `opencontrol-service.exe` (launching `opencontrol_ui.exe` automatically starts the bundled service if it isn't already running).
-- **Auto-Updates**: OpenControl checks GitHub Releases (`Settings → About & Credits`) and can download & silently run the latest installer or open the portable archive.
+## 📦 Installation & Releases
 
-To stage release artifacts locally:
-```powershell
-pwsh -File scripts/stage_release.ps1 -Version 0.1.0
-```
+Grab the latest build from [**GitHub Releases**](https://github.com/Ali-Fani/opencontrol/releases):
 
-## Building & Running from Source
+- **Windows Installer (`OpenControl-Setup-vX.Y.Z-x64.exe`)**: Installs both `opencontrol_ui.exe` and the silent background `opencontrol-service.exe`, with optional Desktop shortcut and Windows Startup registration.
+- **Portable Archive (`OpenControl-vX.Y.Z-windows-x64-portable.zip`)**: Extract anywhere and run `opencontrol_ui.exe` (it automatically launches the co-located `opencontrol-service.exe`).
+
+> [!TIP]
+> To stage a release locally (portable ZIP + Inno Setup `.exe` + `SHA256SUMS.txt`):
+> ```powershell
+> pwsh -File scripts/stage_release.ps1 -Version 0.1.0
+> ```
+
+---
+
+## 🛠️ Building & Running from Source
 
 ### 1. Rust Backend Service
 ```powershell
@@ -58,17 +96,21 @@ cargo run -p opencontrol-service -- --dev
 ```
 
 ### 2. Flutter Windows UI
-Make sure the Flutter SDK (3.24+) with Windows desktop support is installed, then:
+Make sure **Flutter 3.24+** (with Windows desktop enabled) is installed, then:
 ```powershell
 cd ui
 flutter pub get
 flutter run -d windows
 ```
 
-## Contributing & Documentation
-- [CONTRIBUTING.md](CONTRIBUTING.md) — Setup, workflow, and PR checklist
+---
+
+## 🤝 Contributing & Documentation
+
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Prerequisites, dev workflow, and PR checklist
 - [AGENTS.md](AGENTS.md) — Architecture invariants (DB migrations, wire contracts, Win32 safety, UI rules)
 - [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — Open-source libraries and licenses
 
-## License
+## 📄 License
+
 GNU General Public License v3.0 (`GPL-3.0-only`). See [LICENSE](LICENSE).
