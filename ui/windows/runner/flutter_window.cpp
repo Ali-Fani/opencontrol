@@ -1,8 +1,12 @@
 #include "flutter_window.h"
 
+#include <commctrl.h>
 #include <dwmapi.h>
 #include <flutter/standard_method_codec.h>
+#include <flutter_windows.h>
+#include <windowsx.h>
 
+#include <algorithm>
 #include <cwchar>
 #include <optional>
 
@@ -14,7 +18,76 @@ constexpr UINT kWmTrayIcon = WM_APP + 101;
 constexpr UINT kTrayIconId = 1;
 constexpr UINT kTrayMenuOpen = 40101;
 constexpr UINT kTrayMenuQuit = 40102;
+constexpr UINT_PTR kChildResizeSubclassId = 1;
+constexpr int kResizeBorderDip = 6;
+constexpr int kTitleBarHeightDip = 38;
+constexpr int kCaptionButtonWidthDip = 44;
+
+int GetResizeBorderPx(HWND hwnd) noexcept {
+  UINT dpi = FlutterDesktopGetDpiForHWND(hwnd);
+  if (dpi == 0) {
+    dpi = 96;
+  }
+  return (std::max)(4, MulDiv(kResizeBorderDip, static_cast<int>(dpi), 96));
+}
+
+bool IsPointInMaxButton(HWND parent, POINT pt_screen) noexcept {
+  if (parent == nullptr) return false;
+  RECT client_rc{};
+  if (!GetClientRect(parent, &client_rc)) return false;
+
+  POINT pt_client = pt_screen;
+  if (!ScreenToClient(parent, &pt_client)) return false;
+
+  UINT dpi = FlutterDesktopGetDpiForHWND(parent);
+  if (dpi == 0) {
+    dpi = 96;
+  }
+  const int bar_h = MulDiv(kTitleBarHeightDip, static_cast<int>(dpi), 96);
+  const int btn_w = MulDiv(kCaptionButtonWidthDip, static_cast<int>(dpi), 96);
+  const int top = IsZoomed(parent) ? 0 : GetResizeBorderPx(parent);
+
+  return pt_client.x >= client_rc.right - 2 * btn_w &&
+         pt_client.x < client_rc.right - btn_w && pt_client.y >= top &&
+         pt_client.y < bar_h;
+}
+
+LRESULT CALLBACK ChildResizeSubclassProc(HWND hwnd, UINT message,
+                                          WPARAM wparam, LPARAM lparam,
+                                          UINT_PTR subclass_id,
+                                          DWORD_PTR /*ref_data*/) noexcept {
+  if (message == WM_NCHITTEST) {
+    HWND parent = GetParent(hwnd);
+    if (parent != nullptr) {
+      const int x = GET_X_LPARAM(lparam);
+      const int y = GET_Y_LPARAM(lparam);
+      RECT rc{};
+      if (!IsZoomed(parent) && GetWindowRect(parent, &rc)) {
+        const int border = GetResizeBorderPx(parent);
+        if (x < rc.left + border || x >= rc.right - border ||
+            y < rc.top + border || y >= rc.bottom - border) {
+          return HTTRANSPARENT;
+        }
+      }
+      if (IsPointInMaxButton(parent, POINT{x, y})) {
+        return HTTRANSPARENT;
+      }
+    }
+  } else if (message == WM_NCDESTROY) {
+    RemoveWindowSubclass(hwnd, ChildResizeSubclassProc, subclass_id);
+  }
+  return DefSubclassProc(hwnd, message, wparam, lparam);
+}
 }  // namespace
+
+void FlutterWindow::SetMaxButtonHovered(bool hovered) {
+  if (hovered == max_button_hovered_) return;
+  max_button_hovered_ = hovered;
+  if (window_channel_) {
+    window_channel_->InvokeMethod(
+        "onMaxButtonHover", std::make_unique<flutter::EncodableValue>(hovered));
+  }
+}
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -88,7 +161,12 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
-  SetChildContent(flutter_controller_->view()->GetNativeWindow());
+  child_hwnd_ = flutter_controller_->view()->GetNativeWindow();
+  SetChildContent(child_hwnd_);
+  if (child_hwnd_ != nullptr) {
+    SetWindowSubclass(child_hwnd_, ChildResizeSubclassProc,
+                      kChildResizeSubclassId, 0);
+  }
 
   // Extend DWM frame by 1px for crisp drop shadow & Windows 11 rounded corners.
   HWND hwnd = GetHandle();
@@ -186,6 +264,11 @@ bool FlutterWindow::OnCreate() {
 
 void FlutterWindow::OnDestroy() {
   RemoveTrayIcon();
+  if (child_hwnd_ != nullptr) {
+    RemoveWindowSubclass(child_hwnd_, ChildResizeSubclassProc,
+                         kChildResizeSubclassId);
+    child_hwnd_ = nullptr;
+  }
   window_channel_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
@@ -261,12 +344,81 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       }
       break;
     }
+    case WM_NCHITTEST: {
+      const int x = GET_X_LPARAM(lparam);
+      const int y = GET_Y_LPARAM(lparam);
+      RECT rc{};
+      if (!IsZoomed(hwnd) && GetWindowRect(hwnd, &rc)) {
+        const int border = GetResizeBorderPx(hwnd);
+        const bool left = x >= rc.left && x < rc.left + border;
+        const bool right = x < rc.right && x >= rc.right - border;
+        const bool top = y >= rc.top && y < rc.top + border;
+        const bool bottom = y < rc.bottom && y >= rc.bottom - border;
+
+        if (top && left) return HTTOPLEFT;
+        if (top && right) return HTTOPRIGHT;
+        if (bottom && left) return HTBOTTOMLEFT;
+        if (bottom && right) return HTBOTTOMRIGHT;
+        if (left) return HTLEFT;
+        if (right) return HTRIGHT;
+        if (top) return HTTOP;
+        if (bottom) return HTBOTTOM;
+      }
+      if (IsPointInMaxButton(hwnd, POINT{x, y})) {
+        return HTMAXBUTTON;
+      }
+      break;
+    }
+    case WM_NCMOUSEMOVE: {
+      const bool on_max = (wparam == HTMAXBUTTON);
+      SetMaxButtonHovered(on_max);
+      if (on_max) {
+        TRACKMOUSEEVENT tme{};
+        tme.cbSize = sizeof(tme);
+        tme.dwFlags = TME_NONCLIENT | TME_LEAVE;
+        tme.hwndTrack = hwnd;
+        TrackMouseEvent(&tme);
+      }
+      break;
+    }
+    case WM_NCMOUSELEAVE:
+      SetMaxButtonHovered(false);
+      break;
+    case WM_NCLBUTTONDOWN:
+      if (wparam == HTMAXBUTTON) {
+        return 0;
+      }
+      break;
+    case WM_NCLBUTTONUP:
+      if (wparam == HTMAXBUTTON) {
+        ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+        return 0;
+      }
+      break;
+    case WM_SIZE: {
+      const bool maximized = IsZoomed(hwnd) != 0;
+      if (maximized != last_maximized_) {
+        last_maximized_ = maximized;
+        if (window_channel_) {
+          window_channel_->InvokeMethod(
+              "onWindowStateChanged",
+              std::make_unique<flutter::EncodableValue>(maximized));
+        }
+      }
+      break;
+    }
     case WM_GETMINMAXINFO: {
       auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
-      info->ptMinTrackSize.x = 960;
-      info->ptMinTrackSize.y = 620;
+      UINT dpi = FlutterDesktopGetDpiForHWND(hwnd);
+      if (dpi == 0) {
+        dpi = 96;
+      }
+      info->ptMinTrackSize.x = MulDiv(960, static_cast<int>(dpi), 96);
+      info->ptMinTrackSize.y = MulDiv(620, static_cast<int>(dpi), 96);
       return 0;
     }
+    case WM_ERASEBKGND:
+      return 1;
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();
       break;

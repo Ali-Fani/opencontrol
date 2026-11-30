@@ -86,115 +86,151 @@ class _AppsScreenState extends State<AppsScreen> {
           return true;
         }).toList();
 
-        return Row(
-          children: [
-            Expanded(
-              child: Padding(
-                padding: const EdgeInsets.all(20),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Row(
-                      children: [
-                        Text(
-                          'Tracked Applications & Binaries',
-                          style: Theme.of(context)
-                              .textTheme
-                              .headlineSmall
-                              ?.copyWith(fontWeight: FontWeight.w700),
-                        ),
-                        const Spacer(),
-                        FilterChip(
-                          label: const Text('Group by Publisher'),
-                          selected: _groupByPublisher,
-                          onSelected: (v) =>
-                              setState(() => _groupByPublisher = v),
-                        ),
-                        const SizedBox(width: 8),
-                        IconButton(
-                          onPressed: _loadBinaries,
-                          icon: const Icon(Icons.refresh),
-                          tooltip: 'Refresh binaries',
-                        ),
-                      ],
+        final isNarrow = MediaQuery.sizeOf(context).width < 1150;
+        final hasDrawer = ctrl.selectedBinaryId != null;
+
+        final mainContent = Padding(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Tracked Applications & Binaries',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context)
+                          .textTheme
+                          .headlineSmall
+                          ?.copyWith(fontWeight: FontWeight.w700),
                     ),
-                    const SizedBox(height: 12),
-                    Row(
-                      children: [
-                        SegmentedButton<_AppsFilter>(
-                          segments: const [
-                            ButtonSegment(
-                              value: _AppsFilter.all,
-                              label: Text('All'),
-                            ),
-                            ButtonSegment(
-                              value: _AppsFilter.running,
-                              label: Text('Running'),
-                            ),
-                            ButtonSegment(
-                              value: _AppsFilter.unsigned,
-                              label: Text('Unsigned'),
-                            ),
-                          ],
-                          selected: {_filter},
-                          onSelectionChanged: (s) {
-                            setState(() => _filter = s.first);
-                          },
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: TextField(
-                            decoration: const InputDecoration(
-                              hintText:
-                                  'Search by app name, executable path, or publisher...',
-                              prefixIcon: Icon(Icons.search, size: 18),
-                            ),
-                            onChanged: (v) =>
-                                setState(() => _search = v.trim()),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 14),
-                    Expanded(
-                      child: Card(
-                        child: _loading
-                            ? const Center(child: CircularProgressIndicator())
-                            : _error != null
-                                ? Center(
-                                    child: Text(
-                                      'Failed to load binaries: $_error',
-                                      style: TextStyle(
-                                        color: Theme.of(context)
-                                            .colorScheme
-                                            .error,
-                                      ),
-                                    ),
-                                  )
-                                : filtered.isEmpty
-                                    ? const Center(
-                                        child: Text('No matching binaries found'),
-                                      )
-                                    : _groupByPublisher
-                                        ? _GroupedBinaryList(
-                                            binaries: filtered,
-                                            runningIds: runningIds,
-                                            selectedId: ctrl.selectedBinaryId,
-                                            onSelect: ctrl.selectBinary,
-                                          )
-                                        : _FlatBinaryList(
-                                            binaries: filtered,
-                                            runningIds: runningIds,
-                                            selectedId: ctrl.selectedBinaryId,
-                                            onSelect: ctrl.selectBinary,
-                                          ),
+                  ),
+                  const SizedBox(width: 12),
+                  FilterChip(
+                    label: const Text('Group by Publisher'),
+                    selected: _groupByPublisher,
+                    onSelected: (v) => setState(() => _groupByPublisher = v),
+                  ),
+                  const SizedBox(width: 8),
+                  IconButton(
+                    onPressed: _loadBinaries,
+                    icon: const Icon(Icons.refresh),
+                    tooltip: 'Refresh binaries',
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  SegmentedButton<_AppsFilter>(
+                    segments: const [
+                      ButtonSegment(
+                        value: _AppsFilter.all,
+                        label: Text('All'),
                       ),
+                      ButtonSegment(
+                        value: _AppsFilter.running,
+                        label: Text('Running'),
+                      ),
+                      ButtonSegment(
+                        value: _AppsFilter.unsigned,
+                        label: Text('Unsigned'),
+                      ),
+                    ],
+                    selected: {_filter},
+                    onSelectionChanged: (s) {
+                      setState(() => _filter = s.first);
+                    },
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: TextField(
+                      decoration: const InputDecoration(
+                        hintText:
+                            'Search by app name, executable path, or publisher...',
+                        prefixIcon: Icon(Icons.search, size: 18),
+                      ),
+                      onChanged: (v) => setState(() => _search = v.trim()),
                     ),
-                  ],
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              Expanded(
+                child: Card(
+                  child: _loading
+                      ? const Center(child: CircularProgressIndicator())
+                      : _error != null
+                          ? Center(
+                              child: Text(
+                                'Failed to load binaries: $_error',
+                                style: TextStyle(
+                                  color: Theme.of(context).colorScheme.error,
+                                ),
+                              ),
+                            )
+                          : filtered.isEmpty
+                              ? const Center(
+                                  child: Text('No matching binaries found'),
+                                )
+                              : _groupByPublisher
+                                  ? _GroupedBinaryList(
+                                      binaries: filtered,
+                                      runningIds: runningIds,
+                                      selectedId: ctrl.selectedBinaryId,
+                                      onSelect: ctrl.selectBinary,
+                                    )
+                                  : _FlatBinaryList(
+                                      binaries: filtered,
+                                      runningIds: runningIds,
+                                      selectedId: ctrl.selectedBinaryId,
+                                      onSelect: ctrl.selectBinary,
+                                    ),
                 ),
               ),
-            ),
-            if (ctrl.selectedBinaryId != null)
+            ],
+          ),
+        );
+
+        if (isNarrow) {
+          return Stack(
+            children: [
+              mainContent,
+              if (hasDrawer) ...[
+                Positioned.fill(
+                  child: GestureDetector(
+                    onTap: ctrl.clearSelectedBinary,
+                    child: Container(
+                      color: Colors.black.withValues(alpha: 0.35),
+                    ),
+                  ),
+                ),
+                Positioned(
+                  top: 0,
+                  bottom: 0,
+                  right: 0,
+                  child: Material(
+                    elevation: 16,
+                    color: Colors.transparent,
+                    child: AppInspectorDrawer(
+                      controller: ctrl,
+                      detail: ctrl.selectedBinaryDetail,
+                      isLoading: ctrl.loadingDetail,
+                      onClose: ctrl.clearSelectedBinary,
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          );
+        }
+
+        return Row(
+          children: [
+            Expanded(child: mainContent),
+            if (hasDrawer)
               AppInspectorDrawer(
                 controller: ctrl,
                 detail: ctrl.selectedBinaryDetail,

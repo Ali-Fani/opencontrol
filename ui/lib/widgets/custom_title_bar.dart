@@ -23,11 +23,35 @@ class CustomTitleBar extends StatefulWidget {
 class _CustomTitleBarState extends State<CustomTitleBar> {
   static const _channel = MethodChannel('opencontrol/window');
   bool _isMaximized = false;
+  bool _maxButtonHovered = false;
 
   @override
   void initState() {
     super.initState();
+    _channel.setMethodCallHandler(_handleWindowCall);
     _syncMaximized();
+  }
+
+  @override
+  void dispose() {
+    _channel.setMethodCallHandler(null);
+    super.dispose();
+  }
+
+  Future<dynamic> _handleWindowCall(MethodCall call) async {
+    if (!mounted) return;
+    switch (call.method) {
+      case 'onMaxButtonHover':
+        final hovered = call.arguments as bool? ?? false;
+        if (hovered != _maxButtonHovered) {
+          setState(() => _maxButtonHovered = hovered);
+        }
+      case 'onWindowStateChanged':
+        final max = call.arguments as bool? ?? false;
+        if (max != _isMaximized) {
+          setState(() => _isMaximized = max);
+        }
+    }
   }
 
   Future<void> _syncMaximized() async {
@@ -272,6 +296,7 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
                 : Icons.crop_square_rounded,
             iconSize: _isMaximized ? 13 : 15,
             tooltip: _isMaximized ? 'Restore' : 'Maximize',
+            forceHovered: _maxButtonHovered,
             onPressed: _toggleMaximize,
           ),
           _TitleBarButton(
@@ -292,6 +317,7 @@ class _TitleBarButton extends StatefulWidget {
     required this.tooltip,
     required this.onPressed,
     this.isClose = false,
+    this.forceHovered = false,
     this.iconSize = 16,
   });
 
@@ -299,6 +325,7 @@ class _TitleBarButton extends StatefulWidget {
   final String tooltip;
   final VoidCallback onPressed;
   final bool isClose;
+  final bool forceHovered;
   final double iconSize;
 
   @override
@@ -311,12 +338,13 @@ class _TitleBarButtonState extends State<_TitleBarButton> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final bg = _hovered
+    final effectiveHovered = _hovered || widget.forceHovered;
+    final bg = effectiveHovered
         ? (widget.isClose
             ? const Color(0xFFE81123)
             : theme.colorScheme.onSurface.withValues(alpha: 0.08))
         : Colors.transparent;
-    final fg = (_hovered && widget.isClose)
+    final fg = (effectiveHovered && widget.isClose)
         ? Colors.white
         : theme.colorScheme.onSurfaceVariant;
 

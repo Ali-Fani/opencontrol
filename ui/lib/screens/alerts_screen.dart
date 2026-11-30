@@ -203,78 +203,93 @@ class AlertsScreen extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Row(
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      alignment: WrapAlignment.spaceBetween,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
-                        Text(
-                          'Alerts',
-                          style: theme.textTheme.titleSmall?.copyWith(
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                        const SizedBox(width: 16),
-                        FilterChip(
-                          avatar: const Icon(
-                            Icons.do_not_disturb_on_outlined,
-                            size: 15,
-                          ),
-                          label: const Text('Do Not Disturb'),
-                          selected: cfg.doNotDisturb,
-                          onSelected: controller.setDoNotDisturb,
-                          visualDensity: VisualDensity.compact,
-                        ),
-                        const SizedBox(width: 8),
-                        if (controller.isSnoozed)
-                          InputChip(
-                            avatar: const Icon(
-                              Icons.snooze_outlined,
-                              size: 15,
-                              color: Colors.amber,
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Text(
+                              'Alerts',
+                              style: theme.textTheme.titleSmall?.copyWith(
+                                fontWeight: FontWeight.w700,
+                              ),
                             ),
-                            label: Text(
-                              'Snoozed (${controller.dndRemainingLabel} left)',
+                            const SizedBox(width: 8),
+                            FilterChip(
+                              avatar: const Icon(
+                                Icons.do_not_disturb_on_outlined,
+                                size: 15,
+                              ),
+                              label: const Text('Do Not Disturb'),
+                              selected: cfg.doNotDisturb,
+                              onSelected: controller.setDoNotDisturb,
+                              visualDensity: VisualDensity.compact,
                             ),
-                            onDeleted: controller.cancelSnooze,
-                            visualDensity: VisualDensity.compact,
-                          )
-                        else
-                          OcDropdown<Duration>(
-                            icon: Icons.snooze_outlined,
-                            label: 'Snooze',
-                            tooltip: 'Snooze desktop alerts',
-                            minMenuWidth: 175,
-                            items: const [
-                              OcMenuItem(
-                                value: Duration(minutes: 15),
-                                label: 'Snooze 15 minutes',
-                                icon: Icons.timer_outlined,
+                            if (controller.isSnoozed)
+                              InputChip(
+                                avatar: const Icon(
+                                  Icons.snooze_outlined,
+                                  size: 15,
+                                  color: Colors.amber,
+                                ),
+                                label: Text(
+                                  'Snoozed (${controller.dndRemainingLabel} left)',
+                                ),
+                                onDeleted: controller.cancelSnooze,
+                                visualDensity: VisualDensity.compact,
+                              )
+                            else
+                              OcDropdown<Duration>(
+                                icon: Icons.snooze_outlined,
+                                label: 'Snooze',
+                                tooltip: 'Snooze desktop alerts',
+                                minMenuWidth: 175,
+                                items: const [
+                                  OcMenuItem(
+                                    value: Duration(minutes: 15),
+                                    label: 'Snooze 15 minutes',
+                                    icon: Icons.timer_outlined,
+                                  ),
+                                  OcMenuItem(
+                                    value: Duration(minutes: 30),
+                                    label: 'Snooze 30 minutes',
+                                    icon: Icons.timer_outlined,
+                                  ),
+                                  OcMenuItem(
+                                    value: Duration(hours: 1),
+                                    label: 'Snooze 1 hour',
+                                    icon: Icons.timer_outlined,
+                                  ),
+                                ],
+                                onSelected: controller.snoozeAlerts,
                               ),
-                              OcMenuItem(
-                                value: Duration(minutes: 30),
-                                label: 'Snooze 30 minutes',
-                                icon: Icons.timer_outlined,
-                              ),
-                              OcMenuItem(
-                                value: Duration(hours: 1),
-                                label: 'Snooze 1 hour',
-                                icon: Icons.timer_outlined,
-                              ),
-                            ],
-                            onSelected: controller.snoozeAlerts,
-                          ),
-                        const Spacer(),
-                        OutlinedButton.icon(
-                          onPressed: controller.emitTestAlert,
-                          icon: const Icon(Icons.play_arrow_rounded, size: 16),
-                          label: const Text('Test Alert'),
-                          style: OutlinedButton.styleFrom(
-                            visualDensity: VisualDensity.compact,
-                          ),
+                          ],
                         ),
-                        const SizedBox(width: 8),
-                        TextButton.icon(
-                          onPressed: controller.resetAlertDefaults,
-                          icon: const Icon(Icons.refresh, size: 16),
-                          label: const Text('Reset to Defaults'),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            OutlinedButton.icon(
+                              onPressed: controller.emitTestAlert,
+                              icon: const Icon(Icons.play_arrow_rounded, size: 16),
+                              label: const Text('Test Alert'),
+                              style: OutlinedButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                              ),
+                            ),
+                            TextButton.icon(
+                              onPressed: controller.resetAlertDefaults,
+                              icon: const Icon(Icons.refresh, size: 16),
+                              label: const Text('Reset to Defaults'),
+                            ),
+                          ],
                         ),
                       ],
                     ),
@@ -386,11 +401,15 @@ class _AlertBucketState extends State<_AlertBucket> {
                     color: theme.colorScheme.onSurfaceVariant,
                   ),
                   const SizedBox(width: 8),
-                  Text(
-                    widget.title,
-                    style: theme.textTheme.labelLarge?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
-                      fontWeight: FontWeight.w600,
+                  Flexible(
+                    child: Text(
+                      widget.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelLarge?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
                   const Spacer(),

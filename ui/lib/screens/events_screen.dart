@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -137,13 +138,17 @@ class _EventsScreenState extends State<EventsScreen> {
             children: [
               Row(
                 children: [
-                  Text(
-                    'Security & System Events',
-                    style: theme.textTheme.headlineSmall?.copyWith(
-                      fontWeight: FontWeight.w700,
+                  Expanded(
+                    child: Text(
+                      'Security & System Events',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.headlineSmall?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
                     ),
                   ),
-                  const Spacer(),
+                  const SizedBox(width: 12),
                   if (_loading)
                     const Padding(
                       padding: EdgeInsets.only(right: 12),
@@ -233,157 +238,195 @@ class _EventsScreenState extends State<EventsScreen> {
               ),
               const SizedBox(height: 14),
               Expanded(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Expanded(
-                      child: Card(
-                        child: events.isEmpty
-                            ? const Center(
-                                child: Text('No events match the current filters'),
-                              )
-                            : ListView.separated(
-                                itemCount: events.length,
-                                separatorBuilder: (_, __) =>
-                                    const Divider(height: 1),
-                                itemBuilder: (context, index) {
-                                  final ev = events[index];
-                                  final sevColor = _severityColor(ev.severity);
-                                  final isSelected = _selectedEvent?.id == ev.id;
-                                  return LayoutBuilder(
-                                    builder: (context, constraints) {
-                                      if (constraints.maxWidth < 140) {
-                                        return const SizedBox.shrink();
-                                      }
-                                      return InkWell(
-                                        onTap: () => _selectEvent(ev),
-                                        child: Container(
-                                          color: isSelected
-                                              ? accent.withValues(alpha: 0.10)
-                                              : null,
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 14,
-                                            vertical: 10,
-                                          ),
-                                          child: Row(
-                                            children: [
-                                              Container(
-                                                width: 76,
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                  horizontal: 8,
-                                                  vertical: 4,
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final isNarrow = MediaQuery.sizeOf(context).width < 1050;
+                    final listCard = Card(
+                      child: events.isEmpty
+                          ? const Center(
+                              child: Text('No events match the current filters'),
+                            )
+                          : ListView.separated(
+                              itemCount: events.length,
+                              separatorBuilder: (_, __) =>
+                                  const Divider(height: 1),
+                              itemBuilder: (context, index) {
+                                final ev = events[index];
+                                final sevColor = _severityColor(ev.severity);
+                                final isSelected = _selectedEvent?.id == ev.id;
+                                return LayoutBuilder(
+                                  builder: (context, constraints) {
+                                    if (constraints.maxWidth < 140) {
+                                      return const SizedBox.shrink();
+                                    }
+                                    return InkWell(
+                                      onTap: () => _selectEvent(ev),
+                                      child: Container(
+                                        color: isSelected
+                                            ? accent.withValues(alpha: 0.10)
+                                            : null,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 14,
+                                          vertical: 10,
+                                        ),
+                                        child: Row(
+                                          children: [
+                                            Container(
+                                              width: 76,
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                horizontal: 8,
+                                                vertical: 4,
+                                              ),
+                                              decoration: BoxDecoration(
+                                                color: Formatters
+                                                    .withOpacityCompat(
+                                                  sevColor,
+                                                  0.15,
                                                 ),
-                                                decoration: BoxDecoration(
+                                                borderRadius:
+                                                    BorderRadius.circular(6),
+                                                border: Border.all(
                                                   color: Formatters
                                                       .withOpacityCompat(
                                                     sevColor,
-                                                    0.15,
-                                                  ),
-                                                  borderRadius:
-                                                      BorderRadius.circular(6),
-                                                  border: Border.all(
-                                                    color: Formatters
-                                                        .withOpacityCompat(
-                                                      sevColor,
-                                                      0.5,
-                                                    ),
-                                                  ),
-                                                ),
-                                                child: Text(
-                                                  ev.severity.displayName
-                                                      .toUpperCase(),
-                                                  textAlign: TextAlign.center,
-                                                  maxLines: 1,
-                                                  overflow:
-                                                      TextOverflow.ellipsis,
-                                                  style: TextStyle(
-                                                    color: sevColor,
-                                                    fontSize: 10,
-                                                    fontWeight: FontWeight.w700,
+                                                    0.5,
                                                   ),
                                                 ),
                                               ),
-                                              const SizedBox(width: 14),
-                                              Expanded(
-                                                child: Column(
-                                                  crossAxisAlignment:
-                                                      CrossAxisAlignment.start,
-                                                  mainAxisSize:
-                                                      MainAxisSize.min,
-                                                  children: [
-                                                    Text(
-                                                      ev.summary,
-                                                      maxLines: 1,
-                                                      overflow:
-                                                          TextOverflow.ellipsis,
-                                                      style: theme
-                                                          .textTheme.bodyMedium
-                                                          ?.copyWith(
-                                                        fontWeight:
-                                                            FontWeight.w600,
-                                                      ),
-                                                    ),
-                                                    const SizedBox(height: 2),
-                                                    Text(
-                                                      '${ev.eventType.displayName}'
-                                                      '${ev.pid != null ? ' · PID ${ev.pid}' : ''}'
-                                                      '${ev.parentPid != null ? ' (PPID ${ev.parentPid})' : ''}',
-                                                      maxLines: 1,
-                                                      overflow:
-                                                          TextOverflow.ellipsis,
-                                                      style: theme
-                                                          .textTheme.bodySmall
-                                                          ?.copyWith(
-                                                        color: theme.colorScheme
-                                                            .onSurfaceVariant,
-                                                      ),
-                                                    ),
-                                                  ],
+                                              child: Text(
+                                                ev.severity.displayName
+                                                    .toUpperCase(),
+                                                textAlign: TextAlign.center,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  color: sevColor,
+                                                  fontSize: 10,
+                                                  fontWeight: FontWeight.w700,
                                                 ),
                                               ),
-                                              const SizedBox(width: 12),
-                                              Text(
-                                                Formatters.dateTimeMs(
-                                                  ev.tsMs,
-                                                  full: true,
-                                                ),
-                                                style: theme
-                                                    .textTheme.labelSmall
-                                                    ?.copyWith(
-                                                  color: theme.colorScheme
-                                                      .onSurfaceVariant,
-                                                ),
+                                            ),
+                                            const SizedBox(width: 14),
+                                            Expanded(
+                                              child: Column(
+                                                crossAxisAlignment:
+                                                    CrossAxisAlignment.start,
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Text(
+                                                    ev.summary,
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    style: theme
+                                                        .textTheme.bodyMedium
+                                                        ?.copyWith(
+                                                      fontWeight:
+                                                          FontWeight.w600,
+                                                    ),
+                                                  ),
+                                                  const SizedBox(height: 2),
+                                                  Text(
+                                                    '${ev.eventType.displayName}'
+                                                    '${ev.pid != null ? ' · PID ${ev.pid}' : ''}'
+                                                    '${ev.parentPid != null ? ' (PPID ${ev.parentPid})' : ''}',
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    style: theme
+                                                        .textTheme.bodySmall
+                                                        ?.copyWith(
+                                                      color: theme.colorScheme
+                                                          .onSurfaceVariant,
+                                                    ),
+                                                  ),
+                                                ],
                                               ),
-                                            ],
-                                          ),
+                                            ),
+                                            const SizedBox(width: 12),
+                                            Text(
+                                              Formatters.dateTimeMs(
+                                                ev.tsMs,
+                                                full: true,
+                                              ),
+                                              style: theme.textTheme.labelSmall
+                                                  ?.copyWith(
+                                                color: theme.colorScheme
+                                                    .onSurfaceVariant,
+                                              ),
+                                            ),
+                                          ],
                                         ),
-                                      );
-                                    },
-                                  );
-                                },
+                                      ),
+                                    );
+                                  },
+                                );
+                              },
+                            ),
+                    );
+
+                    Widget? detailPanel;
+                    if (_selectedEvent != null) {
+                      detailPanel = _EventDetailPanel(
+                        event: _selectedEvent!,
+                        severityColor:
+                            _severityColor(_selectedEvent!.severity),
+                        binaryDetail: _selectedBinaryDetail,
+                        loadingBinary: _loadingBinary,
+                        controller: widget.controller,
+                        onClose: () => setState(() {
+                          _selectedEvent = null;
+                          _selectedBinaryDetail = null;
+                        }),
+                      );
+                    }
+
+                    if (isNarrow) {
+                      final panelWidth =
+                          math.min(390.0, math.max(260.0, constraints.maxWidth - 24));
+                      return Stack(
+                        children: [
+                          Positioned.fill(child: listCard),
+                          if (detailPanel != null) ...[
+                            Positioned.fill(
+                              child: GestureDetector(
+                                onTap: () => setState(() {
+                                  _selectedEvent = null;
+                                  _selectedBinaryDetail = null;
+                                }),
+                                child: Container(
+                                  color: Colors.black.withValues(alpha: 0.35),
+                                ),
                               ),
-                      ),
-                    ),
-                    if (_selectedEvent != null) ...[
-                      const SizedBox(width: 14),
-                      SizedBox(
-                        width: 390,
-                        child: _EventDetailPanel(
-                          event: _selectedEvent!,
-                          severityColor:
-                              _severityColor(_selectedEvent!.severity),
-                          binaryDetail: _selectedBinaryDetail,
-                          loadingBinary: _loadingBinary,
-                          controller: widget.controller,
-                          onClose: () => setState(() {
-                            _selectedEvent = null;
-                            _selectedBinaryDetail = null;
-                          }),
-                        ),
-                      ),
-                    ],
-                  ],
+                            ),
+                            Positioned(
+                              top: 0,
+                              bottom: 0,
+                              right: 0,
+                              width: panelWidth,
+                              child: Material(
+                                elevation: 16,
+                                color: Colors.transparent,
+                                child: detailPanel,
+                              ),
+                            ),
+                          ],
+                        ],
+                      );
+                    }
+
+                    return Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Expanded(child: listCard),
+                        if (detailPanel != null) ...[
+                          const SizedBox(width: 14),
+                          SizedBox(width: 390, child: detailPanel),
+                        ],
+                      ],
+                    );
+                  },
                 ),
               ),
             ],

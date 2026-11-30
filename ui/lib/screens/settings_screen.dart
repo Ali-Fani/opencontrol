@@ -136,10 +136,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
             // Header + Segmented Section Switcher
             Padding(
               padding: const EdgeInsets.fromLTRB(24, 20, 24, 14),
-              child: Row(
+              child: Wrap(
+                spacing: 16,
+                runSpacing: 12,
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
                     children: [
                       Text(
                         'Settings',
@@ -156,36 +161,29 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       ),
                     ],
                   ),
-                  const SizedBox(width: 16),
-                  Flexible(
-                    child: Align(
-                      alignment: Alignment.centerRight,
-                      child: SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: Container(
-                          padding: const EdgeInsets.all(4),
-                          decoration: BoxDecoration(
-                            color: theme.cardTheme.color,
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(
-                              color:
-                                  theme.dividerTheme.color ?? Colors.white12,
-                            ),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              for (final sec in _SettingsSection.values)
-                                _SectionTabButton(
-                                  label: sec.label,
-                                  icon: sec.icon,
-                                  selected: _section == sec,
-                                  accent: accent,
-                                  onTap: () => setState(() => _section = sec),
-                                ),
-                            ],
-                          ),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Container(
+                      padding: const EdgeInsets.all(4),
+                      decoration: BoxDecoration(
+                        color: theme.cardTheme.color,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: theme.dividerTheme.color ?? Colors.white12,
                         ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          for (final sec in _SettingsSection.values)
+                            _SectionTabButton(
+                              label: sec.label,
+                              icon: sec.icon,
+                              selected: _section == sec,
+                              accent: accent,
+                              onTap: () => setState(() => _section = sec),
+                            ),
+                        ],
                       ),
                     ),
                   ),
@@ -419,34 +417,52 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                 ),
                 const SizedBox(height: 18),
-                Row(
+                Wrap(
+                  spacing: 12,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    Icon(
-                      Icons.check_circle_outline,
-                      size: 14,
-                      color: accent,
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.check_circle_outline,
+                          size: 14,
+                          color: accent,
+                        ),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: Text(
+                            'Settings are saved locally to ui_settings.json',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
-                    const SizedBox(width: 6),
-                    Text(
-                      'Settings are saved locally to ui_settings.json',
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                    const Spacer(),
-                    OutlinedButton.icon(
-                      onPressed: settings.quitApp,
-                      icon: const Icon(Icons.power_settings_new_rounded,
-                          size: 15),
-                      label: const Text('Quit OpenControl'),
-                    ),
-                    const SizedBox(width: 8),
-                    TextButton.icon(
-                      onPressed: () => settings.resetDefaults(
-                        themeController: widget.themeController,
-                      ),
-                      icon: const Icon(Icons.refresh, size: 16),
-                      label: const Text('Reset Settings to Defaults'),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        OutlinedButton.icon(
+                          onPressed: settings.quitApp,
+                          icon: const Icon(Icons.power_settings_new_rounded,
+                              size: 15),
+                          label: const Text('Quit OpenControl'),
+                        ),
+                        TextButton.icon(
+                          onPressed: () => settings.resetDefaults(
+                            themeController: widget.themeController,
+                          ),
+                          icon: const Icon(Icons.refresh, size: 16),
+                          label: const Text('Reset Settings to Defaults'),
+                        ),
+                      ],
                     ),
                   ],
                 ),
