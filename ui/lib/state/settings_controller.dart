@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/error_reporting_service.dart';
 import '../services/update_service.dart';
@@ -22,17 +23,22 @@ class SettingsController extends ChangeNotifier {
   bool _minimizeToTray = false;
   bool _showTrayIcon = true;
   bool _confirmBeforeKill = true;
+  bool _perDeviceMetrics = false;
   bool _anonymousErrorReporting = false;
   bool _errorReportingPrompted = false;
   bool _autoCheckUpdates = true;
   String _updateRepo = kDefaultGithubRepo;
   OpenControlApiClient? _api;
+  MonitorController? _monitorController;
   TimeRangePreset _defaultTimeRange = TimeRangePreset.m5;
   int _defaultTabIndex = 0;
   String? _startupError;
   bool _loaded = false;
   AppThemePreset? _savedThemePreset;
   AccentPreset? _savedAccent;
+  Map<String, String> _deviceAliases = {};
+  Set<String> _excludedDisks = {};
+  Set<String> _excludedInterfaces = {};
 
   bool get launchAtStartup => _launchAtStartup;
   bool get startMinimized => _startMinimized;
@@ -40,6 +46,7 @@ class SettingsController extends ChangeNotifier {
   bool get minimizeToTray => _minimizeToTray;
   bool get showTrayIcon => _showTrayIcon;
   bool get confirmBeforeKill => _confirmBeforeKill;
+  bool get perDeviceMetrics => _perDeviceMetrics;
   bool get anonymousErrorReporting => _anonymousErrorReporting;
   bool get errorReportingPrompted => _errorReportingPrompted;
   bool get autoCheckUpdates => _autoCheckUpdates;
@@ -48,6 +55,17 @@ class SettingsController extends ChangeNotifier {
   int get defaultTabIndex => _defaultTabIndex;
   String? get startupError => _startupError;
   bool get loaded => _loaded;
+  Map<String, String> get deviceAliases => Map.unmodifiable(_deviceAliases);
+  String? deviceAlias(String key) => _deviceAliases[key];
+  Set<String> get excludedDisks => Set.unmodifiable(_excludedDisks);
+  Set<String> get excludedInterfaces => Set.unmodifiable(_excludedInterfaces);
+  bool isDiskHidden(String id) => _excludedDisks.contains(id);
+  bool isInterfaceHidden(String id) => _excludedInterfaces.contains(id);
+  PerDeviceConfig get perDeviceConfig => PerDeviceConfig(
+        enabled: _perDeviceMetrics,
+        excludedDisks: _excludedDisks.toList(),
+        excludedInterfaces: _excludedInterfaces.toList(),
+      );
 
   String get defaultDataDir {
     final localAppData = Platform.environment['LOCALAPPDATA'];
@@ -65,6 +83,7 @@ class SettingsController extends ChangeNotifier {
     OpenControlApiClient? api,
   }) async {
     _api = api ?? _api;
+    _monitorController = monitorController ?? _monitorController;
     try {
       final file = _settingsFile;
       if (await file.exists()) {
@@ -76,6 +95,7 @@ class SettingsController extends ChangeNotifier {
           _minimizeToTray = decoded['minimize_to_tray'] as bool? ?? false;
           _showTrayIcon = decoded['show_tray_icon'] as bool? ?? true;
           _confirmBeforeKill = decoded['confirm_before_kill'] as bool? ?? true;
+          _perDeviceMetrics = decoded['per_device_metrics'] as bool? ?? false;
           _anonymousErrorReporting =
               decoded['anonymous_error_reporting'] as bool? ?? false;
           _errorReportingPrompted =
@@ -118,6 +138,35 @@ class SettingsController extends ChangeNotifier {
               }
             }
           }
+
+          final rawAliases = decoded['device_aliases'];
+          if (rawAliases is Map) {
+            final parsed = <String, String>{};
+            for (final entry in rawAliases.entries) {
+              final k = entry.key?.toString().trim() ?? '';
+              final v = entry.value?.toString().trim() ?? '';
+              if (k.isNotEmpty && v.isNotEmpty) {
+                parsed[k] = v;
+              }
+            }
+            _deviceAliases = parsed;
+          }
+
+          final rawExcludedDisks = decoded['excluded_disks'];
+          if (rawExcludedDisks is List) {
+            _excludedDisks = rawExcludedDisks
+                .map((e) => e.toString().trim())
+                .where((s) => s.isNotEmpty)
+                .toSet();
+          }
+
+          final rawExcludedIfs = decoded['excluded_interfaces'];
+          if (rawExcludedIfs is List) {
+            _excludedInterfaces = rawExcludedIfs
+                .map((e) => e.toString().trim())
+                .where((s) => s.isNotEmpty)
+                .toSet();
+          }
         }
       }
     } catch (_) {}
@@ -149,8 +198,12 @@ class SettingsController extends ChangeNotifier {
     await _syncTrayToNative();
     await ErrorReportingService.instance
         .configure(enabled: _anonymousErrorReporting);
+    _monitorController?.setPerDeviceConfig(perDeviceConfig);
     if (_api != null) {
       _api!.setTelemetryEnabled(_anonymousErrorReporting).catchError((_) {});
+      _api!
+          .updatePerDeviceConfig(perDeviceConfig)
+          .catchError((_) => perDeviceConfig);
     }
     notifyListeners();
   }
@@ -185,12 +238,18 @@ class SettingsController extends ChangeNotifier {
         'minimize_to_tray': _minimizeToTray,
         'show_tray_icon': _showTrayIcon,
         'confirm_before_kill': _confirmBeforeKill,
+        'per_device_metrics': _perDeviceMetrics,
         'anonymous_error_reporting': _anonymousErrorReporting,
         'error_reporting_prompted': _errorReportingPrompted,
         'auto_check_updates': _autoCheckUpdates,
         'update_repo': _updateRepo,
         'default_time_range': _defaultTimeRange.name,
         'default_tab_index': _defaultTabIndex,
+        if (_deviceAliases.isNotEmpty) 'device_aliases': _deviceAliases,
+        if (_excludedDisks.isNotEmpty)
+          'excluded_disks': _excludedDisks.toList(),
+        if (_excludedInterfaces.isNotEmpty)
+          'excluded_interfaces': _excludedInterfaces.toList(),
         if (_savedThemePreset != null) 'theme_preset': _savedThemePreset!.name,
         if (_savedAccent != null) 'accent': _savedAccent!.name,
       };
@@ -263,6 +322,77 @@ class SettingsController extends ChangeNotifier {
 
   Future<void> setConfirmBeforeKill(bool value) async {
     _confirmBeforeKill = value;
+    await _saveToDisk();
+    notifyListeners();
+  }
+
+  void _syncPerDeviceConfig() {
+    final cfg = perDeviceConfig;
+    _monitorController?.setPerDeviceConfig(cfg);
+    if (_api != null) {
+      _api!.updatePerDeviceConfig(cfg).catchError((_) => cfg);
+    }
+  }
+
+  Future<void> setPerDeviceMetrics(bool value) async {
+    _perDeviceMetrics = value;
+    await _saveToDisk();
+    _syncPerDeviceConfig();
+    notifyListeners();
+  }
+
+  Future<void> setDiskExcluded(String id, bool excluded) async {
+    final changed =
+        excluded ? _excludedDisks.add(id) : _excludedDisks.remove(id);
+    if (!changed) return;
+    await _saveToDisk();
+    _syncPerDeviceConfig();
+    notifyListeners();
+  }
+
+  Future<void> setInterfaceExcluded(String id, bool excluded) async {
+    final changed = excluded
+        ? _excludedInterfaces.add(id)
+        : _excludedInterfaces.remove(id);
+    if (!changed) return;
+    await _saveToDisk();
+    _syncPerDeviceConfig();
+    notifyListeners();
+  }
+
+  Future<void> setExcludedInterfaces(Iterable<String> ids) async {
+    final next = ids.map((e) => e.trim()).where((e) => e.isNotEmpty).toSet();
+    _excludedInterfaces = next;
+    await _saveToDisk();
+    _syncPerDeviceConfig();
+    notifyListeners();
+  }
+
+  Future<void> showAllDisks() async {
+    if (_excludedDisks.isEmpty) return;
+    _excludedDisks.clear();
+    await _saveToDisk();
+    _syncPerDeviceConfig();
+    notifyListeners();
+  }
+
+  Future<void> showAllInterfaces() async {
+    if (_excludedInterfaces.isEmpty) return;
+    _excludedInterfaces.clear();
+    await _saveToDisk();
+    _syncPerDeviceConfig();
+    notifyListeners();
+  }
+
+  Future<void> setDeviceAlias(String key, String? alias) async {
+    final trimmed = alias?.trim() ?? '';
+    if (trimmed.isEmpty) {
+      if (!_deviceAliases.containsKey(key)) return;
+      _deviceAliases.remove(key);
+    } else {
+      if (_deviceAliases[key] == trimmed) return;
+      _deviceAliases[key] = trimmed;
+    }
     await _saveToDisk();
     notifyListeners();
   }
@@ -360,8 +490,12 @@ class SettingsController extends ChangeNotifier {
     _minimizeToTray = false;
     _showTrayIcon = true;
     _confirmBeforeKill = true;
+    _perDeviceMetrics = false;
     _defaultTimeRange = TimeRangePreset.m5;
     _defaultTabIndex = 0;
+    _deviceAliases = {};
+    _excludedDisks = {};
+    _excludedInterfaces = {};
     _startupError = null;
     if (_launchAtStartup) {
       await setLaunchAtStartup(false);
@@ -371,6 +505,7 @@ class SettingsController extends ChangeNotifier {
       _savedThemePreset = themeController.themePreset;
       _savedAccent = themeController.accent;
     }
+    _syncPerDeviceConfig();
     await _saveToDisk();
     await _syncTrayToNative();
     notifyListeners();

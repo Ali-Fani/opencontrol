@@ -44,6 +44,16 @@ class MonitorController extends ChangeNotifier {
       _connectionStatus = status;
       if (status == ConnectionStateStatus.connected) {
         refreshHealth();
+        if (_perDeviceConfig.enabled ||
+            _perDeviceConfig.excludedDisks.isNotEmpty ||
+            _perDeviceConfig.excludedInterfaces.isNotEmpty) {
+          _api
+              .updatePerDeviceConfig(_perDeviceConfig)
+              .catchError((_) => _perDeviceConfig);
+          if (_perDeviceConfig.enabled) {
+            _fetchHistoryAndPins();
+          }
+        }
       }
       notifyListeners();
     });
@@ -70,6 +80,18 @@ class MonitorController extends ChangeNotifier {
 
   List<SystemSample> _samples = [];
   List<RunningProcess> _liveProcesses = [];
+  PerDeviceConfig _perDeviceConfig = const PerDeviceConfig();
+  bool get _perDeviceMetricsEnabled => _perDeviceConfig.enabled;
+  List<DiskSample> _liveDisks = [];
+  List<NetIfSample> _liveInterfaces = [];
+  String? _selectedDiskId;
+  String? _selectedIfId;
+  List<DiskSample> _selectedDiskHistory = [];
+  List<NetIfSample> _selectedIfHistory = [];
+  final List<String> _knownDiskIds = [];
+  final List<String> _knownIfIds = [];
+  final Map<String, String> _diskLabels = {};
+  final Map<String, String> _ifLabels = {};
   List<AppAggregate> _historicalApps = [];
   List<TimelinePin> _pins = [];
   List<AppRule> _rules = [];
@@ -99,6 +121,113 @@ class MonitorController extends ChangeNotifier {
 
   List<SystemSample> get samples => _samples;
   List<RunningProcess> get liveProcesses => _liveProcesses;
+  bool get perDeviceMetricsEnabled => _perDeviceConfig.enabled;
+  PerDeviceConfig get perDeviceConfig => _perDeviceConfig;
+  List<DiskSample> get allLiveDisks => List.unmodifiable(_liveDisks);
+  List<NetIfSample> get allLiveInterfaces => List.unmodifiable(_liveInterfaces);
+  List<String> get allKnownDiskIds => List.unmodifiable(_knownDiskIds);
+  List<String> get allKnownIfIds => List.unmodifiable(_knownIfIds);
+  List<DiskSample> get liveDisks => _liveDisks
+      .where((d) => !_perDeviceConfig.excludedDisks.contains(d.diskId))
+      .toList();
+  List<NetIfSample> get liveInterfaces => _liveInterfaces
+      .where((n) => !_perDeviceConfig.excludedInterfaces.contains(n.ifId))
+      .toList();
+  String? get selectedDiskId => _selectedDiskId;
+  String? get selectedIfId => _selectedIfId;
+  List<DiskSample> get selectedDiskHistory => _selectedDiskHistory;
+  List<NetIfSample> get selectedIfHistory => _selectedIfHistory;
+  List<String> get knownDiskIds => _knownDiskIds
+      .where((id) => !_perDeviceConfig.excludedDisks.contains(id))
+      .toList();
+  List<String> get knownIfIds => _knownIfIds
+      .where((id) => !_perDeviceConfig.excludedInterfaces.contains(id))
+      .toList();
+
+  String diskLabelFor(String diskId) {
+    final label = _diskLabels[diskId];
+    return (label != null && label.isNotEmpty) ? label : diskId;
+  }
+
+  String ifLabelFor(String ifId) {
+    final label = _ifLabels[ifId];
+    return (label != null && label.isNotEmpty) ? label : ifId;
+  }
+
+  List<SystemSample> get chartSamples {
+    if (!_perDeviceMetricsEnabled) return _samples;
+
+    if (_activeTab == MonitorTab.disk && _selectedDiskId != null) {
+      if (_selectedDiskHistory.isEmpty) return const [];
+      final out = <SystemSample>[];
+      var sysIdx = 0;
+      for (final d in _selectedDiskHistory) {
+        SystemSample? base;
+        if (_samples.isNotEmpty) {
+          while (sysIdx + 1 < _samples.length &&
+              (_samples[sysIdx + 1].tsMs - d.tsMs).abs() <=
+                  (_samples[sysIdx].tsMs - d.tsMs).abs()) {
+            sysIdx++;
+          }
+          base = _samples[sysIdx];
+        }
+        out.add(
+          SystemSample(
+            tsMs: d.tsMs,
+            cpuPct: base?.cpuPct ?? 0.0,
+            memUsedBytes: base?.memUsedBytes ?? 0,
+            memTotalBytes: base?.memTotalBytes ?? 0,
+            diskReadBps: d.readBps,
+            diskWriteBps: d.writeBps,
+            netRxBps: base?.netRxBps ?? 0,
+            netTxBps: base?.netTxBps ?? 0,
+            gpuPct: base?.gpuPct,
+            tempCpuC: base?.tempCpuC,
+            tempGpuC: base?.tempGpuC,
+            processCount: base?.processCount ?? 0,
+          ),
+        );
+      }
+      return out;
+    }
+
+    if (_activeTab == MonitorTab.network && _selectedIfId != null) {
+      if (_selectedIfHistory.isEmpty) return const [];
+      final out = <SystemSample>[];
+      var sysIdx = 0;
+      for (final n in _selectedIfHistory) {
+        SystemSample? base;
+        if (_samples.isNotEmpty) {
+          while (sysIdx + 1 < _samples.length &&
+              (_samples[sysIdx + 1].tsMs - n.tsMs).abs() <=
+                  (_samples[sysIdx].tsMs - n.tsMs).abs()) {
+            sysIdx++;
+          }
+          base = _samples[sysIdx];
+        }
+        out.add(
+          SystemSample(
+            tsMs: n.tsMs,
+            cpuPct: base?.cpuPct ?? 0.0,
+            memUsedBytes: base?.memUsedBytes ?? 0,
+            memTotalBytes: base?.memTotalBytes ?? 0,
+            diskReadBps: base?.diskReadBps ?? 0,
+            diskWriteBps: base?.diskWriteBps ?? 0,
+            netRxBps: n.rxBps,
+            netTxBps: n.txBps,
+            gpuPct: base?.gpuPct,
+            tempCpuC: base?.tempCpuC,
+            tempGpuC: base?.tempGpuC,
+            processCount: base?.processCount ?? 0,
+          ),
+        );
+      }
+      return out;
+    }
+
+    return _samples;
+  }
+
   List<AppAggregate> get historicalApps => _historicalApps;
   List<TimelinePin> get pins => _pins;
   List<AppRule> get rules => _rules;
@@ -440,10 +569,116 @@ class MonitorController extends ChangeNotifier {
     }
   }
 
+  void _updateKnownDevices(
+    List<DiskSample> disks,
+    List<NetIfSample> interfaces,
+  ) {
+    _liveDisks = disks;
+    _liveInterfaces = interfaces;
+    for (final d in disks) {
+      if (d.diskId.isEmpty) continue;
+      if (!_knownDiskIds.contains(d.diskId)) {
+        _knownDiskIds.add(d.diskId);
+      }
+      if (d.label.isNotEmpty) {
+        _diskLabels[d.diskId] = d.label;
+      }
+    }
+    for (final n in interfaces) {
+      if (n.ifId.isEmpty) continue;
+      if (!_knownIfIds.contains(n.ifId)) {
+        _knownIfIds.add(n.ifId);
+      }
+      if (n.label.isNotEmpty) {
+        _ifLabels[n.ifId] = n.label;
+      }
+    }
+  }
+
+  void setPerDeviceConfig(PerDeviceConfig config) {
+    _perDeviceConfig = config;
+    if (!config.enabled) {
+      _selectedDiskId = null;
+      _selectedIfId = null;
+      _selectedDiskHistory = [];
+      _selectedIfHistory = [];
+      _liveDisks = [];
+      _liveInterfaces = [];
+    } else {
+      if (_selectedDiskId != null &&
+          config.excludedDisks.contains(_selectedDiskId)) {
+        _selectedDiskId = null;
+        _selectedDiskHistory = [];
+      }
+      if (_selectedIfId != null &&
+          config.excludedInterfaces.contains(_selectedIfId)) {
+        _selectedIfId = null;
+        _selectedIfHistory = [];
+      }
+    }
+    notifyListeners();
+  }
+
+  void setPerDeviceMetricsEnabled(bool enabled) {
+    if (_perDeviceConfig.enabled == enabled) return;
+    setPerDeviceConfig(_perDeviceConfig.copyWith(enabled: enabled));
+  }
+
+  Future<void> setSelectedDiskId(String? diskId) async {
+    if (_selectedDiskId == diskId) return;
+    _selectedDiskId = diskId;
+    _selectedDiskHistory = [];
+    notifyListeners();
+    if (diskId != null && _perDeviceMetricsEnabled) {
+      await _fetchSelectedDiskHistory(diskId);
+    }
+  }
+
+  Future<void> setSelectedIfId(String? ifId) async {
+    if (_selectedIfId == ifId) return;
+    _selectedIfId = ifId;
+    _selectedIfHistory = [];
+    notifyListeners();
+    if (ifId != null && _perDeviceMetricsEnabled) {
+      await _fetchSelectedIfHistory(ifId);
+    }
+  }
+
+  Future<void> _fetchSelectedDiskHistory(String diskId) async {
+    try {
+      final hist = await _api.getDiskHistory(
+        fromMs: rangeStartMs,
+        toMs: rangeEndMs,
+        diskId: diskId,
+        maxPoints: 1200,
+      );
+      if (_selectedDiskId == diskId) {
+        _selectedDiskHistory = hist;
+        notifyListeners();
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _fetchSelectedIfHistory(String ifId) async {
+    try {
+      final hist = await _api.getNetIfHistory(
+        fromMs: rangeStartMs,
+        toMs: rangeEndMs,
+        ifId: ifId,
+        maxPoints: 1200,
+      );
+      if (_selectedIfId == ifId) {
+        _selectedIfHistory = hist;
+        notifyListeners();
+      }
+    } catch (_) {}
+  }
+
   Future<void> _fetchLiveFallback() async {
     try {
       final snapshot = await _api.getLiveSnapshot();
       _liveProcesses = snapshot.processes;
+      _updateKnownDevices(snapshot.disks, snapshot.interfaces);
       if (_isLive && _samples.isEmpty) {
         _samples = [snapshot.system];
       }
@@ -589,8 +824,10 @@ class MonitorController extends ChangeNotifier {
     final fromMs = rangeStartMs;
     final toMs = rangeEndMs;
     final (viewFrom, viewTo) = activeViewportMs;
+    final diskId = _perDeviceMetricsEnabled ? _selectedDiskId : null;
+    final ifId = _perDeviceMetricsEnabled ? _selectedIfId : null;
     try {
-      final results = await Future.wait([
+      final futures = <Future<dynamic>>[
         _api.getSystemHistory(fromMs: fromMs, toMs: toMs, maxPoints: 1200),
         _api.getTopApps(
           fromMs: viewFrom,
@@ -599,10 +836,37 @@ class MonitorController extends ChangeNotifier {
           limit: 100,
         ),
         _api.listPins(fromMs: fromMs, toMs: toMs),
-      ]);
+        if (diskId != null)
+          _api.getDiskHistory(
+            fromMs: fromMs,
+            toMs: toMs,
+            diskId: diskId,
+            maxPoints: 1200,
+          ),
+        if (ifId != null)
+          _api.getNetIfHistory(
+            fromMs: fromMs,
+            toMs: toMs,
+            ifId: ifId,
+            maxPoints: 1200,
+          ),
+      ];
+      final results = await Future.wait(futures);
       _samples = results[0] as List<SystemSample>;
       _historicalApps = results[1] as List<AppAggregate>;
       _pins = results[2] as List<TimelinePin>;
+      var nextIdx = 3;
+      if (diskId != null) {
+        if (_selectedDiskId == diskId) {
+          _selectedDiskHistory = results[nextIdx] as List<DiskSample>;
+        }
+        nextIdx++;
+      }
+      if (ifId != null) {
+        if (_selectedIfId == ifId) {
+          _selectedIfHistory = results[nextIdx] as List<NetIfSample>;
+        }
+      }
       _lastError = null;
     } catch (e) {
       _lastError = e.toString();
@@ -660,6 +924,7 @@ class MonitorController extends ChangeNotifier {
     switch (message) {
       case WsSnapshotMessage(:final snapshot):
         _liveProcesses = snapshot.processes;
+        _updateKnownDevices(snapshot.disks, snapshot.interfaces);
         final cutoff =
             snapshot.system.tsMs - activeRangeDuration.inMilliseconds;
         if (_samples.isEmpty || snapshot.system.tsMs > _samples.last.tsMs) {
@@ -668,6 +933,40 @@ class MonitorController extends ChangeNotifier {
               .toList();
           if (_samples.length > 1500) {
             _samples = _samples.sublist(_samples.length - 1500);
+          }
+        }
+        if (_perDeviceMetricsEnabled && _selectedDiskId != null) {
+          for (final d in snapshot.disks) {
+            if (d.diskId == _selectedDiskId) {
+              if (_selectedDiskHistory.isEmpty ||
+                  d.tsMs > _selectedDiskHistory.last.tsMs) {
+                _selectedDiskHistory = [..._selectedDiskHistory, d]
+                    .where((s) => s.tsMs >= cutoff)
+                    .toList();
+                if (_selectedDiskHistory.length > 1500) {
+                  _selectedDiskHistory = _selectedDiskHistory
+                      .sublist(_selectedDiskHistory.length - 1500);
+                }
+              }
+              break;
+            }
+          }
+        }
+        if (_perDeviceMetricsEnabled && _selectedIfId != null) {
+          for (final n in snapshot.interfaces) {
+            if (n.ifId == _selectedIfId) {
+              if (_selectedIfHistory.isEmpty ||
+                  n.tsMs > _selectedIfHistory.last.tsMs) {
+                _selectedIfHistory = [..._selectedIfHistory, n]
+                    .where((s) => s.tsMs >= cutoff)
+                    .toList();
+                if (_selectedIfHistory.length > 1500) {
+                  _selectedIfHistory = _selectedIfHistory
+                      .sublist(_selectedIfHistory.length - 1500);
+                }
+              }
+              break;
+            }
           }
         }
         if (_isLive && _customViewFromMs != null && _customViewToMs != null) {

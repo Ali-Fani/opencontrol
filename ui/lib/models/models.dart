@@ -466,20 +466,146 @@ class HealthStatus {
   }
 }
 
+class DiskSample {
+  const DiskSample({
+    required this.tsMs,
+    required this.diskId,
+    required this.label,
+    required this.readBps,
+    required this.writeBps,
+    this.raidGroup,
+    this.isRaidVirtual = false,
+  });
+
+  final int tsMs;
+  final String diskId;
+  final String label;
+  final int readBps;
+  final int writeBps;
+  final String? raidGroup;
+  final bool isRaidVirtual;
+
+  int get totalBps => readBps + writeBps;
+
+  factory DiskSample.fromJson(Map<String, dynamic> json) {
+    return DiskSample(
+      tsMs: (json['ts_ms'] as num? ?? 0).toInt(),
+      diskId: json['disk_id'] as String? ?? '',
+      label: json['label'] as String? ?? '',
+      readBps: (json['read_bps'] as num? ?? 0).toInt(),
+      writeBps: (json['write_bps'] as num? ?? 0).toInt(),
+      raidGroup: json['raid_group'] as String?,
+      isRaidVirtual: json['is_raid_virtual'] as bool? ?? false,
+    );
+  }
+}
+
+class NetIfSample {
+  const NetIfSample({
+    required this.tsMs,
+    required this.ifId,
+    required this.label,
+    required this.rxBps,
+    required this.txBps,
+    this.parentIfId,
+    this.ifKind,
+    this.description,
+  });
+
+  final int tsMs;
+  final String ifId;
+  final String label;
+  final int rxBps;
+  final int txBps;
+  final String? parentIfId;
+  final String? ifKind;
+  final String? description;
+
+  int get totalBps => rxBps + txBps;
+
+  factory NetIfSample.fromJson(Map<String, dynamic> json) {
+    return NetIfSample(
+      tsMs: (json['ts_ms'] as num? ?? 0).toInt(),
+      ifId: json['if_id'] as String? ?? '',
+      label: json['label'] as String? ?? '',
+      rxBps: (json['rx_bps'] as num? ?? 0).toInt(),
+      txBps: (json['tx_bps'] as num? ?? 0).toInt(),
+      parentIfId: json['parent_if_id'] as String?,
+      ifKind: json['if_kind'] as String?,
+      description: json['description'] as String?,
+    );
+  }
+}
+
+class PerDeviceConfig {
+  const PerDeviceConfig({
+    this.enabled = false,
+    this.excludedDisks = const [],
+    this.excludedInterfaces = const [],
+  });
+
+  final bool enabled;
+  final List<String> excludedDisks;
+  final List<String> excludedInterfaces;
+
+  PerDeviceConfig copyWith({
+    bool? enabled,
+    List<String>? excludedDisks,
+    List<String>? excludedInterfaces,
+  }) {
+    return PerDeviceConfig(
+      enabled: enabled ?? this.enabled,
+      excludedDisks: excludedDisks ?? this.excludedDisks,
+      excludedInterfaces: excludedInterfaces ?? this.excludedInterfaces,
+    );
+  }
+
+  Map<String, dynamic> toJson() {
+    return {
+      'enabled': enabled,
+      'excluded_disks': excludedDisks,
+      'excluded_interfaces': excludedInterfaces,
+    };
+  }
+
+  factory PerDeviceConfig.fromJson(Map<String, dynamic> json) {
+    return PerDeviceConfig(
+      enabled: json['enabled'] as bool? ?? false,
+      excludedDisks: (json['excluded_disks'] as List<dynamic>? ?? const [])
+          .map((e) => e.toString())
+          .toList(),
+      excludedInterfaces:
+          (json['excluded_interfaces'] as List<dynamic>? ?? const [])
+              .map((e) => e.toString())
+              .toList(),
+    );
+  }
+}
+
 class LiveSnapshot {
   const LiveSnapshot({
     required this.system,
     required this.processes,
+    this.disks = const [],
+    this.interfaces = const [],
   });
 
   final SystemSample system;
   final List<RunningProcess> processes;
+  final List<DiskSample> disks;
+  final List<NetIfSample> interfaces;
 
   factory LiveSnapshot.fromJson(Map<String, dynamic> json) {
     return LiveSnapshot(
       system: SystemSample.fromJson(json['system'] as Map<String, dynamic>),
       processes: (json['processes'] as List<dynamic>? ?? const [])
           .map((e) => RunningProcess.fromJson(e as Map<String, dynamic>))
+          .toList(),
+      disks: (json['disks'] as List<dynamic>? ?? const [])
+          .map((e) => DiskSample.fromJson(e as Map<String, dynamic>))
+          .toList(),
+      interfaces: (json['interfaces'] as List<dynamic>? ?? const [])
+          .map((e) => NetIfSample.fromJson(e as Map<String, dynamic>))
           .toList(),
     );
   }

@@ -8,6 +8,8 @@ pub struct AppConfig {
     pub sample_interval_ms: u64,
     pub retention: RetentionConfig,
     pub modules: Vec<MonitorModuleConfig>,
+    #[serde(default)]
+    pub per_device_metrics: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +67,7 @@ impl AppConfig {
                 MonitorModuleConfig { kind: "temperature".into(), enabled: false, order: 6 },
                 MonitorModuleConfig { kind: "battery".into(), enabled: false, order: 7 },
             ],
+            per_device_metrics: false,
         }
     }
 }

@@ -15,7 +15,8 @@ use clap::Parser;
 use opencontrol_collectors::{IconCache, PrivacyWatcher, SystemCollector};
 use opencontrol_common::{
     AlertConfig, AlertMode, AppConfig, AppMetricSample, BinaryUpsertOutcome, CpuPriority,
-    EventType, LiveSnapshot, RunningProcess, SecurityEvent, Severity, TelemetryConfig, WsMessage,
+    EventType, LiveSnapshot, PerDeviceConfig, RunningProcess, SecurityEvent, Severity,
+    TelemetryConfig, WsMessage,
 };
 use opencontrol_storage::Storage;
 use tokio::sync::{RwLock, broadcast};
@@ -80,6 +81,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let telemetry_enabled = Arc::new(AtomicBool::new(initial_telemetry.enabled));
     let _sentry_guard = init_anonymous_sentry(telemetry_enabled.clone());
 
+    let per_device_path = config.data_dir.join("per_device_metrics.json");
+    let initial_per_device: PerDeviceConfig = std::fs::read_to_string(&per_device_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(PerDeviceConfig {
+            enabled: config.per_device_metrics,
+            ..Default::default()
+        });
+    let per_device_config = Arc::new(RwLock::new(initial_per_device));
+
     let auth_token = Arc::new(generate_auth_token()?);
     let token_path = config.data_dir.join("auth.token");
     if let Err(e) = std::fs::write(&token_path, auth_token.as_str()) {
@@ -88,8 +99,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(secs) = cli.smoke_test {
         tracing::info!(secs, data_dir = %config.data_dir.display(), "running OpenControl smoke test");
+        let per_device_snap = per_device_config.read().await.clone();
         for i in 0..secs.max(1) {
-            let snap = collect_once(collector.clone(), storage.clone(), ws_tx.clone()).await?;
+            let snap = collect_once(
+                collector.clone(),
+                storage.clone(),
+                ws_tx.clone(),
+                per_device_snap.clone(),
+            )
+            .await?;
             tracing::info!(
                 tick = i + 1,
                 cpu_pct = snap.system.cpu_pct,
@@ -115,11 +133,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let storage = storage.clone();
         let latest_snapshot = latest_snapshot.clone();
         let ws_tx = ws_tx.clone();
+        let per_device_config = per_device_config.clone();
         let interval = Duration::from_millis(config.sample_interval_ms.max(250));
         tokio::spawn(async move {
             loop {
                 let tick_start = Instant::now();
-                match collect_once(collector.clone(), storage.clone(), ws_tx.clone()).await {
+                let per_device_snap = per_device_config.read().await.clone();
+                match collect_once(
+                    collector.clone(),
+                    storage.clone(),
+                    ws_tx.clone(),
+                    per_device_snap,
+                )
+                .await
+                {
                     Ok(snap) => {
                         *latest_snapshot.write().await = Some(snap.clone());
                         let _ = ws_tx.send(WsMessage::Snapshot(snap));
@@ -211,6 +238,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         icon_cache: IconCache::new(),
         alert_config,
         telemetry_enabled,
+        per_device_config,
         auth_token,
     };
 
@@ -226,6 +254,7 @@ async fn collect_once(
     collector: Arc<Mutex<SystemCollector>>,
     storage: Storage,
     ws_tx: broadcast::Sender<WsMessage>,
+    per_device_cfg: PerDeviceConfig,
 ) -> Result<LiveSnapshot, String> {
     tokio::task::spawn_blocking(move || -> Result<LiveSnapshot, String> {
         let ts_ms = Utc::now().timestamp_millis();
@@ -233,12 +262,37 @@ async fn collect_once(
             let mut guard = collector
                 .lock()
                 .map_err(|e| format!("collector lock poisoned: {e}"))?;
-            guard.sample(ts_ms)
+            guard.sample_with_options(ts_ms, per_device_cfg.enabled)
         };
 
         storage
             .insert_system_sample(&tick.system)
             .map_err(|e| e.to_string())?;
+
+        if per_device_cfg.enabled {
+            let disks_to_store: Vec<_> = tick
+                .disks
+                .iter()
+                .filter(|d| !per_device_cfg.excluded_disks.contains(&d.disk_id))
+                .cloned()
+                .collect();
+            if !disks_to_store.is_empty() {
+                storage
+                    .insert_disk_samples(&disks_to_store)
+                    .map_err(|e| e.to_string())?;
+            }
+            let ifs_to_store: Vec<_> = tick
+                .interfaces
+                .iter()
+                .filter(|i| !per_device_cfg.excluded_interfaces.contains(&i.if_id))
+                .cloned()
+                .collect();
+            if !ifs_to_store.is_empty() {
+                storage
+                    .insert_net_if_samples(&ifs_to_store)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
 
         // Upsert binaries & aggregate per-binary metrics
         let mut path_to_binary_id: HashMap<String, i64> = HashMap::new();
@@ -457,6 +511,8 @@ async fn collect_once(
         Ok(LiveSnapshot {
             system: tick.system,
             processes: running_processes,
+            disks: tick.disks,
+            interfaces: tick.interfaces,
         })
     })
     .await

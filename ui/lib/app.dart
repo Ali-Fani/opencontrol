@@ -130,6 +130,8 @@ class _OpenControlAppState extends State<OpenControlApp> {
                                   children: [
                                     MonitorScreen(
                                       controller: widget.monitorController,
+                                      settingsController:
+                                          widget.settingsController,
                                     ),
                                     AppsScreen(
                                       api: widget.api,

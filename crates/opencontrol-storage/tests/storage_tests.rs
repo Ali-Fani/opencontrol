@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use opencontrol_common::config::{AppConfig, RetentionConfig};
 use opencontrol_common::models::{
-    AppMetricSample, BinaryUpsertOutcome, EventType, SecurityEvent, Severity, SortMetric,
-    SystemSample,
+    AppMetricSample, BinaryUpsertOutcome, DiskSample, EventType, NetIfSample, SecurityEvent,
+    Severity, SortMetric, SystemSample,
 };
 use opencontrol_storage::Storage;
 use rusqlite::Connection;
@@ -493,4 +493,148 @@ fn test_rules_upsert_list_and_delete() {
         .unwrap();
     assert_eq!(deleted, 1);
     assert_eq!(storage.list_rules(true).unwrap().len(), 1);
+}
+
+#[test]
+fn test_metrics_db_forward_migration_from_v0_preserves_data_and_wal() {
+    let dir = TempDirGuard::new("migration_v0");
+    let metrics_path = dir.path().join("metrics.db");
+
+    // Simulate a legacy v0 metrics.db (user_version = 0) with existing sys_metrics_1s data.
+    {
+        let conn = Connection::open(&metrics_path).expect("open legacy metrics.db");
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             CREATE TABLE sys_metrics_1s (
+                 ts_ms INTEGER PRIMARY KEY,
+                 cpu_pct REAL NOT NULL,
+                 mem_used_bytes INTEGER NOT NULL,
+                 mem_total_bytes INTEGER NOT NULL,
+                 disk_read_bps INTEGER NOT NULL,
+                 disk_write_bps INTEGER NOT NULL,
+                 net_rx_bps INTEGER NOT NULL,
+                 net_tx_bps INTEGER NOT NULL,
+                 gpu_pct REAL,
+                 temp_cpu_c REAL,
+                 temp_gpu_c REAL,
+                 process_count INTEGER NOT NULL
+             );
+             INSERT INTO sys_metrics_1s (
+                 ts_ms, cpu_pct, mem_used_bytes, mem_total_bytes,
+                 disk_read_bps, disk_write_bps, net_rx_bps, net_tx_bps,
+                 gpu_pct, temp_cpu_c, temp_gpu_c, process_count
+             ) VALUES (1700000000000, 15.0, 1000, 2000, 10, 20, 30, 40, NULL, NULL, NULL, 42);",
+        )
+        .expect("seed v0 table");
+    }
+
+    let storage = Storage::open(&make_config(&dir)).expect("open storage with migration");
+    let sys = storage
+        .query_system_history(1_699_999_999_000, 1_700_000_001_000, 10)
+        .expect("query migrated sys history");
+    assert_eq!(sys.len(), 1);
+    assert_eq!(sys[0].process_count, 42);
+
+    let conn = Connection::open(&metrics_path).expect("reopen metrics.db");
+    let user_version: i64 = conn
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .expect("query user_version");
+    assert_eq!(user_version, 1);
+
+    let journal_mode: String = conn
+        .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+        .expect("query journal_mode");
+    assert_eq!(journal_mode.to_lowercase(), "wal");
+}
+
+#[test]
+fn test_disk_and_net_if_history_rollups_and_pruning() {
+    let dir = TempDirGuard::new("per_device");
+    let storage = Storage::open(&make_config(&dir)).expect("open storage");
+
+    let base_ts = 1_700_000_000_000_i64;
+    let mut disk_samples = Vec::new();
+    let mut net_samples = Vec::new();
+    for i in 0..30 {
+        let ts = base_ts + i * 1_000;
+        disk_samples.push(DiskSample {
+            ts_ms: ts,
+            disk_id: "C:".into(),
+            label: "C:".into(),
+            read_bps: 1000 + i as u64,
+            write_bps: 2000 + i as u64,
+            raid_group: None,
+            is_raid_virtual: false,
+        });
+        disk_samples.push(DiskSample {
+            ts_ms: ts,
+            disk_id: "D:".into(),
+            label: "D:".into(),
+            read_bps: 500,
+            write_bps: 250,
+            raid_group: None,
+            is_raid_virtual: false,
+        });
+        net_samples.push(NetIfSample {
+            ts_ms: ts,
+            if_id: "Wi-Fi".into(),
+            label: "Wi-Fi".into(),
+            rx_bps: 10_000,
+            tx_bps: 5_000,
+            parent_if_id: None,
+            if_kind: None,
+            description: None,
+        });
+        net_samples.push(NetIfSample {
+            ts_ms: ts,
+            if_id: "Ethernet".into(),
+            label: "Ethernet".into(),
+            rx_bps: 1_000,
+            tx_bps: 500,
+            parent_if_id: None,
+            if_kind: None,
+            description: None,
+        });
+    }
+
+    storage.insert_disk_samples(&disk_samples).expect("insert disks");
+    storage.insert_net_if_samples(&net_samples).expect("insert net ifs");
+
+    // Filtered query for C: with downsampling
+    let c_only = storage
+        .query_disk_history(base_ts, base_ts + 29_000, Some("C:"), 10)
+        .expect("query C: history");
+    assert_eq!(c_only.len(), 10);
+    assert!(c_only.iter().all(|s| s.disk_id == "C:"));
+
+    // Unfiltered query returns both devices
+    let all_ifs = storage
+        .query_net_if_history(base_ts, base_ts + 29_000, None, 0)
+        .expect("query all net ifs");
+    assert_eq!(all_ifs.len(), 60);
+
+    // Run rollup & prune with 1s retention = 0 hours so 1s rows are pruned,
+    // while 10s rollup retains the 3 buckets per device.
+    let now_ms = base_ts + 3_600_000;
+    let retention = RetentionConfig {
+        raw_1s_hours: 0,
+        rollup_10s_days: 7,
+        rollup_1m_days: 30,
+        rollup_5m_days: 365,
+    };
+    storage
+        .run_rollup_and_prune(now_ms, &retention)
+        .expect("rollup and prune");
+
+    // Span > 1h queries 10s rollup (30s -> 3 buckets of 10s per device)
+    let rolled_c = storage
+        .query_disk_history(base_ts, base_ts + 7_200_000, Some("C:"), 0)
+        .expect("query rolled disk");
+    assert_eq!(rolled_c.len(), 3);
+
+    let rolled_wifi = storage
+        .query_net_if_history(base_ts, base_ts + 7_200_000, Some("Wi-Fi"), 0)
+        .expect("query rolled wifi");
+    assert_eq!(rolled_wifi.len(), 3);
 }

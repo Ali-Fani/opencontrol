@@ -14,6 +14,7 @@ import '../widgets/opencontrol_logo.dart';
 
 enum _SettingsSection {
   general('General', Icons.tune_rounded),
+  devices('Devices', Icons.devices_other_rounded),
   appearance('Appearance', Icons.palette_outlined),
   rulesData('Rules & Data', Icons.storage_outlined),
   service('Service Health', Icons.monitor_heart_outlined),
@@ -155,28 +156,37 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       ),
                     ],
                   ),
-                  const Spacer(),
-                  Container(
-                    padding: const EdgeInsets.all(4),
-                    decoration: BoxDecoration(
-                      color: theme.cardTheme.color,
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(
-                        color: theme.dividerTheme.color ?? Colors.white12,
-                      ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        for (final sec in _SettingsSection.values)
-                          _SectionTabButton(
-                            label: sec.label,
-                            icon: sec.icon,
-                            selected: _section == sec,
-                            accent: accent,
-                            onTap: () => setState(() => _section = sec),
+                  const SizedBox(width: 16),
+                  Flexible(
+                    child: Align(
+                      alignment: Alignment.centerRight,
+                      child: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Container(
+                          padding: const EdgeInsets.all(4),
+                          decoration: BoxDecoration(
+                            color: theme.cardTheme.color,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color:
+                                  theme.dividerTheme.color ?? Colors.white12,
+                            ),
                           ),
-                      ],
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              for (final sec in _SettingsSection.values)
+                                _SectionTabButton(
+                                  label: sec.label,
+                                  icon: sec.icon,
+                                  selected: _section == sec,
+                                  accent: accent,
+                                  onTap: () => setState(() => _section = sec),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
                     ),
                   ),
                 ],
@@ -189,6 +199,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 children: [
                   switch (_section) {
                     _SettingsSection.general => _buildGeneralSection(theme),
+                    _SettingsSection.devices => _buildDevicesSection(theme),
                     _SettingsSection.appearance =>
                       _buildAppearanceSection(theme),
                     _SettingsSection.rulesData =>
@@ -356,6 +367,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       'Prompt for confirmation before terminating running processes',
                   value: settings.confirmBeforeKill,
                   onChanged: settings.setConfirmBeforeKill,
+                ),
+                const Divider(height: 24),
+                _SettingSwitchRow(
+                  icon: Icons.device_hub_rounded,
+                  title: 'Per-disk & per-network metrics',
+                  subtitle:
+                      'Collect per-drive I/O and per-interface network history for breakdown & filtering',
+                  value: settings.perDeviceMetrics,
+                  onChanged: settings.setPerDeviceMetrics,
                 ),
                 const Divider(height: 24),
                 _SettingSwitchRow(
@@ -1463,5 +1483,544 @@ class _ThemePreviewCard extends StatelessWidget {
       ),
     );
   }
+}
 
+extension _DevicesSettingsSection on _SettingsScreenState {
+  Future<void> _renameDevice(
+    BuildContext context, {
+    required String aliasKey,
+    required String hardwareLabel,
+  }) async {
+    final settings = widget.settingsController;
+    final currentAlias = settings.deviceAlias(aliasKey);
+    final result = await showDialog<(String, String?)>(
+      context: context,
+      builder: (_) => _SettingsRenameDeviceDialog(
+        hardwareLabel: hardwareLabel,
+        initialAlias: currentAlias,
+      ),
+    );
+    if (result == null) return;
+    final (action, value) = result;
+    if (action == 'save') {
+      await settings.setDeviceAlias(aliasKey, value);
+    } else if (action == 'reset') {
+      await settings.setDeviceAlias(aliasKey, null);
+    }
+  }
+
+  Widget _buildDevicesSection(ThemeData theme) {
+    final settings = widget.settingsController;
+    final monitor = widget.monitorController;
+    final accent = theme.colorScheme.primary;
+    final liveDisks = {for (final d in monitor.allLiveDisks) d.diskId: d};
+    final liveIfs = {for (final n in monitor.allLiveInterfaces) n.ifId: n};
+    final diskIds = monitor.allKnownDiskIds;
+    final ifIds = monitor.allKnownIfIds;
+
+    final filterDriverIds = ifIds
+        .where(
+          (id) =>
+              id.contains('Filter Driver') || id.contains('Packet Driver'),
+        )
+        .toList();
+    final hasVisibleFilterDrivers = filterDriverIds.any(
+      (id) => !settings.isInterfaceHidden(id),
+    );
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Per-Device Telemetry',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Toggle individual physical disks, RAID arrays, and network interfaces. '
+                  'Disabled devices are hidden from Monitor and stop recording history to SQLite.',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 14),
+                _SettingSwitchRow(
+                  icon: Icons.device_hub_outlined,
+                  title: 'Enable per-disk & per-network metrics',
+                  subtitle: settings.perDeviceMetrics
+                      ? 'Collecting live and historical stats for enabled devices'
+                      : 'Disabled — zero extra collection or database writes',
+                  value: settings.perDeviceMetrics,
+                  onChanged: settings.setPerDeviceMetrics,
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Icon(
+                      Icons.info_outline_rounded,
+                      size: 14,
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        'Monitor shows only currently live devices; recently seen devices from history also appear here so you can rename or hide them.',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Physical Disks & RAID Arrays',
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            'Show or hide individual drives and detected RAID arrays',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (settings.excludedDisks.isNotEmpty)
+                      TextButton.icon(
+                        onPressed: settings.showAllDisks,
+                        icon: const Icon(Icons.visibility_outlined, size: 15),
+                        label: Text(
+                          'Show All (${settings.excludedDisks.length} hidden)',
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                if (!settings.perDeviceMetrics)
+                  Text(
+                    'Turn on per-device metrics above to discover and manage disks.',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  )
+                else if (diskIds.isEmpty)
+                  Text(
+                    'Waiting for disk telemetry from service...',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  )
+                else
+                  for (var i = 0; i < diskIds.length; i++) ...[
+                    if (i > 0) const Divider(height: 16),
+                    Builder(
+                      builder: (ctx) {
+                        final id = diskIds[i];
+                        final live = liveDisks[id];
+                        final hardwareLabel = monitor.diskLabelFor(id);
+                        final alias = settings.deviceAlias('disk:$id');
+                        final enabled = !settings.isDiskHidden(id);
+                        final isVirtual = live?.isRaidVirtual ?? false;
+                        final raidGroup = live?.raidGroup;
+                        final rateText = live != null
+                            ? 'R ${Formatters.bps(live.readBps)} · W ${Formatters.bps(live.writeBps)}'
+                            : 'Recent history only (not currently live)';
+                        final subtitle = alias != null && alias.isNotEmpty
+                            ? '$hardwareLabel · $rateText'
+                            : rateText;
+                        return _DeviceConfigRow(
+                          icon: isVirtual
+                              ? Icons.layers_outlined
+                              : Icons.disc_full_outlined,
+                          title: alias != null && alias.isNotEmpty
+                              ? alias
+                              : hardwareLabel,
+                          subtitle: subtitle,
+                          badge: raidGroup != null ? 'RAID' : null,
+                          accent: accent,
+                          enabled: enabled,
+                          onRename: () => _renameDevice(
+                            ctx,
+                            aliasKey: 'disk:$id',
+                            hardwareLabel: hardwareLabel,
+                          ),
+                          onToggle: (v) => settings.setDiskExcluded(id, !v),
+                        );
+                      },
+                    ),
+                  ],
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Network Interfaces',
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            'Hide virtual packet/filter drivers or unused adapters',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (hasVisibleFilterDrivers)
+                      OutlinedButton.icon(
+                        onPressed: () {
+                          final merged = {
+                            ...settings.excludedInterfaces,
+                            ...filterDriverIds,
+                          };
+                          settings.setExcludedInterfaces(merged);
+                        },
+                        icon: const Icon(Icons.filter_alt_off_outlined,
+                            size: 15),
+                        label: const Text('Hide Filter Drivers'),
+                      ),
+                    if (settings.excludedInterfaces.isNotEmpty) ...[
+                      const SizedBox(width: 8),
+                      TextButton.icon(
+                        onPressed: settings.showAllInterfaces,
+                        icon: const Icon(Icons.visibility_outlined, size: 15),
+                        label: Text(
+                          'Show All (${settings.excludedInterfaces.length} hidden)',
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 14),
+                if (!settings.perDeviceMetrics)
+                  Text(
+                    'Turn on per-device metrics above to discover and manage network interfaces.',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  )
+                else if (ifIds.isEmpty)
+                  Text(
+                    'Waiting for network interface telemetry from service...',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  )
+                else
+                  ...() {
+                    final ifIdSet = ifIds.toSet();
+                    final childrenByParent = <String, List<String>>{};
+                    final roots = <String>[];
+                    for (final id in ifIds) {
+                      final parent = liveIfs[id]?.parentIfId;
+                      if (parent != null && ifIdSet.contains(parent)) {
+                        childrenByParent.putIfAbsent(parent, () => []).add(id);
+                      } else {
+                        roots.add(id);
+                      }
+                    }
+
+                    final ordered = <(String id, bool isChild)>[];
+                    for (final root in roots) {
+                      ordered.add((root, false));
+                      for (final child in childrenByParent[root] ?? const <String>[]) {
+                        ordered.add((child, true));
+                      }
+                    }
+
+                    return <Widget>[
+                      for (var i = 0; i < ordered.length; i++) ...[
+                        if (i > 0) const Divider(height: 16),
+                        Builder(
+                          builder: (ctx) {
+                            final (id, isChild) = ordered[i];
+                            final live = liveIfs[id];
+                            final hardwareLabel = monitor.ifLabelFor(id);
+                            final alias = settings.deviceAlias('net:$id');
+                            final enabled = !settings.isInterfaceHidden(id);
+                            final desc = live?.description;
+                            final kind = live?.ifKind;
+                            final badge = switch (kind) {
+                              'physical' => 'PHYSICAL',
+                              'virtual' => 'VIRTUAL',
+                              'filter' => 'FILTER',
+                              _ => null,
+                            };
+                            final IconData icon;
+                            if (kind == 'filter') {
+                              icon = Icons.filter_alt_outlined;
+                            } else if (kind == 'virtual') {
+                              icon = Icons.hub_outlined;
+                            } else if (id.toLowerCase().contains('wi-fi') ||
+                                id.toLowerCase().contains('wifi')) {
+                              icon = Icons.wifi;
+                            } else {
+                              icon = Icons.settings_ethernet;
+                            }
+                            final rateText = live != null
+                                ? '↓ ${Formatters.bps(live.rxBps)} · ↑ ${Formatters.bps(live.txBps)}'
+                                : 'Recent history only (not currently live)';
+                            final parts = <String>[
+                              if (alias != null && alias.isNotEmpty)
+                                hardwareLabel,
+                              if (desc != null &&
+                                  desc.isNotEmpty &&
+                                  desc != hardwareLabel)
+                                desc,
+                              rateText,
+                            ];
+                            return Padding(
+                              padding: EdgeInsets.only(left: isChild ? 20 : 0),
+                              child: _DeviceConfigRow(
+                                icon: icon,
+                                title: alias != null && alias.isNotEmpty
+                                    ? alias
+                                    : hardwareLabel,
+                                subtitle: parts.join(' · '),
+                                badge: badge,
+                                accent: accent,
+                                enabled: enabled,
+                                onRename: () => _renameDevice(
+                                  ctx,
+                                  aliasKey: 'net:$id',
+                                  hardwareLabel: desc != null && desc.isNotEmpty
+                                      ? '$hardwareLabel — $desc'
+                                      : hardwareLabel,
+                                ),
+                                onToggle: (v) =>
+                                    settings.setInterfaceExcluded(id, !v),
+                              ),
+                            );
+                          },
+                        ),
+                      ],
+                    ];
+                  }(),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _DeviceConfigRow extends StatelessWidget {
+  const _DeviceConfigRow({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    this.badge,
+    required this.accent,
+    required this.enabled,
+    required this.onRename,
+    required this.onToggle,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final String? badge;
+  final Color accent;
+  final bool enabled;
+  final VoidCallback onRename;
+  final ValueChanged<bool> onToggle;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final muted = theme.colorScheme.onSurfaceVariant;
+    return Opacity(
+      opacity: enabled ? 1.0 : 0.62,
+      child: Row(
+        children: [
+          Icon(icon, size: 18, color: enabled ? accent : muted),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    if (badge != null) ...[
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 1,
+                        ),
+                        decoration: BoxDecoration(
+                          color: accent.withValues(alpha: 0.16),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Text(
+                          badge!,
+                          style: TextStyle(
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.w700,
+                            color: accent,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(color: muted),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          IconButton(
+            onPressed: onRename,
+            tooltip: 'Rename device',
+            icon: const Icon(Icons.edit_outlined, size: 16),
+            visualDensity: VisualDensity.compact,
+          ),
+          const SizedBox(width: 4),
+          Switch(value: enabled, onChanged: onToggle),
+        ],
+      ),
+    );
+  }
+}
+
+class _SettingsRenameDeviceDialog extends StatefulWidget {
+  const _SettingsRenameDeviceDialog({
+    required this.hardwareLabel,
+    required this.initialAlias,
+  });
+
+  final String hardwareLabel;
+  final String? initialAlias;
+
+  @override
+  State<_SettingsRenameDeviceDialog> createState() =>
+      _SettingsRenameDeviceDialogState();
+}
+
+class _SettingsRenameDeviceDialogState
+    extends State<_SettingsRenameDeviceDialog> {
+  late final TextEditingController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = TextEditingController(text: widget.initialAlias ?? '');
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final hasExisting =
+        widget.initialAlias != null && widget.initialAlias!.isNotEmpty;
+    return AlertDialog(
+      title: const Text('Rename Device'),
+      content: SizedBox(
+        width: 380,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              widget.hardwareLabel,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _ctrl,
+              autofocus: true,
+              decoration: const InputDecoration(
+                labelText: 'Custom alias',
+                hintText: 'e.g. OS NVMe, Games HDD, Home Wi-Fi',
+              ),
+              onSubmitted: (_) =>
+                  Navigator.of(context).pop(('save', _ctrl.text)),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        if (hasExisting)
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(('reset', null)),
+            child: const Text('Reset'),
+          ),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(('save', _ctrl.text)),
+          child: const Text('Save'),
+        ),
+      ],
+    );
+  }
 }

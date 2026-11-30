@@ -265,6 +265,43 @@ class OpenControlApiClient {
         .toList();
   }
 
+  Future<List<DiskSample>> getDiskHistory({
+    required int fromMs,
+    required int toMs,
+    String? diskId,
+    int maxPoints = 360,
+  }) async {
+    final query = <String, String>{
+      'from_ms': '$fromMs',
+      'to_ms': '$toMs',
+      'max_points': '$maxPoints',
+      if (diskId != null && diskId.isNotEmpty) 'disk_id': diskId,
+    };
+    final data = await _getJson('/history/disks', query) as List<dynamic>;
+    return data
+        .map((e) => DiskSample.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<List<NetIfSample>> getNetIfHistory({
+    required int fromMs,
+    required int toMs,
+    String? ifId,
+    int maxPoints = 360,
+  }) async {
+    final query = <String, String>{
+      'from_ms': '$fromMs',
+      'to_ms': '$toMs',
+      'max_points': '$maxPoints',
+      if (ifId != null && ifId.isNotEmpty) 'if_id': ifId,
+    };
+    final data =
+        await _getJson('/history/network-interfaces', query) as List<dynamic>;
+    return data
+        .map((e) => NetIfSample.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
   Future<List<AppAggregate>> getTopApps({
     required int fromMs,
     required int toMs,
@@ -406,6 +443,30 @@ class OpenControlApiClient {
 
   Future<void> setTelemetryEnabled(bool enabled) async {
     await _putJson('/telemetry/config', {'enabled': enabled});
+  }
+
+  Future<PerDeviceConfig> getPerDeviceConfig() async {
+    final data =
+        await _getJson('/settings/per-device-metrics') as Map<String, dynamic>;
+    return PerDeviceConfig.fromJson(data);
+  }
+
+  Future<PerDeviceConfig> updatePerDeviceConfig(PerDeviceConfig config) async {
+    final data = await _putJson(
+      '/settings/per-device-metrics',
+      config.toJson(),
+    ) as Map<String, dynamic>;
+    return PerDeviceConfig.fromJson(data);
+  }
+
+  Future<bool> getPerDeviceMetricsEnabled() async {
+    final cfg = await getPerDeviceConfig();
+    return cfg.enabled;
+  }
+
+  Future<bool> setPerDeviceMetricsEnabled(bool enabled) async {
+    final cfg = await updatePerDeviceConfig(PerDeviceConfig(enabled: enabled));
+    return cfg.enabled;
   }
 
   void dispose() {
