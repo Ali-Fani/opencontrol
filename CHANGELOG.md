@@ -5,6 +5,15 @@ All notable changes to OpenControl will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-02
+
+### Added
+- **Storage performance tests**: Added `test_query_and_rollup_performance_budget` and 470k-row `test_heavy_storage_query_and_rollup_stress` benchmarks in `opencontrol-storage`.
+
+### Fixed
+- **Exact-moment Disk/Network rates**: Paused moment inspection (`Apps at <time>`) and hover tooltips now query the exact active time bucket (`1s` / `10s` / `1m`) and display `B/s` rates so the bottom table matches the top metric card and hover tooltip.
+- **Incremental 60s SQLite rollups**: `run_rollup_and_prune` now rolls up only new buckets (`1s -> 10s -> 1m`) instead of scanning all historical rows every minute, eliminating periodic `opencontrol-service.exe` cached-read spikes and query lag.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added
