@@ -5,6 +5,19 @@ All notable changes to OpenControl will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-02
+
+### Added
+- **Per-device process attribution (Admin ETW)**: Optional user-mode Windows ETW (`DiskIo` / `TcpIp` / `UdpIp`) collector attributing individual physical drive and network interface I/O to specific processes, with SQLite schema v3 migration, rollups, and pruning.
+- **Service Privileges & Auto-Admin**: One-click **Run Service as Admin** (elevates `opencontrol-service.exe` via UAC without closing the UI) and **Install/Uninstall Auto-Admin Service** (Windows Task Scheduler `HighestAvailable` task) in Settings.
+- **Monitor Network column**: Added per-process **Network** column and sorting on the Monitor Network tab.
+- **Sentry diagnostics**: Added DSN status chip and **Send Test Report** button in Settings (`POST /api/v1/telemetry/test`).
+
+### Fixed
+- **Hover tooltip consistency & sorting**: Shows Read/Write (Disk) and Download/Upload (Network) consistently in both "All" and single-device views, and defensively sorts processes by the active metric descending.
+- **Timeline click-to-inspect**: Micro-drags (`<= 12px`) on the chart now trigger moment inspection instead of being ignored.
+- **Sentry reporting**: Moved Rust `sentry::init` outside `#[tokio::main]`, added `build.rs` (`cargo:rerun-if-env-changed=OPENCONTROL_SENTRY_DSN`) for CI cache invalidation, wired UI `ErrorReportingService.captureError`, and re-synced telemetry config on service reconnect.
+
 ## [0.2.1] - 2026-12-01
 
 ### Fixed
