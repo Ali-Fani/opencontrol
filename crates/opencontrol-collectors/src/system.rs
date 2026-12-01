@@ -11,6 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::BOOL;
 
 use crate::disk::DiskCollector;
+use crate::etw::{EtwCollector, is_process_elevated};
 use crate::gpu::GpuCollector;
 use crate::network::NetworkTopology;
 use crate::signature::{AsyncSignatureCache, BinaryMetadata};
@@ -27,6 +28,8 @@ pub struct CollectedProcess {
     pub mem_bytes: u64,
     pub disk_read_bps: u64,
     pub disk_write_bps: u64,
+    pub net_rx_bps: u64,
+    pub net_tx_bps: u64,
     pub gpu_pct: Option<f32>,
     pub is_app: bool,
     pub metadata: BinaryMetadata,
@@ -40,6 +43,11 @@ pub struct CollectorTick {
     pub exited_pids: Vec<(u32, String)>,
     pub disks: Vec<DiskSample>,
     pub interfaces: Vec<NetIfSample>,
+    /// `(pid, disk_id, read_bps, write_bps)` from ETW when elevated
+    pub app_disks: Vec<(u32, String, u64, u64)>,
+    /// `(pid, if_id, rx_bps, tx_bps)` from ETW when elevated
+    pub app_nets: Vec<(u32, String, u64, u64)>,
+    pub etw_active: bool,
 }
 
 /// Pluggable process lifecycle source (polling today, ETW in a future phase).
@@ -99,6 +107,8 @@ pub struct SystemCollector {
     gpu: GpuCollector,
     disk: Option<DiskCollector>,
     net_topology: Option<NetworkTopology>,
+    etw: Option<EtwCollector>,
+    etw_failed: bool,
     sig_cache: AsyncSignatureCache,
     event_source: Box<dyn ProcessEventSource>,
     last_sample_at: Instant,
@@ -122,6 +132,8 @@ impl SystemCollector {
             gpu: GpuCollector::new(),
             disk: None,
             net_topology: None,
+            etw: None,
+            etw_failed: false,
             sig_cache: AsyncSignatureCache::new(),
             event_source,
             last_sample_at: Instant::now(),
@@ -133,10 +145,15 @@ impl SystemCollector {
     }
 
     pub fn sample(&mut self, ts_ms: i64) -> CollectorTick {
-        self.sample_with_options(ts_ms, false)
+        self.sample_with_options(ts_ms, false, false)
     }
 
-    pub fn sample_with_options(&mut self, ts_ms: i64, collect_per_device: bool) -> CollectorTick {
+    pub fn sample_with_options(
+        &mut self,
+        ts_ms: i64,
+        collect_per_device: bool,
+        collect_etw: bool,
+    ) -> CollectorTick {
         let now = Instant::now();
         let elapsed_secs = now
             .duration_since(self.last_sample_at)
@@ -226,6 +243,34 @@ impl SystemCollector {
             Vec::new()
         };
 
+        if collect_per_device && collect_etw {
+            if self.etw.is_none() && !self.etw_failed && is_process_elevated() {
+                match EtwCollector::start() {
+                    Ok(c) => self.etw = Some(c),
+                    Err(e) => {
+                        eprintln!("ETW start failed: {:?}", e);
+                        self.etw_failed = true;
+                    }
+                }
+            }
+        } else {
+            self.etw = None;
+            self.etw_failed = false;
+        }
+
+        let etw_active = self.etw.is_some();
+        let etw_tick = if let Some(etw) = self.etw.as_ref() {
+            let empty_map = HashMap::new();
+            let ip_map = self
+                .net_topology
+                .as_ref()
+                .map(|t| t.ip_to_alias())
+                .unwrap_or(&empty_map);
+            etw.drain(elapsed_secs, ip_map)
+        } else {
+            Default::default()
+        };
+
         let mut total_disk_read: u64 = 0;
         let mut total_disk_write: u64 = 0;
 
@@ -254,6 +299,11 @@ impl SystemCollector {
             let name = proc.name().to_string_lossy().into_owned();
             let proc_cpu = (proc.cpu_usage() / num_cpus).clamp(0.0, 100.0);
             let proc_pid = pid.as_u32();
+            let (proc_net_rx, proc_net_tx) = etw_tick
+                .per_pid_total_net
+                .get(&proc_pid)
+                .copied()
+                .unwrap_or((0, 0));
 
             processes.push(CollectedProcess {
                 pid: proc_pid,
@@ -266,11 +316,24 @@ impl SystemCollector {
                 mem_bytes: proc.memory(),
                 disk_read_bps: proc_read_bps,
                 disk_write_bps: proc_write_bps,
+                net_rx_bps: proc_net_rx,
+                net_tx_bps: proc_net_tx,
                 gpu_pct: gpu_sample.per_pid_gpu_pct.get(&proc_pid).copied(),
                 is_app: app_pids.contains(&proc_pid),
                 metadata,
             });
         }
+
+        let app_disks = etw_tick
+            .per_pid_disk
+            .into_iter()
+            .map(|((pid, disk_id), (r, w))| (pid, disk_id, r, w))
+            .collect();
+        let app_nets = etw_tick
+            .per_pid_net
+            .into_iter()
+            .map(|((pid, if_id), (rx, tx))| (pid, if_id, rx, tx))
+            .collect();
 
         let (started_pids, exited_pids) = self.event_source.diff(&processes);
         let process_count = processes.len() as u32;
@@ -297,6 +360,9 @@ impl SystemCollector {
             exited_pids,
             disks,
             interfaces,
+            app_disks,
+            app_nets,
+            etw_active,
         }
     }
 }
@@ -370,6 +436,8 @@ mod tests {
             mem_bytes: 0,
             disk_read_bps: 0,
             disk_write_bps: 0,
+            net_rx_bps: 0,
+            net_tx_bps: 0,
             gpu_pct: None,
             is_app: false,
             metadata: BinaryMetadata::default(),
@@ -395,11 +463,11 @@ mod tests {
     #[test]
     fn system_collector_per_device_toggle_respects_flag() {
         let mut collector = SystemCollector::new();
-        let disabled_tick = collector.sample_with_options(1_700_000_000_000, false);
+        let disabled_tick = collector.sample_with_options(1_700_000_000_000, false, false);
         assert!(disabled_tick.disks.is_empty());
         assert!(disabled_tick.interfaces.is_empty());
 
-        let enabled_tick = collector.sample_with_options(1_700_000_001_000, true);
+        let enabled_tick = collector.sample_with_options(1_700_000_001_000, true, false);
         assert!(
             enabled_tick
                 .disks

@@ -24,6 +24,8 @@ class ErrorReportingService {
   bool _handlersInstalled = false;
 
   bool get isEnabled => _enabled;
+  bool get isDsnConfigured => kSentryDsn.isNotEmpty;
+  bool get isActive => _enabled && Sentry.isEnabled;
 
   /// Redacts Windows user profile paths such as `C:\Users\Alice\...`.
   static String scrubPii(String input) {
@@ -128,5 +130,14 @@ class ErrorReportingService {
   Future<void> captureError(Object error, [StackTrace? stackTrace]) async {
     if (!_enabled || !Sentry.isEnabled) return;
     await Sentry.captureException(error, stackTrace: stackTrace);
+  }
+
+  Future<bool> sendTestReport() async {
+    if (!isActive) return false;
+    await Sentry.captureMessage(
+      'OpenControl UI test error report',
+      level: SentryLevel.error,
+    );
+    return true;
   }
 }

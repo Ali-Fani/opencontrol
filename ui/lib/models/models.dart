@@ -281,6 +281,8 @@ class RunningProcess {
     required this.memBytes,
     required this.diskReadBps,
     required this.diskWriteBps,
+    this.netRxBps = 0,
+    this.netTxBps = 0,
     this.gpuPct,
     this.isApp = false,
     this.displayName,
@@ -300,6 +302,8 @@ class RunningProcess {
   final int memBytes;
   final int diskReadBps;
   final int diskWriteBps;
+  final int netRxBps;
+  final int netTxBps;
   final double? gpuPct;
   final bool isApp;
   final String? displayName;
@@ -308,6 +312,7 @@ class RunningProcess {
   final String? signerCn;
 
   int get totalDiskBps => diskReadBps + diskWriteBps;
+  int get totalNetBps => netRxBps + netTxBps;
 
   factory RunningProcess.fromJson(Map<String, dynamic> json) {
     return RunningProcess(
@@ -322,6 +327,8 @@ class RunningProcess {
       memBytes: (json['mem_bytes'] as num).toInt(),
       diskReadBps: (json['disk_read_bps'] as num).toInt(),
       diskWriteBps: (json['disk_write_bps'] as num).toInt(),
+      netRxBps: (json['net_rx_bps'] as num?)?.toInt() ?? 0,
+      netTxBps: (json['net_tx_bps'] as num?)?.toInt() ?? 0,
       gpuPct: (json['gpu_pct'] as num?)?.toDouble(),
       isApp: json['is_app'] as bool? ?? false,
       displayName: json['display_name'] as String?,
@@ -439,6 +446,9 @@ class HealthStatus {
     required this.binaryCount,
     required this.eventCount,
     required this.activeModules,
+    this.isElevated = false,
+    this.etwActive = false,
+    this.sentryConfigured = false,
   });
 
   final String version;
@@ -449,6 +459,9 @@ class HealthStatus {
   final int binaryCount;
   final int eventCount;
   final List<String> activeModules;
+  final bool isElevated;
+  final bool etwActive;
+  final bool sentryConfigured;
 
   factory HealthStatus.fromJson(Map<String, dynamic> json) {
     return HealthStatus(
@@ -462,6 +475,9 @@ class HealthStatus {
       activeModules: (json['active_modules'] as List<dynamic>? ?? const [])
           .map((e) => e.toString())
           .toList(),
+      isElevated: json['is_elevated'] as bool? ?? false,
+      etwActive: json['etw_active'] as bool? ?? false,
+      sentryConfigured: json['sentry_configured'] as bool? ?? false,
     );
   }
 }
@@ -540,21 +556,25 @@ class NetIfSample {
 class PerDeviceConfig {
   const PerDeviceConfig({
     this.enabled = false,
+    this.etwEnabled = false,
     this.excludedDisks = const [],
     this.excludedInterfaces = const [],
   });
 
   final bool enabled;
+  final bool etwEnabled;
   final List<String> excludedDisks;
   final List<String> excludedInterfaces;
 
   PerDeviceConfig copyWith({
     bool? enabled,
+    bool? etwEnabled,
     List<String>? excludedDisks,
     List<String>? excludedInterfaces,
   }) {
     return PerDeviceConfig(
       enabled: enabled ?? this.enabled,
+      etwEnabled: etwEnabled ?? this.etwEnabled,
       excludedDisks: excludedDisks ?? this.excludedDisks,
       excludedInterfaces: excludedInterfaces ?? this.excludedInterfaces,
     );
@@ -563,6 +583,7 @@ class PerDeviceConfig {
   Map<String, dynamic> toJson() {
     return {
       'enabled': enabled,
+      'etw_enabled': etwEnabled,
       'excluded_disks': excludedDisks,
       'excluded_interfaces': excludedInterfaces,
     };
@@ -571,6 +592,7 @@ class PerDeviceConfig {
   factory PerDeviceConfig.fromJson(Map<String, dynamic> json) {
     return PerDeviceConfig(
       enabled: json['enabled'] as bool? ?? false,
+      etwEnabled: json['etw_enabled'] as bool? ?? false,
       excludedDisks: (json['excluded_disks'] as List<dynamic>? ?? const [])
           .map((e) => e.toString())
           .toList(),

@@ -1,11 +1,14 @@
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::NO_ERROR;
 use windows::Win32::NetworkManagement::IpHelper::{
-    FreeMibTable, GetIfTable2, MIB_IF_TABLE2,
+    FreeMibTable, GetIfTable2, GetUnicastIpAddressTable, MIB_IF_TABLE2,
+    MIB_UNICASTIPADDRESS_TABLE,
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC};
 
 const TOPOLOGY_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -124,27 +127,30 @@ impl Drop for MibTableGuard {
     }
 }
 
-fn query_windows_nic_rows() -> Vec<RawNicRow> {
+fn query_windows_nic_rows() -> (Vec<RawNicRow>, HashMap<u64, String>) {
     let mut table_ptr: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
     let status = unsafe { GetIfTable2(&mut table_ptr) };
     if status != NO_ERROR || table_ptr.is_null() {
-        return Vec::new();
+        return (Vec::new(), HashMap::new());
     }
     let _guard = MibTableGuard(table_ptr);
 
     let table = unsafe { &*table_ptr };
     let count = table.NumEntries as usize;
     if count == 0 {
-        return Vec::new();
+        return (Vec::new(), HashMap::new());
     }
 
     let rows = unsafe { std::slice::from_raw_parts(table.Table.as_ptr(), count) };
     let mut out = Vec::with_capacity(count);
+    let mut luid_to_alias = HashMap::with_capacity(count);
     for row in rows {
         let alias = utf16_z_to_string(&row.Alias);
         if alias.is_empty() {
             continue;
         }
+        let luid_val = unsafe { row.InterfaceLuid.Value };
+        luid_to_alias.insert(luid_val, alias.clone());
         let description = utf16_z_to_string(&row.Description);
         let flags = row.InterfaceAndOperStatusFlags._bitfield;
         let is_hardware = (flags & 0x01) != 0;
@@ -162,11 +168,61 @@ fn query_windows_nic_rows() -> Vec<RawNicRow> {
             mac,
         });
     }
-    out
+    (out, luid_to_alias)
+}
+
+struct UnicastTableGuard(*mut MIB_UNICASTIPADDRESS_TABLE);
+
+impl Drop for UnicastTableGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                FreeMibTable(self.0 as *const _);
+            }
+        }
+    }
+}
+
+fn query_ip_to_alias(luid_to_alias: &HashMap<u64, String>) -> HashMap<IpAddr, String> {
+    let mut map = HashMap::new();
+    if luid_to_alias.is_empty() {
+        return map;
+    }
+    let mut table_ptr: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+    let status = unsafe { GetUnicastIpAddressTable(AF_UNSPEC, &mut table_ptr) };
+    if status != NO_ERROR || table_ptr.is_null() {
+        return map;
+    }
+    let _guard = UnicastTableGuard(table_ptr);
+
+    let table = unsafe { &*table_ptr };
+    let count = table.NumEntries as usize;
+    if count == 0 {
+        return map;
+    }
+    let rows = unsafe { std::slice::from_raw_parts(table.Table.as_ptr(), count) };
+    for row in rows {
+        let luid_val = unsafe { row.InterfaceLuid.Value };
+        let Some(alias) = luid_to_alias.get(&luid_val) else {
+            continue;
+        };
+        let family = unsafe { row.Address.si_family };
+        if family == AF_INET {
+            let s_addr = unsafe { row.Address.Ipv4.sin_addr.S_un.S_addr };
+            let ip = IpAddr::V4(Ipv4Addr::from(s_addr.to_ne_bytes()));
+            map.insert(ip, alias.clone());
+        } else if family == AF_INET6 {
+            let bytes = unsafe { row.Address.Ipv6.sin6_addr.u.Byte };
+            let ip = IpAddr::V6(Ipv6Addr::from(bytes));
+            map.insert(ip, alias.clone());
+        }
+    }
+    map
 }
 
 pub struct NetworkTopology {
     meta_by_alias: HashMap<String, NicMeta>,
+    ip_to_alias: HashMap<IpAddr, String>,
     last_refreshed: Option<Instant>,
 }
 
@@ -174,6 +230,7 @@ impl NetworkTopology {
     pub fn new() -> Self {
         let mut topo = Self {
             meta_by_alias: HashMap::new(),
+            ip_to_alias: HashMap::new(),
             last_refreshed: None,
         };
         topo.refresh_if_stale();
@@ -188,13 +245,18 @@ impl NetworkTopology {
         if !stale {
             return;
         }
-        let rows = query_windows_nic_rows();
+        let (rows, luid_to_alias) = query_windows_nic_rows();
         self.meta_by_alias = classify_nic_rows(&rows);
+        self.ip_to_alias = query_ip_to_alias(&luid_to_alias);
         self.last_refreshed = Some(Instant::now());
     }
 
     pub fn meta_for(&self, alias: &str) -> Option<&NicMeta> {
         self.meta_by_alias.get(alias)
+    }
+
+    pub fn ip_to_alias(&self) -> &HashMap<IpAddr, String> {
+        &self.ip_to_alias
     }
 }
 

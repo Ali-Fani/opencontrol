@@ -16,6 +16,7 @@ class SettingsController extends ChangeNotifier {
   static const _runKey =
       r'HKCU\Software\Microsoft\Windows\CurrentVersion\Run';
   static const _runValueName = 'OpenControl';
+  static const _serviceTaskName = 'OpenControlService';
 
   bool _launchAtStartup = false;
   bool _startMinimized = false;
@@ -24,6 +25,10 @@ class SettingsController extends ChangeNotifier {
   bool _showTrayIcon = true;
   bool _confirmBeforeKill = true;
   bool _perDeviceMetrics = false;
+  bool _etwPerDeviceAttribution = false;
+  bool _restartingService = false;
+  bool _serviceTaskInstalled = false;
+  bool _installingService = false;
   bool _anonymousErrorReporting = false;
   bool _errorReportingPrompted = false;
   bool _autoCheckUpdates = true;
@@ -53,6 +58,10 @@ class SettingsController extends ChangeNotifier {
   bool get showTrayIcon => _showTrayIcon;
   bool get confirmBeforeKill => _confirmBeforeKill;
   bool get perDeviceMetrics => _perDeviceMetrics;
+  bool get etwPerDeviceAttribution => _etwPerDeviceAttribution;
+  bool get restartingService => _restartingService;
+  bool get serviceTaskInstalled => _serviceTaskInstalled;
+  bool get installingService => _installingService;
   bool get anonymousErrorReporting => _anonymousErrorReporting;
   bool get errorReportingPrompted => _errorReportingPrompted;
   bool get autoCheckUpdates => _autoCheckUpdates;
@@ -73,6 +82,7 @@ class SettingsController extends ChangeNotifier {
   String? get lastSaveError => _lastSaveError;
   PerDeviceConfig get perDeviceConfig => PerDeviceConfig(
         enabled: _perDeviceMetrics,
+        etwEnabled: _etwPerDeviceAttribution,
         excludedDisks: _excludedDisks.toList(),
         excludedInterfaces: _excludedInterfaces.toList(),
       );
@@ -106,6 +116,8 @@ class SettingsController extends ChangeNotifier {
           _showTrayIcon = decoded['show_tray_icon'] as bool? ?? true;
           _confirmBeforeKill = decoded['confirm_before_kill'] as bool? ?? true;
           _perDeviceMetrics = decoded['per_device_metrics'] as bool? ?? false;
+          _etwPerDeviceAttribution =
+              decoded['etw_per_device_attribution'] as bool? ?? false;
           _anonymousErrorReporting =
               decoded['anonymous_error_reporting'] as bool? ?? false;
           _errorReportingPrompted =
@@ -202,6 +214,7 @@ class SettingsController extends ChangeNotifier {
         );
         _launchAtStartup = res.exitCode == 0;
       } catch (_) {}
+      await refreshServiceTaskStatus();
     }
 
     _loaded = true;
@@ -213,6 +226,7 @@ class SettingsController extends ChangeNotifier {
       _monitorController!.onConnectedResync = () {
         if (_loaded) {
           _syncPerDeviceConfig();
+          _api?.setTelemetryEnabled(_anonymousErrorReporting).catchError((_) {});
         }
       };
     }
@@ -254,6 +268,7 @@ class SettingsController extends ChangeNotifier {
         'show_tray_icon': _showTrayIcon,
         'confirm_before_kill': _confirmBeforeKill,
         'per_device_metrics': _perDeviceMetrics,
+        'etw_per_device_attribution': _etwPerDeviceAttribution,
         'anonymous_error_reporting': _anonymousErrorReporting,
         'error_reporting_prompted': _errorReportingPrompted,
         'auto_check_updates': _autoCheckUpdates,
@@ -271,8 +286,9 @@ class SettingsController extends ChangeNotifier {
       await _settingsFile.writeAsString(jsonEncode(payload));
       _lastSaveError = null;
       return true;
-    } catch (e) {
+    } catch (e, st) {
       _lastSaveError = e.toString();
+      ErrorReportingService.instance.captureError(e, st);
       return false;
     }
   }
@@ -397,6 +413,214 @@ class SettingsController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> setEtwPerDeviceAttribution(bool value) async {
+    _etwPerDeviceAttribution = value;
+    await _saveToDisk();
+    _syncPerDeviceConfig();
+    notifyListeners();
+  }
+
+  static String _xmlEscape(String s) => s
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;')
+      .replaceAll("'", '&apos;');
+
+  Future<void> refreshServiceTaskStatus() async {
+    if (!Platform.isWindows) return;
+    try {
+      final res = await Process.run(
+        'schtasks',
+        ['/Query', '/TN', _serviceTaskName],
+      );
+      _serviceTaskInstalled = res.exitCode == 0;
+    } catch (_) {
+      _serviceTaskInstalled = false;
+    }
+    notifyListeners();
+  }
+
+  Future<bool> installElevatedServiceTask() async {
+    if (!Platform.isWindows || _installingService) return false;
+    _installingService = true;
+    notifyListeners();
+    File? tempXml;
+    try {
+      final exeDir = File(Platform.resolvedExecutable).parent.path;
+      final serviceExe = File('$exeDir\\opencontrol-service.exe');
+      if (!await serviceExe.exists()) {
+        return false;
+      }
+
+      final xml = '''<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>${_xmlEscape(serviceExe.path)}</Command>
+      <WorkingDirectory>${_xmlEscape(exeDir)}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>''';
+
+      tempXml = File('${Directory.systemTemp.path}\\opencontrol_service_task.xml');
+      await tempXml.writeAsString(xml);
+
+      final launched = await _windowChannel.invokeMethod<bool>(
+        'launchElevated',
+        {
+          'path': 'schtasks.exe',
+          'args': '/Create /TN "$_serviceTaskName" /XML "${tempXml.path}" /F',
+          'workingDir': exeDir,
+        },
+      );
+      if (launched != true) {
+        return false;
+      }
+
+      await Future<void>.delayed(const Duration(milliseconds: 900));
+      await refreshServiceTaskStatus();
+      if (_serviceTaskInstalled &&
+          !(_monitorController?.health?.isElevated ?? false)) {
+        await restartServiceElevated();
+      }
+      return _serviceTaskInstalled;
+    } catch (_) {
+      return false;
+    } finally {
+      try {
+        if (tempXml != null && await tempXml.exists()) {
+          await tempXml.delete();
+        }
+      } catch (_) {}
+      _installingService = false;
+      notifyListeners();
+    }
+  }
+
+  Future<bool> uninstallElevatedServiceTask() async {
+    if (!Platform.isWindows || _installingService) return false;
+    _installingService = true;
+    notifyListeners();
+    try {
+      final exeDir = File(Platform.resolvedExecutable).parent.path;
+      final launched = await _windowChannel.invokeMethod<bool>(
+        'launchElevated',
+        {
+          'path': 'schtasks.exe',
+          'args': '/Delete /TN "$_serviceTaskName" /F',
+          'workingDir': exeDir,
+        },
+      );
+      if (launched != true) {
+        return false;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 900));
+      await refreshServiceTaskStatus();
+      return !_serviceTaskInstalled;
+    } catch (_) {
+      return false;
+    } finally {
+      _installingService = false;
+      notifyListeners();
+    }
+  }
+
+  Future<bool> restartServiceElevated() async {
+    if (!Platform.isWindows || _restartingService) return false;
+    _restartingService = true;
+    notifyListeners();
+    try {
+      final exeDir = File(Platform.resolvedExecutable).parent.path;
+      final serviceExe = File('$exeDir\\opencontrol-service.exe');
+      if (!await serviceExe.exists()) {
+        return false;
+      }
+
+      try {
+        await _api?.shutdownService();
+      } catch (_) {}
+      await Future<void>.delayed(const Duration(milliseconds: 450));
+
+      var launched = false;
+      if (_serviceTaskInstalled) {
+        try {
+          final taskRun = await Process.run(
+            'schtasks',
+            ['/Run', '/TN', _serviceTaskName],
+          );
+          launched = taskRun.exitCode == 0;
+        } catch (_) {}
+      }
+
+      if (!launched) {
+        launched = (await _windowChannel.invokeMethod<bool>(
+              'launchElevated',
+              {
+                'path': serviceExe.path,
+                'args': '',
+                'workingDir': exeDir,
+              },
+            )) ==
+            true;
+      }
+
+      if (!launched) {
+        try {
+          await Process.start(
+            serviceExe.path,
+            const [],
+            workingDirectory: exeDir,
+            mode: ProcessStartMode.detached,
+          );
+        } catch (_) {}
+        return false;
+      }
+
+      for (var i = 0; i < 15; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 400));
+        try {
+          if (_api != null) {
+            final h = await _api!.getHealth();
+            await _monitorController?.refreshHealth();
+            _syncPerDeviceConfig();
+            return h.isElevated;
+          }
+        } catch (_) {}
+      }
+      await _monitorController?.refreshHealth();
+      return _monitorController?.health?.isElevated ?? false;
+    } catch (_) {
+      return false;
+    } finally {
+      _restartingService = false;
+      notifyListeners();
+    }
+  }
+
   Future<void> setDiskExcluded(String id, bool excluded) async {
     final changed =
         excluded ? _excludedDisks.add(id) : _excludedDisks.remove(id);
@@ -481,6 +705,13 @@ class SettingsController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<({bool uiSent, bool serviceSent})> sendTestErrorReport() async {
+    final uiSent = await ErrorReportingService.instance.sendTestReport();
+    final serviceSent =
+        _api != null ? await _api!.sendTestTelemetryReport() : false;
+    return (uiSent: uiSent, serviceSent: serviceSent);
+  }
+
   Future<void> setCloseToTray(bool value) async {
     _closeToTray = value;
     await _saveToDisk();
@@ -559,6 +790,7 @@ class SettingsController extends ChangeNotifier {
     _showTrayIcon = true;
     _confirmBeforeKill = true;
     _perDeviceMetrics = false;
+    _etwPerDeviceAttribution = false;
     _defaultTimeRange = TimeRangePreset.m5;
     _defaultTabIndex = 0;
     _deviceAliases = {};

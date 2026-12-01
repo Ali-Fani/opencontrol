@@ -306,17 +306,25 @@ class OpenControlApiClient {
     required int fromMs,
     required int toMs,
     SortMetric sortBy = SortMetric.cpu,
+    String? diskId,
+    String? ifId,
     int limit = 100,
   }) async {
     final data = await _getJson('/history/apps', {
       'from_ms': '$fromMs',
       'to_ms': '$toMs',
       'sort': sortBy.wireName,
+      if (diskId != null && diskId.isNotEmpty) 'disk_id': diskId,
+      if (ifId != null && ifId.isNotEmpty) 'if_id': ifId,
       'limit': '$limit',
     }) as List<dynamic>;
     return data
         .map((e) => AppAggregate.fromJson(e as Map<String, dynamic>))
         .toList();
+  }
+
+  Future<void> shutdownService() async {
+    await _postJson('/service/shutdown', const {});
   }
 
   Future<List<BinaryInfo>> listBinaries({
@@ -443,6 +451,15 @@ class OpenControlApiClient {
 
   Future<void> setTelemetryEnabled(bool enabled) async {
     await _putJson('/telemetry/config', {'enabled': enabled});
+  }
+
+  Future<bool> sendTestTelemetryReport() async {
+    try {
+      await _postJson('/telemetry/test', const {});
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<PerDeviceConfig> getPerDeviceConfig() async {

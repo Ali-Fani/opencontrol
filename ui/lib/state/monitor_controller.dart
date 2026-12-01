@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 
 import '../models/models.dart';
 import '../services/api_client.dart';
+import '../services/error_reporting_service.dart';
 
 enum MonitorTab {
   cpu('CPU', '%'),
@@ -253,6 +254,7 @@ class MonitorController extends ChangeNotifier {
   Stream<SecurityEvent> get alertToasts => _alertToastController.stream;
   List<SecurityEvent> get recentEvents => _recentEvents;
   HealthStatus? get health => _health;
+  bool get etwActive => _health?.etwActive ?? false;
 
   int? get selectedBinaryId => _selectedBinaryId;
   BinaryDetail? get selectedBinaryDetail => _selectedBinaryDetail;
@@ -656,6 +658,9 @@ class MonitorController extends ChangeNotifier {
     if (diskId != null && _perDeviceMetricsEnabled) {
       await _fetchSelectedDiskHistory(diskId);
     }
+    if (!_isLive) {
+      unawaited(_refreshHistoricalAppsForCurrentWindow());
+    }
   }
 
   Future<void> setSelectedIfId(String? ifId) async {
@@ -668,6 +673,9 @@ class MonitorController extends ChangeNotifier {
     notifyListeners();
     if (ifId != null && _perDeviceMetricsEnabled) {
       await _fetchSelectedIfHistory(ifId);
+    }
+    if (!_isLive) {
+      unawaited(_refreshHistoricalAppsForCurrentWindow());
     }
   }
 
@@ -698,9 +706,10 @@ class MonitorController extends ChangeNotifier {
       }
       _selectedDiskHistory = list;
       _diskHistoryError = null;
-    } catch (e) {
+    } catch (e, st) {
       if (gen != _diskHistoryGen || _selectedDiskId != diskId) return;
       _diskHistoryError = e.toString();
+      ErrorReportingService.instance.captureError(e, st);
     } finally {
       if (gen == _diskHistoryGen && _selectedDiskId == diskId) {
         _loadingDiskHistory = false;
@@ -736,9 +745,10 @@ class MonitorController extends ChangeNotifier {
       }
       _selectedIfHistory = list;
       _ifHistoryError = null;
-    } catch (e) {
+    } catch (e, st) {
       if (gen != _ifHistoryGen || _selectedIfId != ifId) return;
       _ifHistoryError = e.toString();
+      ErrorReportingService.instance.captureError(e, st);
     } finally {
       if (gen == _ifHistoryGen && _selectedIfId == ifId) {
         _loadingIfHistory = false;
@@ -860,11 +870,14 @@ class MonitorController extends ChangeNotifier {
         fromMs: tsMs - 3000,
         toMs: tsMs + 3000,
         sortBy: _sortMetricForTab(_activeTab),
+        diskId: _activeEtwDiskId(),
+        ifId: _activeEtwIfId(),
         limit: 100,
       );
       _lastError = null;
-    } catch (e) {
+    } catch (e, st) {
       _lastError = e.toString();
+      ErrorReportingService.instance.captureError(e, st);
     } finally {
       _loadingHistory = false;
       notifyListeners();
@@ -914,6 +927,8 @@ class MonitorController extends ChangeNotifier {
           fromMs: viewFrom,
           toMs: viewTo,
           sortBy: _sortMetricForTab(_activeTab),
+          diskId: _activeEtwDiskId(),
+          ifId: _activeEtwIfId(),
           limit: 100,
         ),
         _api.listPins(fromMs: fromMs, toMs: toMs),
@@ -922,12 +937,23 @@ class MonitorController extends ChangeNotifier {
       _historicalApps = results[1] as List<AppAggregate>;
       _pins = results[2] as List<TimelinePin>;
       _lastError = null;
-    } catch (e) {
+    } catch (e, st) {
       _lastError = e.toString();
+      ErrorReportingService.instance.captureError(e, st);
     } finally {
       _loadingHistory = false;
       notifyListeners();
     }
+  }
+
+  String? _activeEtwDiskId() {
+    if (!etwActive || !_perDeviceMetricsEnabled) return null;
+    return _activeTab == MonitorTab.disk ? _selectedDiskId : null;
+  }
+
+  String? _activeEtwIfId() {
+    if (!etwActive || !_perDeviceMetricsEnabled) return null;
+    return _activeTab == MonitorTab.network ? _selectedIfId : null;
   }
 
   Future<void> _refreshHistoricalAppsForCurrentWindow() async {
@@ -937,6 +963,8 @@ class MonitorController extends ChangeNotifier {
         fromMs: fromMs,
         toMs: toMs,
         sortBy: _sortMetricForTab(_activeTab),
+        diskId: _activeEtwDiskId(),
+        ifId: _activeEtwIfId(),
         limit: 100,
       );
       notifyListeners();
@@ -944,7 +972,10 @@ class MonitorController extends ChangeNotifier {
   }
 
   Future<List<AppAggregate>> getAppsAtMoment(int tsMs) async {
-    final key = '${_activeTab.name}_${tsMs ~/ 2000}';
+    final diskId = _activeEtwDiskId();
+    final ifId = _activeEtwIfId();
+    final devKey = diskId ?? ifId ?? 'all';
+    final key = '${_activeTab.name}_${devKey}_${tsMs ~/ 2000}';
     final cached = _hoverAppsCache[key];
     if (cached != null) return cached;
 
@@ -953,6 +984,8 @@ class MonitorController extends ChangeNotifier {
         fromMs: tsMs - 2000,
         toMs: tsMs + 2000,
         sortBy: _sortMetricForTab(_activeTab),
+        diskId: diskId,
+        ifId: ifId,
         limit: 150,
       );
       if (_hoverAppsCache.length >= 60) {
@@ -1079,8 +1112,9 @@ class MonitorController extends ChangeNotifier {
     notifyListeners();
     try {
       _selectedBinaryDetail = await _api.getBinaryDetail(binaryId);
-    } catch (e) {
+    } catch (e, st) {
       _lastError = e.toString();
+      ErrorReportingService.instance.captureError(e, st);
     } finally {
       _loadingDetail = false;
       notifyListeners();

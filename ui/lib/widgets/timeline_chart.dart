@@ -25,6 +25,7 @@ class TimelineChart extends StatefulWidget {
     required this.pins,
     required this.accentColor,
     this.isDeviceFiltered = false,
+    this.etwActive = false,
     this.onRangeSelected,
     this.onViewportChanged,
     this.onMomentTapped,
@@ -45,6 +46,7 @@ class TimelineChart extends StatefulWidget {
   final List<TimelinePin> pins;
   final Color accentColor;
   final bool isDeviceFiltered;
+  final bool etwActive;
   final void Function(int fromMs, int toMs)? onRangeSelected;
   final void Function(int fromMs, int toMs)? onViewportChanged;
   final void Function(int tsMs, int viewStartMs, int viewEndMs)? onMomentTapped;
@@ -179,7 +181,8 @@ class _TimelineChartState extends State<TimelineChart>
         _hasAnimatedLiveVal = true;
       }
     }
-    if (widget.isDeviceFiltered != oldWidget.isDeviceFiltered) {
+    if (widget.isDeviceFiltered != oldWidget.isDeviceFiltered ||
+        widget.etwActive != oldWidget.etwActive) {
       _hoverFetchDebounce?.cancel();
       _hoverRequestedBucket = null;
       _hoverApps = const [];
@@ -206,7 +209,7 @@ class _TimelineChartState extends State<TimelineChart>
   }
 
   void _scheduleHoverAppsFetch(SystemSample? sample) {
-    if (widget.isDeviceFiltered ||
+    if ((widget.isDeviceFiltered && !widget.etwActive) ||
         sample == null ||
         widget.loadHoverApps == null) {
       _hoverFetchDebounce?.cancel();
@@ -429,24 +432,44 @@ class _TimelineChartState extends State<TimelineChart>
                         });
                       },
                       onHorizontalDragEnd: (_) {
-                        if (_dragStartX != null &&
-                            _dragCurrentX != null &&
-                            (_dragCurrentX! - _dragStartX!).abs() > 12) {
-                          final leftX = math.min(_dragStartX!, _dragCurrentX!);
-                          final rightX = math.max(_dragStartX!, _dragCurrentX!);
-                          final fromMs = _xToTsMs(
-                            leftX,
-                            chartWidth,
-                            viewStart,
-                            viewEnd,
-                          );
-                          final toMs = _xToTsMs(
-                            rightX,
-                            chartWidth,
-                            viewStart,
-                            viewEnd,
-                          );
-                          widget.onRangeSelected?.call(fromMs, toMs);
+                        if (_dragStartX != null && _dragCurrentX != null) {
+                          if ((_dragCurrentX! - _dragStartX!).abs() > 12) {
+                            final leftX = math.min(_dragStartX!, _dragCurrentX!);
+                            final rightX = math.max(_dragStartX!, _dragCurrentX!);
+                            final fromMs = _xToTsMs(
+                              leftX,
+                              chartWidth,
+                              viewStart,
+                              viewEnd,
+                            );
+                            final toMs = _xToTsMs(
+                              rightX,
+                              chartWidth,
+                              viewStart,
+                              viewEnd,
+                            );
+                            widget.onRangeSelected?.call(fromMs, toMs);
+                          } else {
+                            final tapped = _nearestSample(
+                              _dragCurrentX!,
+                              chartWidth,
+                              visible,
+                              viewStart,
+                              viewEnd,
+                            );
+                            final tsMs = tapped?.tsMs ??
+                                _xToTsMs(
+                                  _dragCurrentX!,
+                                  chartWidth,
+                                  viewStart,
+                                  viewEnd,
+                                );
+                            widget.onMomentTapped?.call(
+                              tsMs,
+                              viewStart.round(),
+                              viewEnd.round(),
+                            );
+                          }
                         }
                         setState(() {
                           _dragStartX = null;
@@ -498,6 +521,7 @@ class _TimelineChartState extends State<TimelineChart>
                                   _formatValue(_valueFor(hoveredSample)),
                               activeTab: widget.activeTab,
                               isDeviceFiltered: widget.isDeviceFiltered,
+                              etwActive: widget.etwActive,
                               apps: _hoverApps,
                               loadingApps: _loadingHoverApps,
                               hoverX: hoverOffset.dx,
@@ -624,6 +648,7 @@ class _HoverTooltip extends StatelessWidget {
     required this.valueText,
     required this.activeTab,
     required this.isDeviceFiltered,
+    required this.etwActive,
     required this.apps,
     required this.loadingApps,
     required this.hoverX,
@@ -636,6 +661,7 @@ class _HoverTooltip extends StatelessWidget {
   final String valueText;
   final MonitorTab activeTab;
   final bool isDeviceFiltered;
+  final bool etwActive;
   final List<AppAggregate> apps;
   final bool loadingApps;
   final double hoverX;
@@ -662,8 +688,19 @@ class _HoverTooltip extends StatelessWidget {
         ? hoverX - cardWidth - 14
         : hoverX + 14;
 
-    final topApps = apps.take(5).toList();
-    final otherCount = math.max(0, apps.length - topApps.length);
+    final sortedApps = List<AppAggregate>.from(apps)
+      ..sort((a, b) {
+        final cmp = switch (activeTab) {
+          MonitorTab.cpu || MonitorTab.gpu => b.avgCpuPct.compareTo(a.avgCpuPct),
+          MonitorTab.memory => b.avgMemBytes.compareTo(a.avgMemBytes),
+          MonitorTab.disk => b.totalDiskBytes.compareTo(a.totalDiskBytes),
+          MonitorTab.network => b.totalNetBytes.compareTo(a.totalNetBytes),
+        };
+        if (cmp != 0) return cmp;
+        return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+      });
+    final topApps = sortedApps.take(5).toList();
+    final otherCount = math.max(0, sortedApps.length - topApps.length);
 
     return Positioned(
       left: left.clamp(8.0, math.max(8.0, totalWidth - cardWidth - 8.0)),
@@ -715,7 +752,8 @@ class _HoverTooltip extends StatelessWidget {
                 ],
               ),
               const SizedBox(height: 8),
-              if (isDeviceFiltered) ...[
+              if (activeTab == MonitorTab.disk ||
+                  activeTab == MonitorTab.network) ...[
                 _TooltipMetricRow(
                   label: activeTab == MonitorTab.network ? 'Download' : 'Read',
                   value: activeTab == MonitorTab.network
@@ -734,76 +772,84 @@ class _HoverTooltip extends StatelessWidget {
                   color: theme.colorScheme.onSurface.withValues(alpha: 0.08),
                 ),
                 const SizedBox(height: 5),
-                Text(
-                  'Per-process I/O is system-wide only · Click to inspect',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                    fontSize: 10.5,
-                  ),
-                ),
-              ] else if (topApps.isEmpty)
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 4),
-                  child: Text(
-                    loadingApps
-                        ? 'Loading top processes...'
-                        : 'Click graph to inspect moment',
+                if (isDeviceFiltered && !etwActive)
+                  Text(
+                    'Enable Admin ETW in Settings for per-app I/O',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: theme.textTheme.labelSmall?.copyWith(
                       color: theme.colorScheme.onSurfaceVariant,
+                      fontSize: 10.5,
                     ),
                   ),
-                )
-              else ...[
-                for (final app in topApps)
+              ],
+              if (!isDeviceFiltered || etwActive) ...[
+                if (topApps.isEmpty)
                   Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 2.5),
-                    child: Row(
-                      children: [
-                        AppIcon(
-                          binaryId: app.binaryId,
-                          size: 15,
-                          isSigned: app.isSigned,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            app.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.bodySmall?.copyWith(
-                              fontWeight: FontWeight.w500,
-                              fontSize: 12,
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    child: Text(
+                      loadingApps
+                          ? 'Loading top processes...'
+                          : (isDeviceFiltered
+                              ? 'No attributed process activity'
+                              : 'Click graph to inspect moment'),
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  )
+                else ...[
+                  for (final app in topApps)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 2.5),
+                      child: Row(
+                        children: [
+                          AppIcon(
+                            binaryId: app.binaryId,
+                            size: 15,
+                            isSigned: app.isSigned,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              app.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                fontWeight: FontWeight.w500,
+                                fontSize: 12,
+                              ),
                             ),
                           ),
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          _formatAppValue(app),
-                          style: theme.textTheme.labelSmall?.copyWith(
-                            color: theme.colorScheme.onSurfaceVariant,
-                            fontWeight: FontWeight.w600,
+                          const SizedBox(width: 8),
+                          Text(
+                            _formatAppValue(app),
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
+                    ),
+                  const SizedBox(height: 6),
+                  Divider(
+                    height: 1,
+                    color: theme.colorScheme.onSurface.withValues(alpha: 0.08),
+                  ),
+                  const SizedBox(height: 5),
+                  Text(
+                    otherCount > 0
+                        ? 'Click here on graph to inspect ($otherCount more)'
+                        : 'Click here on graph to inspect',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                      fontSize: 10.5,
                     ),
                   ),
-                const SizedBox(height: 6),
-                Divider(
-                  height: 1,
-                  color: theme.colorScheme.onSurface.withValues(alpha: 0.08),
-                ),
-                const SizedBox(height: 5),
-                Text(
-                  otherCount > 0
-                      ? 'Click graph to see $otherCount others'
-                      : 'Click graph to inspect moment',
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                    fontSize: 10.5,
-                  ),
-                ),
+                ],
               ],
             ],
             ),

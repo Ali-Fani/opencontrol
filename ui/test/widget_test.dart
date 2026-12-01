@@ -252,8 +252,96 @@ void main() {
         expect(find.text('Write'), findsOneWidget);
         expect(find.text('1.0 KB/s'), findsOneWidget);
         expect(
-          find.text('Per-process I/O is system-wide only · Click to inspect'),
+          find.text('Enable Admin ETW in Settings for per-app I/O'),
           findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'shows sorted per-device processes when isDeviceFiltered and etwActive are true',
+      (tester) async {
+        var loadHoverCalled = false;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 600,
+                height: 360,
+                child: TimelineChart(
+                  samples: samples,
+                  rangeStartMs: startMs,
+                  rangeEndMs: endMs,
+                  viewStartMs: startMs,
+                  viewEndMs: endMs,
+                  isLive: false,
+                  activeTab: MonitorTab.disk,
+                  isDeviceFiltered: true,
+                  etwActive: true,
+                  pins: const [],
+                  accentColor: Colors.blue,
+                  loadHoverApps: (_) async {
+                    loadHoverCalled = true;
+                    return const [
+                      AppAggregate(
+                        binaryId: 1,
+                        name: 'low_io.exe',
+                        path: r'C:\low_io.exe',
+                        company: null,
+                        signerCn: null,
+                        isSigned: true,
+                        avgCpuPct: 1.0,
+                        maxCpuPct: 2.0,
+                        avgMemBytes: 1024,
+                        maxMemBytes: 2048,
+                        totalDiskReadBytes: 4096,
+                        totalDiskWriteBytes: 0,
+                        totalNetRxBytes: 0,
+                        totalNetTxBytes: 0,
+                        maxInstanceCount: 1,
+                      ),
+                      AppAggregate(
+                        binaryId: 2,
+                        name: 'high_io.exe',
+                        path: r'C:\high_io.exe',
+                        company: null,
+                        signerCn: null,
+                        isSigned: true,
+                        avgCpuPct: 1.0,
+                        maxCpuPct: 2.0,
+                        avgMemBytes: 1024,
+                        maxMemBytes: 2048,
+                        totalDiskReadBytes: 40960,
+                        totalDiskWriteBytes: 0,
+                        totalNetRxBytes: 0,
+                        totalNetTxBytes: 0,
+                        maxInstanceCount: 1,
+                      ),
+                    ];
+                  },
+                ),
+              ),
+            ),
+          ),
+        );
+
+        final gesture =
+            await tester.createGesture(kind: PointerDeviceKind.mouse);
+        await gesture.addPointer(location: Offset.zero);
+        addTearDown(gesture.removePointer);
+
+        final chartBox = tester.getRect(find.byType(TimelineChart));
+        await gesture.moveTo(Offset(chartBox.center.dx, chartBox.top + 80));
+        await tester.pump(const Duration(milliseconds: 150));
+
+        expect(loadHoverCalled, isTrue);
+        expect(find.text('Read'), findsOneWidget);
+        expect(find.text('Write'), findsOneWidget);
+        expect(find.text('high_io.exe'), findsOneWidget);
+        expect(find.text('low_io.exe'), findsOneWidget);
+        expect(
+          tester.getTopLeft(find.text('high_io.exe')).dy,
+          lessThan(tester.getTopLeft(find.text('low_io.exe')).dy),
         );
       },
     );
@@ -317,8 +405,11 @@ void main() {
         await tester.pump(const Duration(milliseconds: 150));
 
         expect(loadHoverCalled, isTrue);
+        expect(find.text('Read'), findsOneWidget);
+        expect(find.text('2.0 KB/s'), findsOneWidget);
+        expect(find.text('Write'), findsOneWidget);
         expect(find.text('backup_tool.exe'), findsOneWidget);
-        expect(find.text('1.0 KB/s'), findsOneWidget);
+        expect(find.text('1.0 KB/s'), findsNWidgets(2));
         expect(find.text('4.0 KB/s'), findsNothing);
       },
     );

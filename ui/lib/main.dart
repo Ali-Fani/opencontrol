@@ -27,6 +27,20 @@ Future<void> _ensureBundledServiceRunning() async {
       // Service is not listening yet; launch it detached.
     }
 
+    try {
+      final q = await Process.run(
+        'schtasks',
+        ['/Query', '/TN', 'OpenControlService'],
+      );
+      if (q.exitCode == 0) {
+        final r = await Process.run(
+          'schtasks',
+          ['/Run', '/TN', 'OpenControlService'],
+        );
+        if (r.exitCode == 0) return;
+      }
+    } catch (_) {}
+
     await Process.start(
       serviceExe.path,
       const [],

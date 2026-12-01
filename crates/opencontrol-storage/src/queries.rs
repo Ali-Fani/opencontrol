@@ -3,9 +3,9 @@ use std::collections::HashMap;
 use chrono::Utc;
 use opencontrol_common::config::RetentionConfig;
 use opencontrol_common::models::{
-    AppAggregate, AppMetricSample, AppRule, BinaryDetail, BinaryInfo, BinaryUpsertOutcome,
-    DiskSample, EventType, NetIfSample, SecurityEvent, Severity, SortMetric, SystemSample,
-    TimelinePin,
+    AppAggregate, AppDiskMetricSample, AppMetricSample, AppNetMetricSample, AppRule, BinaryDetail,
+    BinaryInfo, BinaryUpsertOutcome, DiskSample, EventType, NetIfSample, SecurityEvent, Severity,
+    SortMetric, SystemSample, TimelinePin,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params, types::Value};
 
@@ -628,6 +628,60 @@ impl Storage {
         Ok(())
     }
 
+    /// Insert a batch of 1s per-disk per-binary metric samples (from ETW) in a single transaction.
+    pub fn insert_app_disk_samples(&self, samples: &[AppDiskMetricSample]) -> Result<()> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_metrics()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO app_disk_metrics_1s (
+                    ts_ms, disk_id, binary_id, read_bps, write_bps
+                ) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for s in samples {
+                stmt.execute(params![
+                    s.ts_ms,
+                    s.disk_id,
+                    s.binary_id,
+                    s.read_bps as i64,
+                    s.write_bps as i64,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Insert a batch of 1s per-interface per-binary metric samples (from ETW) in a single transaction.
+    pub fn insert_app_net_samples(&self, samples: &[AppNetMetricSample]) -> Result<()> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_metrics()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO app_net_metrics_1s (
+                    ts_ms, if_id, binary_id, rx_bps, tx_bps
+                ) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for s in samples {
+                stmt.execute(params![
+                    s.ts_ms,
+                    s.if_id,
+                    s.binary_id,
+                    s.rx_bps as i64,
+                    s.tx_bps as i64,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Insert a security event and return its assigned row ID.
     pub fn insert_event(&self, event: &SecurityEvent) -> Result<i64> {
         let conn = self.lock_events()?;
@@ -786,6 +840,207 @@ impl Storage {
             |s| &s.if_id,
             |s| s.ts_ms,
         ))
+    }
+
+    /// Query top applications attributed to a specific physical `disk_id` over `[from_ms, to_ms]`.
+    pub fn query_top_apps_for_disk(
+        &self,
+        from_ms: i64,
+        to_ms: i64,
+        disk_id: &str,
+        limit: usize,
+    ) -> Result<Vec<AppAggregate>> {
+        self.query_top_apps_for_device(
+            from_ms,
+            to_ms,
+            disk_id,
+            limit,
+            true,
+        )
+    }
+
+    /// Query top applications attributed to a specific network `if_id` over `[from_ms, to_ms]`.
+    pub fn query_top_apps_for_net_if(
+        &self,
+        from_ms: i64,
+        to_ms: i64,
+        if_id: &str,
+        limit: usize,
+    ) -> Result<Vec<AppAggregate>> {
+        self.query_top_apps_for_device(
+            from_ms,
+            to_ms,
+            if_id,
+            limit,
+            false,
+        )
+    }
+
+    fn query_top_apps_for_device(
+        &self,
+        from_ms: i64,
+        to_ms: i64,
+        device_id: &str,
+        limit: usize,
+        is_disk: bool,
+    ) -> Result<Vec<AppAggregate>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let span_ms = (to_ms - from_ms).max(0);
+        let (t1s, t10s, t1m, id_col, col_a, col_b) = if is_disk {
+            (
+                "app_disk_metrics_1s",
+                "app_disk_metrics_10s",
+                "app_disk_metrics_1m",
+                "disk_id",
+                "read_bps",
+                "write_bps",
+            )
+        } else {
+            (
+                "app_net_metrics_1s",
+                "app_net_metrics_10s",
+                "app_net_metrics_1m",
+                "if_id",
+                "rx_bps",
+                "tx_bps",
+            )
+        };
+        let (preferred_table, interval_secs) = if span_ms <= ONE_HOUR_MS {
+            (t1s, 1i64)
+        } else if span_ms <= 24 * ONE_HOUR_MS {
+            (t10s, 10i64)
+        } else {
+            (t1m, 60i64)
+        };
+
+        let run_query = |conn: &Connection, table: &str, secs: i64| -> Result<Vec<RawAppAggregate>> {
+            let sql = format!(
+                "SELECT binary_id,
+                        COALESCE(SUM({col_a}), 0) * ?4 AS total_a,
+                        COALESCE(SUM({col_b}), 0) * ?4 AS total_b
+                 FROM {table}
+                 WHERE ts_ms >= ?1 AND ts_ms <= ?2 AND {id_col} = ?3
+                 GROUP BY binary_id
+                 ORDER BY (total_a + total_b) DESC, binary_id ASC
+                 LIMIT ?5"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                params![from_ms, to_ms, device_id, secs, limit as i64],
+                |row| {
+                    let a: i64 = row.get(1)?;
+                    let b: i64 = row.get(2)?;
+                    let va = a.max(0) as u64;
+                    let vb = b.max(0) as u64;
+                    Ok(RawAppAggregate {
+                        binary_id: row.get(0)?,
+                        avg_cpu_pct: 0.0,
+                        max_cpu_pct: 0.0,
+                        avg_mem_bytes: 0,
+                        max_mem_bytes: 0,
+                        total_disk_read_bytes: if is_disk { va } else { 0 },
+                        total_disk_write_bytes: if is_disk { vb } else { 0 },
+                        total_net_rx_bytes: if is_disk { 0 } else { va },
+                        total_net_tx_bytes: if is_disk { 0 } else { vb },
+                        max_instance_count: 1,
+                    })
+                },
+            )?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        };
+
+        let raw_aggs = {
+            let conn = self.lock_metrics()?;
+            let mut aggs = run_query(&conn, preferred_table, interval_secs)?;
+            if aggs.is_empty() && preferred_table != t1s {
+                aggs = run_query(&conn, t1s, 1)?;
+            }
+            aggs
+        };
+
+        self.attach_binary_metadata(raw_aggs)
+    }
+
+    fn attach_binary_metadata(&self, raw_aggs: Vec<RawAppAggregate>) -> Result<Vec<AppAggregate>> {
+        if raw_aggs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let meta_map = {
+            let conn = self.lock_metadata()?;
+            let placeholders: Vec<String> = (1..=raw_aggs.len()).map(|i| format!("?{i}")).collect();
+            let sql = format!(
+                "SELECT id, path, name, sha256, file_size, company, description,
+                        file_version, signer_cn, is_signed, first_seen_ms, last_seen_ms
+                 FROM binaries
+                 WHERE id IN ({})",
+                placeholders.join(", ")
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let params_vec: Vec<Value> = raw_aggs
+                .iter()
+                .map(|a| Value::Integer(a.binary_id))
+                .collect();
+            let rows = stmt.query_map(rusqlite::params_from_iter(params_vec), row_to_binary_info)?;
+            let mut map = HashMap::with_capacity(raw_aggs.len());
+            for r in rows {
+                let info = r?;
+                map.insert(info.id, info);
+            }
+            map
+        };
+
+        let result = raw_aggs
+            .into_iter()
+            .map(|agg| {
+                if let Some(info) = meta_map.get(&agg.binary_id) {
+                    AppAggregate {
+                        binary_id: agg.binary_id,
+                        name: info.name.clone(),
+                        path: info.path.clone(),
+                        company: info.company.clone(),
+                        signer_cn: info.signer_cn.clone(),
+                        is_signed: info.is_signed,
+                        avg_cpu_pct: agg.avg_cpu_pct,
+                        max_cpu_pct: agg.max_cpu_pct,
+                        avg_mem_bytes: agg.avg_mem_bytes,
+                        max_mem_bytes: agg.max_mem_bytes,
+                        total_disk_read_bytes: agg.total_disk_read_bytes,
+                        total_disk_write_bytes: agg.total_disk_write_bytes,
+                        total_net_rx_bytes: agg.total_net_rx_bytes,
+                        total_net_tx_bytes: agg.total_net_tx_bytes,
+                        max_instance_count: agg.max_instance_count,
+                    }
+                } else {
+                    AppAggregate {
+                        binary_id: agg.binary_id,
+                        name: format!("binary_{}", agg.binary_id),
+                        path: String::new(),
+                        company: None,
+                        signer_cn: None,
+                        is_signed: false,
+                        avg_cpu_pct: agg.avg_cpu_pct,
+                        max_cpu_pct: agg.max_cpu_pct,
+                        avg_mem_bytes: agg.avg_mem_bytes,
+                        max_mem_bytes: agg.max_mem_bytes,
+                        total_disk_read_bytes: agg.total_disk_read_bytes,
+                        total_disk_write_bytes: agg.total_disk_write_bytes,
+                        total_net_rx_bytes: agg.total_net_rx_bytes,
+                        total_net_tx_bytes: agg.total_net_tx_bytes,
+                        max_instance_count: agg.max_instance_count,
+                    }
+                }
+            })
+            .collect();
+
+        Ok(result)
     }
 
     /// Aggregate top applications over `[from_ms, to_ms]` and join binary metadata.
@@ -1329,6 +1584,66 @@ impl Storage {
                 [],
             )?;
 
+            // Rollup 1s -> 10s (app_disk)
+            tx.execute(
+                "INSERT OR REPLACE INTO app_disk_metrics_10s (
+                    ts_ms, disk_id, binary_id, read_bps, write_bps
+                )
+                SELECT (ts_ms / 10000) * 10000 AS bucket_ts,
+                       disk_id,
+                       binary_id,
+                       CAST(AVG(read_bps) AS INTEGER),
+                       CAST(AVG(write_bps) AS INTEGER)
+                FROM app_disk_metrics_1s
+                GROUP BY bucket_ts, disk_id, binary_id",
+                [],
+            )?;
+
+            // Rollup 10s -> 1m (app_disk)
+            tx.execute(
+                "INSERT OR REPLACE INTO app_disk_metrics_1m (
+                    ts_ms, disk_id, binary_id, read_bps, write_bps
+                )
+                SELECT (ts_ms / 60000) * 60000 AS bucket_ts,
+                       disk_id,
+                       binary_id,
+                       CAST(AVG(read_bps) AS INTEGER),
+                       CAST(AVG(write_bps) AS INTEGER)
+                FROM app_disk_metrics_10s
+                GROUP BY bucket_ts, disk_id, binary_id",
+                [],
+            )?;
+
+            // Rollup 1s -> 10s (app_net)
+            tx.execute(
+                "INSERT OR REPLACE INTO app_net_metrics_10s (
+                    ts_ms, if_id, binary_id, rx_bps, tx_bps
+                )
+                SELECT (ts_ms / 10000) * 10000 AS bucket_ts,
+                       if_id,
+                       binary_id,
+                       CAST(AVG(rx_bps) AS INTEGER),
+                       CAST(AVG(tx_bps) AS INTEGER)
+                FROM app_net_metrics_1s
+                GROUP BY bucket_ts, if_id, binary_id",
+                [],
+            )?;
+
+            // Rollup 10s -> 1m (app_net)
+            tx.execute(
+                "INSERT OR REPLACE INTO app_net_metrics_1m (
+                    ts_ms, if_id, binary_id, rx_bps, tx_bps
+                )
+                SELECT (ts_ms / 60000) * 60000 AS bucket_ts,
+                       if_id,
+                       binary_id,
+                       CAST(AVG(rx_bps) AS INTEGER),
+                       CAST(AVG(tx_bps) AS INTEGER)
+                FROM app_net_metrics_10s
+                GROUP BY bucket_ts, if_id, binary_id",
+                [],
+            )?;
+
             // Prune expired rows
             tx.execute(
                 "DELETE FROM sys_metrics_1s WHERE ts_ms < ?1",
@@ -1376,6 +1691,30 @@ impl Storage {
             )?;
             tx.execute(
                 "DELETE FROM net_if_metrics_1m WHERE ts_ms < ?1",
+                params![cutoff_1m],
+            )?;
+            tx.execute(
+                "DELETE FROM app_disk_metrics_1s WHERE ts_ms < ?1",
+                params![cutoff_1s],
+            )?;
+            tx.execute(
+                "DELETE FROM app_disk_metrics_10s WHERE ts_ms < ?1",
+                params![cutoff_10s],
+            )?;
+            tx.execute(
+                "DELETE FROM app_disk_metrics_1m WHERE ts_ms < ?1",
+                params![cutoff_1m],
+            )?;
+            tx.execute(
+                "DELETE FROM app_net_metrics_1s WHERE ts_ms < ?1",
+                params![cutoff_1s],
+            )?;
+            tx.execute(
+                "DELETE FROM app_net_metrics_10s WHERE ts_ms < ?1",
+                params![cutoff_10s],
+            )?;
+            tx.execute(
+                "DELETE FROM app_net_metrics_1m WHERE ts_ms < ?1",
                 params![cutoff_1m],
             )?;
 

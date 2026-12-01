@@ -4,11 +4,13 @@
 #include <dwmapi.h>
 #include <flutter/standard_method_codec.h>
 #include <flutter_windows.h>
+#include <shellapi.h>
 #include <windowsx.h>
 
 #include <algorithm>
 #include <cwchar>
 #include <optional>
+#include <string>
 
 #include "flutter/generated_plugin_registrant.h"
 #include "resource.h"
@@ -245,6 +247,48 @@ bool FlutterWindow::OnCreate() {
             RemoveTrayIcon();
           }
           result->Success();
+        } else if (method == "launchElevated") {
+          std::string path_utf8;
+          std::string args_utf8;
+          std::string dir_utf8;
+          if (const auto* map =
+                  std::get_if<flutter::EncodableMap>(call.arguments())) {
+            auto get_str = [map](const char* key) -> std::string {
+              auto it = map->find(flutter::EncodableValue(key));
+              if (it != map->end()) {
+                if (const auto* v = std::get_if<std::string>(&it->second)) {
+                  return *v;
+                }
+              }
+              return {};
+            };
+            path_utf8 = get_str("path");
+            args_utf8 = get_str("args");
+            dir_utf8 = get_str("workingDir");
+          }
+          if (path_utf8.empty()) {
+            result->Success(flutter::EncodableValue(false));
+            return;
+          }
+          auto to_wide = [](const std::string& s) -> std::wstring {
+            if (s.empty()) return {};
+            const int len = MultiByteToWideChar(
+                CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+            if (len <= 0) return {};
+            std::wstring w(static_cast<size_t>(len), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, s.c_str(),
+                                static_cast<int>(s.size()), w.data(), len);
+            return w;
+          };
+          const std::wstring w_path = to_wide(path_utf8);
+          const std::wstring w_args = to_wide(args_utf8);
+          const std::wstring w_dir = to_wide(dir_utf8);
+          const HINSTANCE res = ShellExecuteW(
+              hwnd, L"runas", w_path.c_str(),
+              w_args.empty() ? nullptr : w_args.c_str(),
+              w_dir.empty() ? nullptr : w_dir.c_str(), SW_HIDE);
+          result->Success(flutter::EncodableValue(
+              reinterpret_cast<INT_PTR>(res) > 32));
         } else {
           result->NotImplemented();
         }

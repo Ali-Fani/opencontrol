@@ -88,6 +88,10 @@ pub struct RunningProcess {
     pub disk_read_bps: u64,
     pub disk_write_bps: u64,
     #[serde(default)]
+    pub net_rx_bps: u64,
+    #[serde(default)]
+    pub net_tx_bps: u64,
+    #[serde(default)]
     pub gpu_pct: Option<f32>,
     #[serde(default)]
     pub is_app: bool,
@@ -262,6 +266,30 @@ pub struct HealthStatus {
     pub binary_count: i64,
     pub event_count: i64,
     pub active_modules: Vec<String>,
+    #[serde(default)]
+    pub is_elevated: bool,
+    #[serde(default)]
+    pub etw_active: bool,
+    #[serde(default)]
+    pub sentry_configured: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppDiskMetricSample {
+    pub ts_ms: i64,
+    pub disk_id: String,
+    pub binary_id: i64,
+    pub read_bps: u64,
+    pub write_bps: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppNetMetricSample {
+    pub ts_ms: i64,
+    pub if_id: String,
+    pub binary_id: i64,
+    pub rx_bps: u64,
+    pub tx_bps: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -296,6 +324,8 @@ pub struct NetIfSample {
 pub struct PerDeviceConfig {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
+    pub etw_enabled: bool,
     #[serde(default)]
     pub excluded_disks: Vec<String>,
     #[serde(default)]

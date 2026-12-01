@@ -540,7 +540,7 @@ fn test_metrics_db_forward_migration_from_v0_preserves_data_and_wal() {
     let user_version: i64 = conn
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .expect("query user_version");
-    assert_eq!(user_version, 2);
+    assert_eq!(user_version, 3);
 
     let journal_mode: String = conn
         .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
@@ -664,4 +664,118 @@ fn test_disk_and_net_if_history_rollups_and_pruning() {
         raid_rows[0].raid_group.as_deref(),
         Some("RAID (Disk 0 + Disk 2)")
     );
+}
+
+#[test]
+fn test_app_disk_and_net_attribution_rollups_and_sorting() {
+    use opencontrol_common::models::{AppDiskMetricSample, AppNetMetricSample};
+
+    let dir = TempDirGuard::new("app_device_attr");
+    let storage = Storage::open(&make_config(&dir)).expect("open storage");
+
+    let (bin_a, _) = storage
+        .upsert_binary(
+            r"C:\app_a.exe",
+            "app_a.exe",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            1_000,
+        )
+        .unwrap();
+    let (bin_b, _) = storage
+        .upsert_binary(
+            r"C:\app_b.exe",
+            "app_b.exe",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            1_000,
+        )
+        .unwrap();
+
+    let base_ts = 1_700_000_000_000_i64;
+    storage
+        .insert_app_disk_samples(&[
+            AppDiskMetricSample {
+                ts_ms: base_ts,
+                disk_id: "Disk 1".into(),
+                binary_id: bin_a,
+                read_bps: 100,
+                write_bps: 200,
+            },
+            AppDiskMetricSample {
+                ts_ms: base_ts,
+                disk_id: "Disk 1".into(),
+                binary_id: bin_b,
+                read_bps: 5_000,
+                write_bps: 1_000,
+            },
+            AppDiskMetricSample {
+                ts_ms: base_ts,
+                disk_id: "Disk 0".into(),
+                binary_id: bin_a,
+                read_bps: 99_000,
+                write_bps: 0,
+            },
+        ])
+        .unwrap();
+
+    storage
+        .insert_app_net_samples(&[
+            AppNetMetricSample {
+                ts_ms: base_ts,
+                if_id: "Wi-Fi".into(),
+                binary_id: bin_a,
+                rx_bps: 300,
+                tx_bps: 100,
+            },
+            AppNetMetricSample {
+                ts_ms: base_ts,
+                if_id: "Wi-Fi".into(),
+                binary_id: bin_b,
+                rx_bps: 10_000,
+                tx_bps: 2_000,
+            },
+        ])
+        .unwrap();
+
+    let disk1_apps = storage
+        .query_top_apps_for_disk(base_ts - 1_000, base_ts + 1_000, "Disk 1", 10)
+        .unwrap();
+    assert_eq!(disk1_apps.len(), 2);
+    assert_eq!(disk1_apps[0].binary_id, bin_b);
+    assert_eq!(disk1_apps[0].total_disk_read_bytes, 5_000);
+    assert_eq!(disk1_apps[1].binary_id, bin_a);
+
+    let wifi_apps = storage
+        .query_top_apps_for_net_if(base_ts - 1_000, base_ts + 1_000, "Wi-Fi", 10)
+        .unwrap();
+    assert_eq!(wifi_apps.len(), 2);
+    assert_eq!(wifi_apps[0].binary_id, bin_b);
+    assert_eq!(wifi_apps[0].total_net_rx_bytes, 10_000);
+
+    let retention = RetentionConfig {
+        raw_1s_hours: 0,
+        rollup_10s_days: 7,
+        rollup_1m_days: 30,
+        rollup_5m_days: 365,
+    };
+    storage
+        .run_rollup_and_prune(base_ts + 3_600_000, &retention)
+        .unwrap();
+
+    let rolled_disk1 = storage
+        .query_top_apps_for_disk(base_ts - 1_000, base_ts + 7_200_000, "Disk 1", 10)
+        .unwrap();
+    assert_eq!(rolled_disk1.len(), 2);
+    assert_eq!(rolled_disk1[0].binary_id, bin_b);
 }

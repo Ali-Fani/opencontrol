@@ -263,6 +263,78 @@ pub fn open_metrics_db(path: &Path) -> Result<Connection> {
         conn.execute_batch("PRAGMA user_version = 2;")?;
     }
 
+    if user_version < 3 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS app_disk_metrics_1s (
+                ts_ms INTEGER NOT NULL,
+                disk_id TEXT NOT NULL,
+                binary_id INTEGER NOT NULL,
+                read_bps INTEGER NOT NULL,
+                write_bps INTEGER NOT NULL,
+                PRIMARY KEY (ts_ms, disk_id, binary_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_app_disk_metrics_1s_ts ON app_disk_metrics_1s(ts_ms);
+            CREATE INDEX IF NOT EXISTS idx_app_disk_metrics_1s_disk_ts ON app_disk_metrics_1s(disk_id, ts_ms);
+
+            CREATE TABLE IF NOT EXISTS app_disk_metrics_10s (
+                ts_ms INTEGER NOT NULL,
+                disk_id TEXT NOT NULL,
+                binary_id INTEGER NOT NULL,
+                read_bps INTEGER NOT NULL,
+                write_bps INTEGER NOT NULL,
+                PRIMARY KEY (ts_ms, disk_id, binary_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_app_disk_metrics_10s_ts ON app_disk_metrics_10s(ts_ms);
+            CREATE INDEX IF NOT EXISTS idx_app_disk_metrics_10s_disk_ts ON app_disk_metrics_10s(disk_id, ts_ms);
+
+            CREATE TABLE IF NOT EXISTS app_disk_metrics_1m (
+                ts_ms INTEGER NOT NULL,
+                disk_id TEXT NOT NULL,
+                binary_id INTEGER NOT NULL,
+                read_bps INTEGER NOT NULL,
+                write_bps INTEGER NOT NULL,
+                PRIMARY KEY (ts_ms, disk_id, binary_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_app_disk_metrics_1m_ts ON app_disk_metrics_1m(ts_ms);
+            CREATE INDEX IF NOT EXISTS idx_app_disk_metrics_1m_disk_ts ON app_disk_metrics_1m(disk_id, ts_ms);
+
+            CREATE TABLE IF NOT EXISTS app_net_metrics_1s (
+                ts_ms INTEGER NOT NULL,
+                if_id TEXT NOT NULL,
+                binary_id INTEGER NOT NULL,
+                rx_bps INTEGER NOT NULL,
+                tx_bps INTEGER NOT NULL,
+                PRIMARY KEY (ts_ms, if_id, binary_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_app_net_metrics_1s_ts ON app_net_metrics_1s(ts_ms);
+            CREATE INDEX IF NOT EXISTS idx_app_net_metrics_1s_if_ts ON app_net_metrics_1s(if_id, ts_ms);
+
+            CREATE TABLE IF NOT EXISTS app_net_metrics_10s (
+                ts_ms INTEGER NOT NULL,
+                if_id TEXT NOT NULL,
+                binary_id INTEGER NOT NULL,
+                rx_bps INTEGER NOT NULL,
+                tx_bps INTEGER NOT NULL,
+                PRIMARY KEY (ts_ms, if_id, binary_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_app_net_metrics_10s_ts ON app_net_metrics_10s(ts_ms);
+            CREATE INDEX IF NOT EXISTS idx_app_net_metrics_10s_if_ts ON app_net_metrics_10s(if_id, ts_ms);
+
+            CREATE TABLE IF NOT EXISTS app_net_metrics_1m (
+                ts_ms INTEGER NOT NULL,
+                if_id TEXT NOT NULL,
+                binary_id INTEGER NOT NULL,
+                rx_bps INTEGER NOT NULL,
+                tx_bps INTEGER NOT NULL,
+                PRIMARY KEY (ts_ms, if_id, binary_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_app_net_metrics_1m_ts ON app_net_metrics_1m(ts_ms);
+            CREATE INDEX IF NOT EXISTS idx_app_net_metrics_1m_if_ts ON app_net_metrics_1m(if_id, ts_ms);
+
+            PRAGMA user_version = 3;",
+        )?;
+    }
+
     Ok(conn)
 }
 

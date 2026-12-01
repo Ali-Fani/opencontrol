@@ -13,7 +13,7 @@ import '../widgets/app_inspector_drawer.dart';
 import '../widgets/oc_dropdown.dart';
 import '../widgets/timeline_chart.dart';
 
-enum _AppSortColumn { name, cpu, memory, disk, instances }
+enum _AppSortColumn { name, cpu, memory, disk, network, instances }
 
 enum _SortMode { activeMetric, publisher, appType }
 
@@ -53,7 +53,7 @@ class _MonitorScreenState extends State<MonitorScreen> {
       MonitorTab.cpu || MonitorTab.gpu => _AppSortColumn.cpu,
       MonitorTab.memory => _AppSortColumn.memory,
       MonitorTab.disk => _AppSortColumn.disk,
-      MonitorTab.network => _AppSortColumn.disk,
+      MonitorTab.network => _AppSortColumn.network,
     };
   }
 
@@ -356,6 +356,7 @@ class _MonitorScreenState extends State<MonitorScreen> {
                             selectedTimestampMs: ctrl.selectedTimestampMs,
                             activeTab: ctrl.activeTab,
                             isDeviceFiltered: hasSelectedDisk || hasSelectedIf,
+                            etwActive: ctrl.etwActive,
                             pins: ctrl.pins,
                             accentColor: accent,
                             height: chartHeight,
@@ -1456,6 +1457,7 @@ class _ProcessGroup {
     required this.cpuPct,
     required this.memBytes,
     required this.totalDiskBps,
+    required this.totalNetBps,
     required this.gpuPct,
     required this.instances,
   });
@@ -1472,6 +1474,7 @@ class _ProcessGroup {
   double cpuPct;
   int memBytes;
   int totalDiskBps;
+  int totalNetBps;
   double? gpuPct;
   final List<RunningProcess> instances;
 
@@ -1585,6 +1588,7 @@ class _LiveProcessTableState extends State<_LiveProcessTable> {
           cpuPct: p.cpuPct,
           memBytes: p.memBytes,
           totalDiskBps: p.totalDiskBps,
+          totalNetBps: p.totalNetBps,
           gpuPct: p.gpuPct,
           instances: [p],
         );
@@ -1598,6 +1602,7 @@ class _LiveProcessTableState extends State<_LiveProcessTable> {
         existing.cpuPct += p.cpuPct;
         existing.memBytes += p.memBytes;
         existing.totalDiskBps += p.totalDiskBps;
+        existing.totalNetBps += p.totalNetBps;
         if (p.gpuPct != null) {
           existing.gpuPct = (existing.gpuPct ?? 0.0) + p.gpuPct!;
         }
@@ -1640,6 +1645,7 @@ class _LiveProcessTableState extends State<_LiveProcessTable> {
         _AppSortColumn.cpu => a.cpuPct.compareTo(b.cpuPct),
         _AppSortColumn.memory => a.memBytes.compareTo(b.memBytes),
         _AppSortColumn.disk => a.totalDiskBps.compareTo(b.totalDiskBps),
+        _AppSortColumn.network => a.totalNetBps.compareTo(b.totalNetBps),
         _AppSortColumn.instances => a.count.compareTo(b.count),
       };
       return widget.sortAsc ? cmp : -cmp;
@@ -1732,6 +1738,7 @@ class _LiveProcessTableState extends State<_LiveProcessTable> {
               return _TableHeaderRow(
                 sortColumn: widget.sortColumn,
                 sortAsc: widget.sortAsc,
+                activeTab: widget.activeTab,
                 fourthLabel: 'Instances',
                 orderPaused: orderPaused,
                 onSort: widget.onSort,
@@ -1893,7 +1900,9 @@ class _LiveProcessTableState extends State<_LiveProcessTable> {
                     ),
                     Expanded(
                       child: Text(
-                        Formatters.bps(group.totalDiskBps),
+                        widget.activeTab == MonitorTab.network
+                            ? Formatters.bps(group.totalNetBps)
+                            : Formatters.bps(group.totalDiskBps),
                         textAlign: TextAlign.right,
                       ),
                     ),
@@ -1945,7 +1954,9 @@ class _LiveProcessTableState extends State<_LiveProcessTable> {
                   ),
                   Expanded(
                     child: Text(
-                      Formatters.bps(child.totalDiskBps),
+                      widget.activeTab == MonitorTab.network
+                          ? Formatters.bps(child.totalNetBps)
+                          : Formatters.bps(child.totalDiskBps),
                       textAlign: TextAlign.right,
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
@@ -2060,6 +2071,7 @@ class _HistoricalAppsTable extends StatelessWidget {
         _AppSortColumn.cpu => a.avgCpuPct.compareTo(b.avgCpuPct),
         _AppSortColumn.memory => a.avgMemBytes.compareTo(b.avgMemBytes),
         _AppSortColumn.disk => a.totalDiskBytes.compareTo(b.totalDiskBytes),
+        _AppSortColumn.network => a.totalNetBytes.compareTo(b.totalNetBytes),
         _AppSortColumn.instances =>
           a.maxInstanceCount.compareTo(b.maxInstanceCount),
       };
@@ -2085,6 +2097,7 @@ class _HistoricalAppsTable extends StatelessWidget {
           return _TableHeaderRow(
             sortColumn: sortColumn,
             sortAsc: sortAsc,
+            activeTab: activeTab,
             fourthLabel: 'Max Procs',
             onSort: onSort,
           );
@@ -2151,7 +2164,9 @@ class _HistoricalAppsTable extends StatelessWidget {
                 ),
                 Expanded(
                   child: Text(
-                    Formatters.bytes(app.totalDiskBytes),
+                    activeTab == MonitorTab.network
+                        ? Formatters.bytes(app.totalNetBytes)
+                        : Formatters.bytes(app.totalDiskBytes),
                     textAlign: TextAlign.right,
                   ),
                 ),
@@ -2174,6 +2189,7 @@ class _TableHeaderRow extends StatelessWidget {
   const _TableHeaderRow({
     required this.sortColumn,
     required this.sortAsc,
+    required this.activeTab,
     required this.fourthLabel,
     this.orderPaused = false,
     required this.onSort,
@@ -2181,6 +2197,7 @@ class _TableHeaderRow extends StatelessWidget {
 
   final _AppSortColumn sortColumn;
   final bool sortAsc;
+  final MonitorTab activeTab;
   final String fourthLabel;
   final bool orderPaused;
   final ValueChanged<_AppSortColumn> onSort;
@@ -2256,7 +2273,9 @@ class _TableHeaderRow extends StatelessWidget {
           ),
           _headerCell(context, 'CPU', _AppSortColumn.cpu),
           _headerCell(context, 'Memory', _AppSortColumn.memory),
-          _headerCell(context, 'Disk', _AppSortColumn.disk),
+          activeTab == MonitorTab.network
+              ? _headerCell(context, 'Network', _AppSortColumn.network)
+              : _headerCell(context, 'Disk', _AppSortColumn.disk),
           _headerCell(context, fourthLabel, _AppSortColumn.instances),
         ],
       ),

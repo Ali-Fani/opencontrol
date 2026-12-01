@@ -300,6 +300,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         ),
         const SizedBox(height: 16),
+        _ServicePrivilegesCard(
+          settings: settings,
+          health: widget.monitorController.health,
+        ),
+        const SizedBox(height: 16),
         Card(
           child: Padding(
             padding: const EdgeInsets.all(18),
@@ -375,6 +380,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   value: settings.perDeviceMetrics,
                   onChanged: settings.setPerDeviceMetrics,
                 ),
+                if (settings.perDeviceMetrics) ...[
+                  const SizedBox(height: 12),
+                  _EtwAttributionRow(
+                    settings: settings,
+                    health: widget.monitorController.health,
+                  ),
+                ],
                 const Divider(height: 24),
                 _SettingSwitchRow(
                   icon: Icons.bug_report_outlined,
@@ -385,36 +397,101 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   onChanged: settings.setAnonymousErrorReporting,
                 ),
                 const SizedBox(height: 8),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: TextButton.icon(
-                    onPressed: () {
-                      showDialog<void>(
-                        context: context,
-                        builder: (ctx) => AlertDialog(
-                          title: const Text('Sample Anonymous Error Report'),
-                          content: SizedBox(
-                            width: 480,
-                            child: SelectableText(
-                              ErrorReportingService.samplePayloadJson(),
-                              style: const TextStyle(
-                                fontFamily: 'Consolas',
-                                fontSize: 11.5,
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    TextButton.icon(
+                      onPressed: () {
+                        showDialog<void>(
+                          context: context,
+                          builder: (ctx) => AlertDialog(
+                            title: const Text('Sample Anonymous Error Report'),
+                            content: SizedBox(
+                              width: 480,
+                              child: SelectableText(
+                                ErrorReportingService.samplePayloadJson(),
+                                style: const TextStyle(
+                                  fontFamily: 'Consolas',
+                                  fontSize: 11.5,
+                                ),
                               ),
                             ),
+                            actions: [
+                              TextButton(
+                                onPressed: () => Navigator.of(ctx).pop(),
+                                child: const Text('Close'),
+                              ),
+                            ],
                           ),
-                          actions: [
-                            TextButton(
-                              onPressed: () => Navigator.of(ctx).pop(),
-                              child: const Text('Close'),
+                        );
+                      },
+                      icon: const Icon(Icons.visibility_outlined, size: 15),
+                      label: const Text('Preview Sample Report'),
+                    ),
+                    Builder(
+                      builder: (context) {
+                        final uiDsn =
+                            ErrorReportingService.instance.isDsnConfigured;
+                        final svcDsn =
+                            widget.monitorController.health?.sentryConfigured ??
+                                false;
+                        final hasAnyDsn = uiDsn || svcDsn;
+                        final isOn = settings.anonymousErrorReporting;
+                        final statusLabel = !isOn
+                            ? 'Off'
+                            : (hasAnyDsn ? 'Active' : 'No DSN in build');
+                        final statusColor = !isOn
+                            ? theme.colorScheme.onSurfaceVariant
+                            : (hasAnyDsn
+                                ? const Color(0xFF10B981)
+                                : Colors.amber);
+                        return Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 3,
+                              ),
+                              decoration: BoxDecoration(
+                                color: statusColor.withValues(alpha: 0.14),
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: Text(
+                                statusLabel,
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: statusColor,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            OutlinedButton.icon(
+                              onPressed: (isOn && hasAnyDsn)
+                                  ? () async {
+                                      final res = await settings
+                                          .sendTestErrorReport();
+                                      if (!context.mounted) return;
+                                      final msg = (res.uiSent ||
+                                              res.serviceSent)
+                                          ? 'Sent test report (UI: ${res.uiSent ? 'ok' : 'n/a'}, Service: ${res.serviceSent ? 'ok' : 'n/a'})'
+                                          : 'Could not send test report (check DSN / connection).';
+                                      ScaffoldMessenger.of(context)
+                                          .showSnackBar(
+                                        SnackBar(content: Text(msg)),
+                                      );
+                                    }
+                                  : null,
+                              icon: const Icon(Icons.send_outlined, size: 14),
+                              label: const Text('Send Test Report'),
                             ),
                           ],
-                        ),
-                      );
-                    },
-                    icon: const Icon(Icons.visibility_outlined, size: 15),
-                    label: const Text('Preview Sample Report'),
-                  ),
+                        );
+                      },
+                    ),
+                  ],
                 ),
                 const SizedBox(height: 18),
                 Wrap(
@@ -700,12 +777,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ? Colors.amber
             : Colors.redAccent);
 
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(18),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
             Row(
               children: [
                 Text(
@@ -838,6 +918,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ],
         ),
       ),
+    ),
+        const SizedBox(height: 16),
+        _ServicePrivilegesCard(
+          settings: widget.settingsController,
+          health: health,
+        ),
+      ],
     );
   }
 
@@ -2120,6 +2207,387 @@ class _SettingsRenameDeviceDialogState
           child: const Text('Save'),
         ),
       ],
+    );
+  }
+}
+
+class _EtwAttributionRow extends StatelessWidget {
+  const _EtwAttributionRow({
+    required this.settings,
+    required this.health,
+  });
+
+  final SettingsController settings;
+  final HealthStatus? health;
+
+  Future<void> _onToggle(BuildContext context, bool nextValue) async {
+    if (!nextValue) {
+      await settings.setEtwPerDeviceAttribution(false);
+      return;
+    }
+
+    final isElevated = health?.isElevated ?? false;
+    if (isElevated) {
+      await settings.setEtwPerDeviceAttribution(true);
+      return;
+    }
+
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Enable Admin Per-Device Attribution?'),
+        content: const SizedBox(
+          width: 400,
+          child: Text(
+            'Per-process Disk and Network attribution uses Windows ETW kernel '
+            'tracing, which requires Administrator privileges.\n\n'
+            'OpenControl will prompt for UAC permission to restart its '
+            'background service elevated. The UI window stays open.',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Restart Service as Admin'),
+          ),
+        ],
+      ),
+    );
+    if (confirm != true || !context.mounted) return;
+
+    await settings.setEtwPerDeviceAttribution(true);
+    final elevated = await settings.restartServiceElevated();
+    if (!elevated && context.mounted) {
+      await settings.setEtwPerDeviceAttribution(false);
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Admin elevation was cancelled or unavailable; reverted to standard mode.',
+            ),
+          ),
+        );
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isElevated = health?.isElevated ?? false;
+    final etwActive = health?.etwActive ?? false;
+    final statusColor = etwActive
+        ? const Color(0xFF10B981)
+        : (isElevated ? theme.colorScheme.primary : Colors.amber);
+    final statusLabel = etwActive
+        ? 'Active (Admin)'
+        : (isElevated ? 'Elevated' : 'Requires Admin');
+
+    return Container(
+      margin: const EdgeInsets.only(left: 24),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.onSurface.withValues(alpha: 0.03),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: theme.dividerTheme.color ?? theme.colorScheme.outlineVariant,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.admin_panel_settings_outlined,
+                size: 18,
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            'Per-process Disk & Network attribution (ETW)',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: statusColor.withValues(alpha: 0.14),
+                            borderRadius: BorderRadius.circular(5),
+                          ),
+                          child: Text(
+                            statusLabel,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w600,
+                              color: statusColor,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      'Attributes individual drive & interface I/O to specific processes (requires UAC)',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 12),
+              if (settings.restartingService)
+                const SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              else
+                Switch(
+                  value: settings.etwPerDeviceAttribution,
+                  onChanged: (v) => _onToggle(context, v),
+                ),
+            ],
+          ),
+          if (settings.etwPerDeviceAttribution && !isElevated) ...[
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton.icon(
+                onPressed: settings.restartingService
+                    ? null
+                    : () => settings.restartServiceElevated(),
+                icon: const Icon(Icons.security_rounded, size: 15),
+                label: const Text('Restart Service as Admin'),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _ServicePrivilegesCard extends StatelessWidget {
+  const _ServicePrivilegesCard({
+    required this.settings,
+    required this.health,
+  });
+
+  final SettingsController settings;
+  final HealthStatus? health;
+
+  Future<void> _onRunAsAdmin(BuildContext context) async {
+    final ok = await settings.restartServiceElevated();
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          ok
+              ? 'OpenControl service is now running as Administrator.'
+              : 'Admin elevation was cancelled or failed.',
+        ),
+      ),
+    );
+  }
+
+  Future<void> _onInstallAutoAdmin(BuildContext context) async {
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Install Auto-Admin Service?'),
+        content: const SizedBox(
+          width: 420,
+          child: Text(
+            'Registers a Windows Task Scheduler entry ("OpenControlService") '
+            'with HighestAvailable privileges so the background service starts '
+            'elevated automatically without prompting for UAC every time.\n\n'
+            'You will see one UAC prompt now to register the task.',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Install'),
+          ),
+        ],
+      ),
+    );
+    if (confirm != true || !context.mounted) return;
+
+    final ok = await settings.installElevatedServiceTask();
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          ok
+              ? 'Auto-Admin service task installed.'
+              : 'Failed to install Auto-Admin service task.',
+        ),
+      ),
+    );
+  }
+
+  Future<void> _onUninstallAutoAdmin(BuildContext context) async {
+    final ok = await settings.uninstallElevatedServiceTask();
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          ok
+              ? 'Auto-Admin service task removed.'
+              : 'Failed to remove Auto-Admin service task.',
+        ),
+      ),
+    );
+  }
+
+  Widget _chip(ThemeData theme, String label, Color color) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Text(
+        label,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: theme.textTheme.labelSmall?.copyWith(
+          color: color,
+          fontWeight: FontWeight.w600,
+          fontSize: 11,
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isElevated = health?.isElevated ?? false;
+    final etwActive = health?.etwActive ?? false;
+    final taskInstalled = settings.serviceTaskInstalled;
+    final busy = settings.restartingService || settings.installingService;
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(18),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  Icons.admin_panel_settings_outlined,
+                  size: 20,
+                  color: theme.colorScheme.primary,
+                ),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    'Service Privileges & Auto-Admin',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'Running the background service as Administrator enables kernel ETW per-device app attribution and process controls for elevated apps without elevating the UI window.',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                _chip(
+                  theme,
+                  isElevated ? 'Running as Admin' : 'Standard User',
+                  isElevated ? const Color(0xFF10B981) : Colors.amber,
+                ),
+                if (etwActive)
+                  _chip(theme, 'ETW Active', const Color(0xFF10B981)),
+                if (taskInstalled)
+                  _chip(
+                    theme,
+                    'Auto-Admin Installed',
+                    theme.colorScheme.primary,
+                  ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            Wrap(
+              spacing: 10,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                if (!isElevated)
+                  FilledButton.tonalIcon(
+                    onPressed: busy ? null : () => _onRunAsAdmin(context),
+                    icon: const Icon(Icons.security_rounded, size: 16),
+                    label: const Text('Run Service as Admin'),
+                  ),
+                if (!taskInstalled)
+                  OutlinedButton.icon(
+                    onPressed:
+                        busy ? null : () => _onInstallAutoAdmin(context),
+                    icon: const Icon(Icons.verified_user_outlined, size: 16),
+                    label: const Text('Install Auto-Admin Service'),
+                  )
+                else
+                  OutlinedButton.icon(
+                    onPressed:
+                        busy ? null : () => _onUninstallAutoAdmin(context),
+                    icon: const Icon(Icons.delete_outline_rounded, size: 16),
+                    label: const Text('Uninstall Auto-Admin Service'),
+                  ),
+                if (busy)
+                  const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

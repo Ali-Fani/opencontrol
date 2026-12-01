@@ -14,12 +14,12 @@ use chrono::Utc;
 use clap::Parser;
 use opencontrol_collectors::{IconCache, PrivacyWatcher, SystemCollector};
 use opencontrol_common::{
-    AlertConfig, AlertMode, AppConfig, AppMetricSample, BinaryUpsertOutcome, CpuPriority,
-    EventType, LiveSnapshot, PerDeviceConfig, RunningProcess, SecurityEvent, Severity,
-    TelemetryConfig, WsMessage,
+    AlertConfig, AlertMode, AppConfig, AppDiskMetricSample, AppMetricSample, AppNetMetricSample,
+    BinaryUpsertOutcome, CpuPriority, EventType, LiveSnapshot, PerDeviceConfig, RunningProcess,
+    SecurityEvent, Severity, TelemetryConfig, WsMessage,
 };
 use opencontrol_storage::Storage;
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::{Notify, RwLock, broadcast};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -42,8 +42,7 @@ struct Cli {
     smoke_test: Option<u64>,
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -53,10 +52,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let mut config = AppConfig::new(cli.dev || cli.smoke_test.is_some());
     config.bind_addr = format!("127.0.0.1:{}", cli.port);
-    if let Some(dir) = cli.data_dir {
-        config.data_dir = dir;
+    if let Some(ref dir) = cli.data_dir {
+        config.data_dir = dir.clone();
     }
 
+    let telemetry_path = config.data_dir.join("telemetry.json");
+    let initial_telemetry: TelemetryConfig = std::fs::read_to_string(&telemetry_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let telemetry_enabled = Arc::new(AtomicBool::new(initial_telemetry.enabled));
+    let sentry_guard = init_anonymous_sentry(telemetry_enabled.clone());
+    let sentry_configured = sentry_guard.is_enabled();
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async_main(cli, config, telemetry_enabled, sentry_configured))
+}
+
+async fn async_main(
+    cli: Cli,
+    config: AppConfig,
+    telemetry_enabled: Arc<AtomicBool>,
+    sentry_configured: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let storage = Storage::open(&config)?;
     let collector_inner = SystemCollector::new();
     if let Ok(existing_bins) = storage.list_binaries(None, false, 5000) {
@@ -73,14 +91,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_default();
     let alert_config = Arc::new(RwLock::new(initial_alert_config));
 
-    let telemetry_path = config.data_dir.join("telemetry.json");
-    let initial_telemetry: TelemetryConfig = std::fs::read_to_string(&telemetry_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    let telemetry_enabled = Arc::new(AtomicBool::new(initial_telemetry.enabled));
-    let _sentry_guard = init_anonymous_sentry(telemetry_enabled.clone());
-
     let per_device_path = config.data_dir.join("per_device_metrics.json");
     let initial_per_device: PerDeviceConfig = std::fs::read_to_string(&per_device_path)
         .ok()
@@ -90,6 +100,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         });
     let per_device_config = Arc::new(RwLock::new(initial_per_device));
+    let etw_active = Arc::new(AtomicBool::new(false));
+    let shutdown_notify = Arc::new(Notify::new());
 
     let auth_token = Arc::new(generate_auth_token()?);
     let token_path = config.data_dir.join("auth.token");
@@ -106,6 +118,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 storage.clone(),
                 ws_tx.clone(),
                 per_device_snap.clone(),
+                etw_active.clone(),
             )
             .await?;
             tracing::info!(
@@ -134,6 +147,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let latest_snapshot = latest_snapshot.clone();
         let ws_tx = ws_tx.clone();
         let per_device_config = per_device_config.clone();
+        let etw_active = etw_active.clone();
         let interval = Duration::from_millis(config.sample_interval_ms.max(250));
         tokio::spawn(async move {
             loop {
@@ -144,6 +158,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     storage.clone(),
                     ws_tx.clone(),
                     per_device_snap,
+                    etw_active.clone(),
                 )
                 .await
                 {
@@ -238,14 +253,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         icon_cache: IconCache::new(),
         alert_config,
         telemetry_enabled,
+        sentry_configured,
         per_device_config,
+        etw_active,
+        shutdown_notify: shutdown_notify.clone(),
         auth_token,
     };
 
     let app = api::router(state);
     let listener = tokio::net::TcpListener::bind(&config.bind_addr).await?;
     tracing::info!(addr = %config.bind_addr, "opencontrol-service listening");
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            shutdown_notify.notified().await;
+        })
+        .await?;
 
     Ok(())
 }
@@ -255,6 +277,7 @@ async fn collect_once(
     storage: Storage,
     ws_tx: broadcast::Sender<WsMessage>,
     per_device_cfg: PerDeviceConfig,
+    etw_active: Arc<AtomicBool>,
 ) -> Result<LiveSnapshot, String> {
     tokio::task::spawn_blocking(move || -> Result<LiveSnapshot, String> {
         let ts_ms = Utc::now().timestamp_millis();
@@ -262,8 +285,9 @@ async fn collect_once(
             let mut guard = collector
                 .lock()
                 .map_err(|e| format!("collector lock poisoned: {e}"))?;
-            guard.sample_with_options(ts_ms, per_device_cfg.enabled)
+            guard.sample_with_options(ts_ms, per_device_cfg.enabled, per_device_cfg.etw_enabled)
         };
+        etw_active.store(tick.etw_active, Ordering::Relaxed);
 
         storage
             .insert_system_sample(&tick.system)
@@ -296,6 +320,7 @@ async fn collect_once(
 
         // Upsert binaries & aggregate per-binary metrics
         let mut path_to_binary_id: HashMap<String, i64> = HashMap::new();
+        let mut pid_to_binary_id: HashMap<u32, i64> = HashMap::with_capacity(tick.processes.len());
         let mut app_agg: HashMap<i64, AppMetricSample> = HashMap::new();
         let mut running_processes = Vec::with_capacity(tick.processes.len());
         let mut pending_events = Vec::new();
@@ -366,6 +391,8 @@ async fn collect_once(
                 id
             };
 
+            pid_to_binary_id.insert(proc.pid, binary_id);
+
             let entry = app_agg.entry(binary_id).or_insert_with(|| AppMetricSample {
                 ts_ms,
                 binary_id,
@@ -382,6 +409,8 @@ async fn collect_once(
             entry.mem_bytes = entry.mem_bytes.saturating_add(proc.mem_bytes);
             entry.disk_read_bps = entry.disk_read_bps.saturating_add(proc.disk_read_bps);
             entry.disk_write_bps = entry.disk_write_bps.saturating_add(proc.disk_write_bps);
+            entry.net_rx_bps = entry.net_rx_bps.saturating_add(proc.net_rx_bps);
+            entry.net_tx_bps = entry.net_tx_bps.saturating_add(proc.net_tx_bps);
             if let Some(g) = proc.gpu_pct {
                 entry.gpu_pct = Some(entry.gpu_pct.unwrap_or(0.0) + g);
             }
@@ -399,6 +428,8 @@ async fn collect_once(
                 mem_bytes: proc.mem_bytes,
                 disk_read_bps: proc.disk_read_bps,
                 disk_write_bps: proc.disk_write_bps,
+                net_rx_bps: proc.net_rx_bps,
+                net_tx_bps: proc.net_tx_bps,
                 gpu_pct: proc.gpu_pct,
                 is_app: proc.is_app,
                 display_name: proc.metadata.description.clone(),
@@ -412,6 +443,66 @@ async fn collect_once(
         storage
             .insert_app_samples(&app_samples)
             .map_err(|e| e.to_string())?;
+
+        if tick.etw_active && per_device_cfg.enabled {
+            let mut disk_agg: HashMap<(String, i64), (u64, u64)> = HashMap::new();
+            for (pid, disk_id, r, w) in &tick.app_disks {
+                if per_device_cfg.excluded_disks.contains(disk_id) {
+                    continue;
+                }
+                let Some(&bin_id) = pid_to_binary_id.get(pid) else {
+                    continue;
+                };
+                let entry = disk_agg.entry((disk_id.clone(), bin_id)).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(*r);
+                entry.1 = entry.1.saturating_add(*w);
+            }
+            let disk_app_samples: Vec<AppDiskMetricSample> = disk_agg
+                .into_iter()
+                .filter(|(_, (r, w))| *r > 0 || *w > 0)
+                .map(|((disk_id, binary_id), (read_bps, write_bps))| AppDiskMetricSample {
+                    ts_ms,
+                    disk_id,
+                    binary_id,
+                    read_bps,
+                    write_bps,
+                })
+                .collect();
+            if !disk_app_samples.is_empty() {
+                storage
+                    .insert_app_disk_samples(&disk_app_samples)
+                    .map_err(|e| e.to_string())?;
+            }
+
+            let mut net_agg: HashMap<(String, i64), (u64, u64)> = HashMap::new();
+            for (pid, if_id, rx, tx) in &tick.app_nets {
+                if per_device_cfg.excluded_interfaces.contains(if_id) {
+                    continue;
+                }
+                let Some(&bin_id) = pid_to_binary_id.get(pid) else {
+                    continue;
+                };
+                let entry = net_agg.entry((if_id.clone(), bin_id)).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(*rx);
+                entry.1 = entry.1.saturating_add(*tx);
+            }
+            let net_app_samples: Vec<AppNetMetricSample> = net_agg
+                .into_iter()
+                .filter(|(_, (rx, tx))| *rx > 0 || *tx > 0)
+                .map(|((if_id, binary_id), (rx_bps, tx_bps))| AppNetMetricSample {
+                    ts_ms,
+                    if_id,
+                    binary_id,
+                    rx_bps,
+                    tx_bps,
+                })
+                .collect();
+            if !net_app_samples.is_empty() {
+                storage
+                    .insert_app_net_samples(&net_app_samples)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
 
         for started in &tick.started_pids {
             let binary_id = path_to_binary_id.get(&started.path).copied();

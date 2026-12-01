@@ -25,7 +25,7 @@ use opencontrol_common::{
 };
 use opencontrol_storage::Storage;
 use serde::Deserialize;
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::{Notify, RwLock, broadcast};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -37,7 +37,10 @@ pub struct AppState {
     pub icon_cache: IconCache,
     pub alert_config: Arc<RwLock<AlertConfig>>,
     pub telemetry_enabled: Arc<AtomicBool>,
+    pub sentry_configured: bool,
     pub per_device_config: Arc<RwLock<PerDeviceConfig>>,
+    pub etw_active: Arc<AtomicBool>,
+    pub shutdown_notify: Arc<Notify>,
     pub auth_token: Arc<String>,
 }
 
@@ -72,10 +75,12 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/telemetry/config",
             get(get_telemetry_config).put(update_telemetry_config),
         )
+        .route("/api/v1/telemetry/test", post(test_telemetry))
         .route(
             "/api/v1/settings/per-device-metrics",
             get(get_per_device_config).put(update_per_device_config),
         )
+        .route("/api/v1/service/shutdown", post(service_shutdown))
         .route("/api/v1/ws", get(ws_handler))
         .layer(middleware::from_fn_with_state(auth_state, require_auth))
         .with_state(state)
@@ -151,6 +156,9 @@ async fn health(State(state): State<AppState>) -> Result<Json<HealthStatus>, (St
         binary_count,
         event_count,
         active_modules,
+        is_elevated: opencontrol_collectors::is_process_elevated(),
+        etw_active: state.etw_active.load(Ordering::Relaxed),
+        sentry_configured: state.sentry_configured,
     }))
 }
 
@@ -198,6 +206,8 @@ struct TopAppsParams {
     to_ms: Option<i64>,
     #[serde(alias = "sort_by")]
     sort: Option<String>,
+    disk_id: Option<String>,
+    if_id: Option<String>,
     limit: Option<usize>,
 }
 
@@ -210,13 +220,22 @@ async fn history_apps(
     let from_ms = q.from_ms.unwrap_or(to_ms - 3_600_000);
     let sort_by = SortMetric::from_str(q.sort.as_deref().unwrap_or("cpu"));
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    let disk_id = q.disk_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let if_id = q.if_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
 
     let storage = state.storage.clone();
-    let apps =
-        tokio::task::spawn_blocking(move || storage.query_top_apps(from_ms, to_ms, sort_by, limit))
-            .await
-            .map_err(internal_err)?
-            .map_err(internal_err)?;
+    let apps = tokio::task::spawn_blocking(move || {
+        if let Some(d_id) = disk_id.as_deref() {
+            storage.query_top_apps_for_disk(from_ms, to_ms, d_id, limit)
+        } else if let Some(i_id) = if_id.as_deref() {
+            storage.query_top_apps_for_net_if(from_ms, to_ms, i_id, limit)
+        } else {
+            storage.query_top_apps(from_ms, to_ms, sort_by, limit)
+        }
+    })
+    .await
+    .map_err(internal_err)?
+    .map_err(internal_err)?;
 
     Ok(Json(apps))
 }
@@ -798,6 +817,25 @@ async fn update_telemetry_config(
     Ok(Json(new_cfg))
 }
 
+async fn test_telemetry(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !state.sentry_configured {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Sentry DSN is not configured in this build".to_string(),
+        ));
+    }
+    if !state.telemetry_enabled.load(Ordering::Relaxed) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Anonymous error reporting is disabled".to_string(),
+        ));
+    }
+    sentry::capture_message("OpenControl service test error report", sentry::Level::Error);
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
 async fn get_per_device_config(State(state): State<AppState>) -> Json<PerDeviceConfig> {
     let guard = state.per_device_config.read().await;
     Json(guard.clone())
@@ -817,6 +855,11 @@ async fn update_per_device_config(
 
     *guard = new_cfg.clone();
     Ok(Json(new_cfg))
+}
+
+async fn service_shutdown(State(state): State<AppState>) -> StatusCode {
+    state.shutdown_notify.notify_one();
+    StatusCode::OK
 }
 
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
