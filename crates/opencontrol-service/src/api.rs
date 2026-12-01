@@ -196,6 +196,7 @@ async fn history_system(
 struct TopAppsParams {
     from_ms: Option<i64>,
     to_ms: Option<i64>,
+    #[serde(alias = "sort_by")]
     sort: Option<String>,
     limit: Option<usize>,
 }
@@ -854,7 +855,7 @@ fn internal_err<E: std::fmt::Display>(err: E) -> (StatusCode, String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{constant_time_eq, extract_query_token};
+    use super::{TopAppsParams, constant_time_eq, extract_query_token};
 
     #[test]
     fn constant_time_eq_checks_exact_match() {
@@ -868,5 +869,19 @@ mod tests {
     fn extract_query_token_finds_token_param() {
         assert_eq!(extract_query_token("foo=1&token=secret99&bar=2"), Some("secret99"));
         assert_eq!(extract_query_token("foo=1"), None);
+    }
+
+    #[test]
+    fn top_apps_params_accepts_sort_and_sort_by_alias() {
+        use axum::extract::Query;
+        use axum::http::Uri;
+
+        let uri_sort: Uri = "/api/v1/history/apps?sort=disk".parse().unwrap();
+        let q1: Query<TopAppsParams> = Query::try_from_uri(&uri_sort).unwrap();
+        assert_eq!(q1.0.sort.as_deref(), Some("disk"));
+
+        let uri_alias: Uri = "/api/v1/history/apps?sort_by=net".parse().unwrap();
+        let q2: Query<TopAppsParams> = Query::try_from_uri(&uri_alias).unwrap();
+        assert_eq!(q2.0.sort.as_deref(), Some("net"));
     }
 }

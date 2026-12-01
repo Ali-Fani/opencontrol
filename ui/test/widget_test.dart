@@ -1,8 +1,12 @@
+import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:opencontrol_ui/models/models.dart';
 import 'package:opencontrol_ui/services/error_reporting_service.dart';
 import 'package:opencontrol_ui/services/update_service.dart';
+import 'package:opencontrol_ui/state/monitor_controller.dart';
 import 'package:opencontrol_ui/utils/formatters.dart';
+import 'package:opencontrol_ui/widgets/timeline_chart.dart';
 
 void main() {
   test('Formatters.bytes formats human readable sizes', () {
@@ -180,5 +184,143 @@ void main() {
     expect(legacy.parentIfId, isNull);
     expect(legacy.ifKind, isNull);
     expect(legacy.description, isNull);
+  });
+
+  group('TimelineChart hover tooltip', () {
+    const startMs = 1700000000000;
+    const endMs = 1700000060000;
+    final samples = [
+      const SystemSample(
+        tsMs: startMs + 30000,
+        cpuPct: 10.0,
+        memUsedBytes: 4096,
+        memTotalBytes: 8192,
+        diskReadBps: 2048,
+        diskWriteBps: 1024,
+        netRxBps: 512,
+        netTxBps: 256,
+        gpuPct: null,
+        tempCpuC: null,
+        tempGpuC: null,
+        processCount: 10,
+      ),
+    ];
+
+    testWidgets(
+      'hides system-wide processes and shows Read/Write when isDeviceFiltered is true',
+      (tester) async {
+        var loadHoverCalled = false;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 600,
+                height: 320,
+                child: TimelineChart(
+                  samples: samples,
+                  rangeStartMs: startMs,
+                  rangeEndMs: endMs,
+                  viewStartMs: startMs,
+                  viewEndMs: endMs,
+                  isLive: false,
+                  activeTab: MonitorTab.disk,
+                  isDeviceFiltered: true,
+                  pins: const [],
+                  accentColor: Colors.blue,
+                  loadHoverApps: (_) async {
+                    loadHoverCalled = true;
+                    return const [];
+                  },
+                ),
+              ),
+            ),
+          ),
+        );
+
+        final gesture =
+            await tester.createGesture(kind: PointerDeviceKind.mouse);
+        await gesture.addPointer(location: Offset.zero);
+        addTearDown(gesture.removePointer);
+
+        final chartBox = tester.getRect(find.byType(TimelineChart));
+        await gesture.moveTo(Offset(chartBox.center.dx, chartBox.top + 80));
+        await tester.pump(const Duration(milliseconds: 150));
+
+        expect(loadHoverCalled, isFalse);
+        expect(find.text('Read'), findsOneWidget);
+        expect(find.text('2.0 KB/s'), findsOneWidget);
+        expect(find.text('Write'), findsOneWidget);
+        expect(find.text('1.0 KB/s'), findsOneWidget);
+        expect(
+          find.text('Per-process I/O is system-wide only · Click to inspect'),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'calls loadHoverApps and divides 4s disk total by 4 when isDeviceFiltered is false',
+      (tester) async {
+        var loadHoverCalled = false;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 600,
+                height: 320,
+                child: TimelineChart(
+                  samples: samples,
+                  rangeStartMs: startMs,
+                  rangeEndMs: endMs,
+                  viewStartMs: startMs,
+                  viewEndMs: endMs,
+                  isLive: false,
+                  activeTab: MonitorTab.disk,
+                  isDeviceFiltered: false,
+                  pins: const [],
+                  accentColor: Colors.blue,
+                  loadHoverApps: (_) async {
+                    loadHoverCalled = true;
+                    return const [
+                      AppAggregate(
+                        binaryId: 1,
+                        name: 'backup_tool.exe',
+                        path: r'C:\backup_tool.exe',
+                        company: null,
+                        signerCn: null,
+                        isSigned: true,
+                        avgCpuPct: 1.0,
+                        maxCpuPct: 2.0,
+                        avgMemBytes: 1024,
+                        maxMemBytes: 2048,
+                        totalDiskReadBytes: 4096,
+                        totalDiskWriteBytes: 0,
+                        totalNetRxBytes: 0,
+                        totalNetTxBytes: 0,
+                        maxInstanceCount: 1,
+                      ),
+                    ];
+                  },
+                ),
+              ),
+            ),
+          ),
+        );
+
+        final gesture =
+            await tester.createGesture(kind: PointerDeviceKind.mouse);
+        await gesture.addPointer(location: Offset.zero);
+        addTearDown(gesture.removePointer);
+
+        final chartBox = tester.getRect(find.byType(TimelineChart));
+        await gesture.moveTo(Offset(chartBox.center.dx, chartBox.top + 80));
+        await tester.pump(const Duration(milliseconds: 150));
+
+        expect(loadHoverCalled, isTrue);
+        expect(find.text('backup_tool.exe'), findsOneWidget);
+        expect(find.text('1.0 KB/s'), findsOneWidget);
+        expect(find.text('4.0 KB/s'), findsNothing);
+      },
+    );
   });
 }

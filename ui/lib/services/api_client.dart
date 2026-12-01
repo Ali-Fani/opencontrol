@@ -311,7 +311,7 @@ class OpenControlApiClient {
     final data = await _getJson('/history/apps', {
       'from_ms': '$fromMs',
       'to_ms': '$toMs',
-      'sort_by': sortBy.wireName,
+      'sort': sortBy.wireName,
       'limit': '$limit',
     }) as List<dynamic>;
     return data

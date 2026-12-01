@@ -355,6 +355,7 @@ class _MonitorScreenState extends State<MonitorScreen> {
                             liveReferenceTsMs: ctrl.latestSample?.tsMs,
                             selectedTimestampMs: ctrl.selectedTimestampMs,
                             activeTab: ctrl.activeTab,
+                            isDeviceFiltered: hasSelectedDisk || hasSelectedIf,
                             pins: ctrl.pins,
                             accentColor: accent,
                             height: chartHeight,

@@ -24,6 +24,7 @@ class TimelineChart extends StatefulWidget {
     required this.activeTab,
     required this.pins,
     required this.accentColor,
+    this.isDeviceFiltered = false,
     this.onRangeSelected,
     this.onViewportChanged,
     this.onMomentTapped,
@@ -43,6 +44,7 @@ class TimelineChart extends StatefulWidget {
   final MonitorTab activeTab;
   final List<TimelinePin> pins;
   final Color accentColor;
+  final bool isDeviceFiltered;
   final void Function(int fromMs, int toMs)? onRangeSelected;
   final void Function(int fromMs, int toMs)? onViewportChanged;
   final void Function(int tsMs, int viewStartMs, int viewEndMs)? onMomentTapped;
@@ -177,6 +179,12 @@ class _TimelineChartState extends State<TimelineChart>
         _hasAnimatedLiveVal = true;
       }
     }
+    if (widget.isDeviceFiltered != oldWidget.isDeviceFiltered) {
+      _hoverFetchDebounce?.cancel();
+      _hoverRequestedBucket = null;
+      _hoverApps = const [];
+      _loadingHoverApps = false;
+    }
     if (widget.isLive && !_ticker.isActive) {
       _baseWallMs = DateTime.now().millisecondsSinceEpoch.toDouble();
       _lastElapsedMs = 0.0;
@@ -198,7 +206,9 @@ class _TimelineChartState extends State<TimelineChart>
   }
 
   void _scheduleHoverAppsFetch(SystemSample? sample) {
-    if (sample == null || widget.loadHoverApps == null) {
+    if (widget.isDeviceFiltered ||
+        sample == null ||
+        widget.loadHoverApps == null) {
       _hoverFetchDebounce?.cancel();
       _hoverRequestedBucket = null;
       return;
@@ -487,6 +497,7 @@ class _TimelineChartState extends State<TimelineChart>
                               valueText:
                                   _formatValue(_valueFor(hoveredSample)),
                               activeTab: widget.activeTab,
+                              isDeviceFiltered: widget.isDeviceFiltered,
                               apps: _hoverApps,
                               loadingApps: _loadingHoverApps,
                               hoverX: hoverOffset.dx,
@@ -612,6 +623,7 @@ class _HoverTooltip extends StatelessWidget {
     required this.sample,
     required this.valueText,
     required this.activeTab,
+    required this.isDeviceFiltered,
     required this.apps,
     required this.loadingApps,
     required this.hoverX,
@@ -623,6 +635,7 @@ class _HoverTooltip extends StatelessWidget {
   final SystemSample sample;
   final String valueText;
   final MonitorTab activeTab;
+  final bool isDeviceFiltered;
   final List<AppAggregate> apps;
   final bool loadingApps;
   final double hoverX;
@@ -634,8 +647,8 @@ class _HoverTooltip extends StatelessWidget {
     return switch (activeTab) {
       MonitorTab.cpu || MonitorTab.gpu => Formatters.pct(app.avgCpuPct),
       MonitorTab.memory => Formatters.bytes(app.avgMemBytes),
-      MonitorTab.disk => '${Formatters.bytes(app.totalDiskBytes)}/s',
-      MonitorTab.network => '${Formatters.bytes(app.totalNetBytes)}/s',
+      MonitorTab.disk => Formatters.bps((app.totalDiskBytes / 4).round()),
+      MonitorTab.network => Formatters.bps((app.totalNetBytes / 4).round()),
     };
   }
 
@@ -702,7 +715,35 @@ class _HoverTooltip extends StatelessWidget {
                 ],
               ),
               const SizedBox(height: 8),
-              if (topApps.isEmpty)
+              if (isDeviceFiltered) ...[
+                _TooltipMetricRow(
+                  label: activeTab == MonitorTab.network ? 'Download' : 'Read',
+                  value: activeTab == MonitorTab.network
+                      ? Formatters.bps(sample.netRxBps)
+                      : Formatters.bps(sample.diskReadBps),
+                ),
+                _TooltipMetricRow(
+                  label: activeTab == MonitorTab.network ? 'Upload' : 'Write',
+                  value: activeTab == MonitorTab.network
+                      ? Formatters.bps(sample.netTxBps)
+                      : Formatters.bps(sample.diskWriteBps),
+                ),
+                const SizedBox(height: 6),
+                Divider(
+                  height: 1,
+                  color: theme.colorScheme.onSurface.withValues(alpha: 0.08),
+                ),
+                const SizedBox(height: 5),
+                Text(
+                  'Per-process I/O is system-wide only · Click to inspect',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                    fontSize: 10.5,
+                  ),
+                ),
+              ] else if (topApps.isEmpty)
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 4),
                   child: Text(
@@ -768,6 +809,48 @@ class _HoverTooltip extends StatelessWidget {
             ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _TooltipMetricRow extends StatelessWidget {
+  const _TooltipMetricRow({
+    required this.label,
+    required this.value,
+  });
+
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 2.5),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall?.copyWith(
+                fontWeight: FontWeight.w500,
+                fontSize: 12,
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Text(
+            value,
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: theme.colorScheme.onSurface,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
       ),
     );
   }
