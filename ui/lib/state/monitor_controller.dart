@@ -291,6 +291,13 @@ class MonitorController extends ChangeNotifier {
       ? Duration(minutes: _customRangeMinutes!)
       : _timeRange.duration;
 
+  int get momentWindowSecs {
+    final ms = activeRangeDuration.inMilliseconds;
+    if (ms <= 3600000) return 1;
+    if (ms <= 24 * 3600000) return 10;
+    return 60;
+  }
+
   String get activeRangeLabel => _customRangeMinutes != null
       ? 'Last $_customRangeMinutes min'
       : _timeRange.longLabel;
@@ -866,14 +873,29 @@ class MonitorController extends ChangeNotifier {
     notifyListeners();
 
     try {
-      _historicalApps = await _api.getTopApps(
-        fromMs: tsMs - 3000,
-        toMs: tsMs + 3000,
-        sortBy: _sortMetricForTab(_activeTab),
-        diskId: _activeEtwDiskId(),
-        ifId: _activeEtwIfId(),
+      final halfMs = momentWindowSecs * 500;
+      final sortMetric = _sortMetricForTab(_activeTab);
+      final diskId = _activeEtwDiskId();
+      final ifId = _activeEtwIfId();
+      var apps = await _api.getTopApps(
+        fromMs: tsMs - halfMs,
+        toMs: tsMs + halfMs,
+        sortBy: sortMetric,
+        diskId: diskId,
+        ifId: ifId,
         limit: 100,
       );
+      if (apps.isEmpty) {
+        apps = await _api.getTopApps(
+          fromMs: tsMs - 3000,
+          toMs: tsMs + 3000,
+          sortBy: sortMetric,
+          diskId: diskId,
+          ifId: ifId,
+          limit: 100,
+        );
+      }
+      _historicalApps = apps;
       _lastError = null;
     } catch (e, st) {
       _lastError = e.toString();
@@ -975,14 +997,16 @@ class MonitorController extends ChangeNotifier {
     final diskId = _activeEtwDiskId();
     final ifId = _activeEtwIfId();
     final devKey = diskId ?? ifId ?? 'all';
-    final key = '${_activeTab.name}_${devKey}_${tsMs ~/ 2000}';
+    final winSecs = momentWindowSecs;
+    final key = '${_activeTab.name}_${devKey}_${tsMs ~/ (winSecs * 1000)}';
     final cached = _hoverAppsCache[key];
     if (cached != null) return cached;
 
     try {
+      final halfMs = winSecs * 500;
       final apps = await _api.getTopApps(
-        fromMs: tsMs - 2000,
-        toMs: tsMs + 2000,
+        fromMs: tsMs - halfMs,
+        toMs: tsMs + halfMs,
         sortBy: _sortMetricForTab(_activeTab),
         diskId: diskId,
         ifId: ifId,

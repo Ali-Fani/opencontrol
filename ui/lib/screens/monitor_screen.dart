@@ -357,6 +357,7 @@ class _MonitorScreenState extends State<MonitorScreen> {
                             activeTab: ctrl.activeTab,
                             isDeviceFiltered: hasSelectedDisk || hasSelectedIf,
                             etwActive: ctrl.etwActive,
+                            hoverWindowSecs: ctrl.momentWindowSecs,
                             pins: ctrl.pins,
                             accentColor: accent,
                             height: chartHeight,
@@ -537,6 +538,10 @@ class _MonitorScreenState extends State<MonitorScreen> {
                                     sortColumn: _sortColumn,
                                     sortAsc: _sortAsc,
                                     selectedBinaryId: ctrl.selectedBinaryId,
+                                    momentWindowSecs:
+                                        ctrl.selectedTimestampMs != null
+                                            ? ctrl.momentWindowSecs
+                                            : null,
                                     onSort: _onSort,
                                     onSelectBinary: ctrl.selectBinary,
                                   ),
@@ -2029,6 +2034,7 @@ class _HistoricalAppsTable extends StatelessWidget {
     required this.sortColumn,
     required this.sortAsc,
     required this.selectedBinaryId,
+    this.momentWindowSecs,
     required this.onSort,
     required this.onSelectBinary,
   });
@@ -2040,6 +2046,7 @@ class _HistoricalAppsTable extends StatelessWidget {
   final _AppSortColumn sortColumn;
   final bool sortAsc;
   final int? selectedBinaryId;
+  final int? momentWindowSecs;
   final ValueChanged<_AppSortColumn> onSort;
   final ValueChanged<int> onSelectBinary;
 
@@ -2164,9 +2171,17 @@ class _HistoricalAppsTable extends StatelessWidget {
                 ),
                 Expanded(
                   child: Text(
-                    activeTab == MonitorTab.network
-                        ? Formatters.bytes(app.totalNetBytes)
-                        : Formatters.bytes(app.totalDiskBytes),
+                    () {
+                      final bytes = activeTab == MonitorTab.network
+                          ? app.totalNetBytes
+                          : app.totalDiskBytes;
+                      if (momentWindowSecs != null) {
+                        return Formatters.bps(
+                          (bytes / math.max(1, momentWindowSecs!)).round(),
+                        );
+                      }
+                      return Formatters.bytes(bytes);
+                    }(),
                     textAlign: TextAlign.right,
                   ),
                 ),

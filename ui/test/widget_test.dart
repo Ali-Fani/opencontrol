@@ -365,6 +365,7 @@ void main() {
                   isLive: false,
                   activeTab: MonitorTab.disk,
                   isDeviceFiltered: false,
+                  hoverWindowSecs: 4,
                   pins: const [],
                   accentColor: Colors.blue,
                   loadHoverApps: (_) async {

@@ -779,3 +779,431 @@ fn test_app_disk_and_net_attribution_rollups_and_sorting() {
     assert_eq!(rolled_disk1.len(), 2);
     assert_eq!(rolled_disk1[0].binary_id, bin_b);
 }
+
+#[test]
+fn test_query_and_rollup_performance_budget() {
+    use opencontrol_common::models::AppDiskMetricSample;
+    use std::time::{Duration, Instant};
+
+    let dir = TempDirGuard::new("perf_budget");
+    let storage = Storage::open(&make_config(&dir)).expect("open storage");
+
+    let mut bin_ids = Vec::with_capacity(10);
+    for i in 0..10 {
+        let (id, _) = storage
+            .upsert_binary(
+                &format!(r"C:\perf\app_{i}.exe"),
+                &format!("app_{i}.exe"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+                1_000,
+            )
+            .unwrap();
+        bin_ids.push(id);
+    }
+
+    // 1,800 seconds (30 min): 1,800 sys rows, 18,000 app rows, 3,600 disk rows, 3,600 app_disk rows.
+    let base_ts = 1_700_000_000_000_i64;
+    let mut app_batch = Vec::with_capacity(18_000);
+    let mut disk_batch = Vec::with_capacity(3_600);
+    let mut app_disk_batch = Vec::with_capacity(3_600);
+    for sec in 0..1_800_i64 {
+        let ts = base_ts + sec * 1_000;
+        storage
+            .insert_system_sample(&SystemSample {
+                ts_ms: ts,
+                cpu_pct: 25.0,
+                mem_used_bytes: 8_000_000_000,
+                mem_total_bytes: 16_000_000_000,
+                disk_read_bps: 1_000_000,
+                disk_write_bps: 500_000,
+                net_rx_bps: 100_000,
+                net_tx_bps: 50_000,
+                gpu_pct: Some(15.0),
+                temp_cpu_c: None,
+                temp_gpu_c: None,
+                process_count: 100,
+            })
+            .unwrap();
+
+        for (idx, &bin_id) in bin_ids.iter().enumerate() {
+            app_batch.push(AppMetricSample {
+                ts_ms: ts,
+                binary_id: bin_id,
+                cpu_pct: idx as f32,
+                mem_bytes: (idx as u64 + 1) * 1_000_000,
+                disk_read_bps: (idx as u64 + 1) * 10_000,
+                disk_write_bps: (idx as u64 + 1) * 5_000,
+                net_rx_bps: 1_000,
+                net_tx_bps: 500,
+                gpu_pct: None,
+                instance_count: 1,
+            });
+        }
+
+        for d in 0..2 {
+            disk_batch.push(DiskSample {
+                ts_ms: ts,
+                disk_id: format!("Disk {d}"),
+                label: format!("Disk {d}"),
+                read_bps: 500_000,
+                write_bps: 250_000,
+                raid_group: None,
+                is_raid_virtual: false,
+            });
+            app_disk_batch.push(AppDiskMetricSample {
+                ts_ms: ts,
+                disk_id: format!("Disk {d}"),
+                binary_id: bin_ids[d],
+                read_bps: 500_000,
+                write_bps: 250_000,
+            });
+        }
+    }
+    storage.insert_app_samples(&app_batch).unwrap();
+    storage.insert_disk_samples(&disk_batch).unwrap();
+    storage.insert_app_disk_samples(&app_disk_batch).unwrap();
+
+    let end_ts = base_ts + 1_799_000;
+    let budget = Duration::from_millis(500);
+
+    let t0 = Instant::now();
+    let sys_hist = storage
+        .query_system_history(base_ts, end_ts, 1200)
+        .unwrap();
+    let d_sys = t0.elapsed();
+    assert!(!sys_hist.is_empty());
+
+    let t1 = Instant::now();
+    let moment_apps = storage
+        .query_top_apps(end_ts - 500, end_ts + 500, SortMetric::Disk, 100)
+        .unwrap();
+    let d_moment = t1.elapsed();
+    assert_eq!(moment_apps.len(), 10);
+
+    let t2 = Instant::now();
+    let window_apps = storage
+        .query_top_apps(end_ts - 300_000, end_ts, SortMetric::Disk, 100)
+        .unwrap();
+    let d_window = t2.elapsed();
+    assert_eq!(window_apps.len(), 10);
+
+    let t3 = Instant::now();
+    let disk_hist = storage
+        .query_disk_history(base_ts, end_ts, Some("Disk 1"), 1200)
+        .unwrap();
+    let d_disk = t3.elapsed();
+    assert!(!disk_hist.is_empty());
+
+    let t4 = Instant::now();
+    let disk_apps = storage
+        .query_top_apps_for_disk(end_ts - 500, end_ts + 500, "Disk 1", 100)
+        .unwrap();
+    let d_disk_apps = t4.elapsed();
+    assert_eq!(disk_apps.len(), 1);
+
+    let retention = RetentionConfig::default();
+    storage.run_rollup_and_prune(end_ts, &retention).unwrap();
+
+    // Add 60s of new data and measure incremental rollup speed
+    let mut new_apps = Vec::with_capacity(600);
+    for sec in 1_800..1_860_i64 {
+        let ts = base_ts + sec * 1_000;
+        for &bin_id in &bin_ids {
+            new_apps.push(AppMetricSample {
+                ts_ms: ts,
+                binary_id: bin_id,
+                cpu_pct: 5.0,
+                mem_bytes: 1_000_000,
+                disk_read_bps: 10_000,
+                disk_write_bps: 5_000,
+                net_rx_bps: 1_000,
+                net_tx_bps: 500,
+                gpu_pct: None,
+                instance_count: 1,
+            });
+        }
+    }
+    storage.insert_app_samples(&new_apps).unwrap();
+    let t5 = Instant::now();
+    storage
+        .run_rollup_and_prune(base_ts + 1_859_000, &retention)
+        .unwrap();
+    let d_rollup = t5.elapsed();
+
+    println!(
+        "perf_budget: sys_30m={:?} top_apps_1s={:?} top_apps_5m={:?} disk_30m={:?} disk_apps_1s={:?} inc_rollup={:?}",
+        d_sys, d_moment, d_window, d_disk, d_disk_apps, d_rollup
+    );
+
+    assert!(d_sys < budget, "sys_30m took {d_sys:?}");
+    assert!(d_moment < budget, "top_apps_1s took {d_moment:?}");
+    assert!(d_window < budget, "top_apps_5m took {d_window:?}");
+    assert!(d_disk < budget, "disk_30m took {d_disk:?}");
+    assert!(d_disk_apps < budget, "disk_apps_1s took {d_disk_apps:?}");
+    assert!(d_rollup < budget, "inc_rollup took {d_rollup:?}");
+}
+
+#[test]
+#[ignore = "heavy 470k-row stress benchmark; run with --ignored --nocapture"]
+fn test_heavy_storage_query_and_rollup_stress() {
+    use opencontrol_common::models::{AppDiskMetricSample, AppNetMetricSample, NetIfSample};
+    use std::time::{Duration, Instant};
+
+    let dir = TempDirGuard::new("heavy_stress");
+    let storage = Storage::open(&make_config(&dir)).expect("open storage");
+
+    let mut bin_ids = Vec::with_capacity(30);
+    for i in 0..30 {
+        let (id, _) = storage
+            .upsert_binary(
+                &format!(r"C:\stress\app_{i}.exe"),
+                &format!("app_{i}.exe"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+                1_000,
+            )
+            .unwrap();
+        bin_ids.push(id);
+    }
+
+    let base_ts = 1_700_000_000_000_i64;
+    let total_secs = 10_000_i64;
+    let mut app_batch = Vec::with_capacity(30_000);
+    let mut disk_batch = Vec::with_capacity(4_000);
+    let mut app_disk_batch = Vec::with_capacity(4_000);
+    let mut net_batch = Vec::with_capacity(4_000);
+    let mut app_net_batch = Vec::with_capacity(4_000);
+
+    let seed_start = Instant::now();
+    for sec in 0..total_secs {
+        let ts = base_ts + sec * 1_000;
+        storage
+            .insert_system_sample(&SystemSample {
+                ts_ms: ts,
+                cpu_pct: 32.0,
+                mem_used_bytes: 10_000_000_000,
+                mem_total_bytes: 16_000_000_000,
+                disk_read_bps: 2_000_000,
+                disk_write_bps: 1_000_000,
+                net_rx_bps: 500_000,
+                net_tx_bps: 250_000,
+                gpu_pct: Some(20.0),
+                temp_cpu_c: None,
+                temp_gpu_c: None,
+                process_count: 150,
+            })
+            .unwrap();
+
+        for (idx, &bin_id) in bin_ids.iter().enumerate() {
+            app_batch.push(AppMetricSample {
+                ts_ms: ts,
+                binary_id: bin_id,
+                cpu_pct: idx as f32,
+                mem_bytes: (idx as u64 + 1) * 1_000_000,
+                disk_read_bps: (idx as u64 + 1) * 10_000,
+                disk_write_bps: (idx as u64 + 1) * 5_000,
+                net_rx_bps: (idx as u64 + 1) * 2_000,
+                net_tx_bps: (idx as u64 + 1) * 1_000,
+                gpu_pct: None,
+                instance_count: 1,
+            });
+        }
+        if app_batch.len() >= 30_000 {
+            storage.insert_app_samples(&app_batch).unwrap();
+            app_batch.clear();
+        }
+
+        for d in 0..4 {
+            let disk_id = format!("Disk {d}");
+            disk_batch.push(DiskSample {
+                ts_ms: ts,
+                disk_id: disk_id.clone(),
+                label: disk_id.clone(),
+                read_bps: 500_000,
+                write_bps: 250_000,
+                raid_group: None,
+                is_raid_virtual: false,
+            });
+            app_disk_batch.push(AppDiskMetricSample {
+                ts_ms: ts,
+                disk_id,
+                binary_id: bin_ids[d],
+                read_bps: 500_000,
+                write_bps: 250_000,
+            });
+            let if_id = format!("NIC {d}");
+            net_batch.push(NetIfSample {
+                ts_ms: ts,
+                if_id: if_id.clone(),
+                label: if_id.clone(),
+                rx_bps: 125_000,
+                tx_bps: 62_500,
+                parent_if_id: None,
+                if_kind: None,
+                description: None,
+            });
+            app_net_batch.push(AppNetMetricSample {
+                ts_ms: ts,
+                if_id,
+                binary_id: bin_ids[d],
+                rx_bps: 125_000,
+                tx_bps: 62_500,
+            });
+        }
+        if disk_batch.len() >= 4_000 {
+            storage.insert_disk_samples(&disk_batch).unwrap();
+            storage.insert_app_disk_samples(&app_disk_batch).unwrap();
+            storage.insert_net_if_samples(&net_batch).unwrap();
+            storage.insert_app_net_samples(&app_net_batch).unwrap();
+            disk_batch.clear();
+            app_disk_batch.clear();
+            net_batch.clear();
+            app_net_batch.clear();
+        }
+    }
+    if !app_batch.is_empty() {
+        storage.insert_app_samples(&app_batch).unwrap();
+    }
+    if !disk_batch.is_empty() {
+        storage.insert_disk_samples(&disk_batch).unwrap();
+        storage.insert_app_disk_samples(&app_disk_batch).unwrap();
+        storage.insert_net_if_samples(&net_batch).unwrap();
+        storage.insert_app_net_samples(&app_net_batch).unwrap();
+    }
+    let seed_elapsed = seed_start.elapsed();
+
+    let end_ts = base_ts + (total_secs - 1) * 1_000;
+
+    let t = Instant::now();
+    let s1h = storage
+        .query_system_history(end_ts - 3_600_000, end_ts, 1200)
+        .unwrap();
+    let d_sys_1h = t.elapsed();
+    assert!(!s1h.is_empty());
+
+    let t = Instant::now();
+    let a_1s = storage
+        .query_top_apps(end_ts - 500, end_ts + 500, SortMetric::Disk, 100)
+        .unwrap();
+    let d_apps_1s = t.elapsed();
+    assert_eq!(a_1s.len(), 30);
+
+    let t = Instant::now();
+    let a_5m = storage
+        .query_top_apps(end_ts - 300_000, end_ts, SortMetric::Disk, 100)
+        .unwrap();
+    let d_apps_5m = t.elapsed();
+    assert_eq!(a_5m.len(), 30);
+
+    let t = Instant::now();
+    let a_1h = storage
+        .query_top_apps(end_ts - 3_600_000, end_ts, SortMetric::Cpu, 100)
+        .unwrap();
+    let d_apps_1h = t.elapsed();
+    assert_eq!(a_1h.len(), 30);
+
+    let t = Instant::now();
+    let disk_1h = storage
+        .query_disk_history(end_ts - 3_600_000, end_ts, Some("Disk 1"), 1200)
+        .unwrap();
+    let d_disk_1h = t.elapsed();
+    assert!(!disk_1h.is_empty());
+
+    let t = Instant::now();
+    let disk_all_1h = storage
+        .query_disk_history(end_ts - 3_600_000, end_ts, None, 1200)
+        .unwrap();
+    let d_disk_all_1h = t.elapsed();
+    assert!(!disk_all_1h.is_empty());
+
+    let t = Instant::now();
+    let net_1h = storage
+        .query_net_if_history(end_ts - 3_600_000, end_ts, Some("NIC 1"), 1200)
+        .unwrap();
+    let d_net_1h = t.elapsed();
+    assert!(!net_1h.is_empty());
+
+    let t = Instant::now();
+    let disk_apps_1s = storage
+        .query_top_apps_for_disk(end_ts - 500, end_ts + 500, "Disk 1", 100)
+        .unwrap();
+    let d_disk_apps_1s = t.elapsed();
+    assert_eq!(disk_apps_1s.len(), 1);
+
+    let t = Instant::now();
+    let disk_apps_5m = storage
+        .query_top_apps_for_disk(end_ts - 300_000, end_ts, "Disk 1", 100)
+        .unwrap();
+    let d_disk_apps_5m = t.elapsed();
+    assert_eq!(disk_apps_5m.len(), 1);
+
+    let t = Instant::now();
+    let net_apps_1s = storage
+        .query_top_apps_for_net_if(end_ts - 500, end_ts + 500, "NIC 1", 100)
+        .unwrap();
+    let d_net_apps_1s = t.elapsed();
+    assert_eq!(net_apps_1s.len(), 1);
+
+    let retention = RetentionConfig::default();
+    let t = Instant::now();
+    storage.run_rollup_and_prune(end_ts, &retention).unwrap();
+    let d_full_rollup = t.elapsed();
+
+    // Verify 3h query uses 10s rollup
+    let t = Instant::now();
+    let s3h = storage
+        .query_system_history(base_ts, end_ts, 1200)
+        .unwrap();
+    let d_sys_3h = t.elapsed();
+    assert!(!s3h.is_empty());
+
+    // Append 60s of new data and measure incremental 60s rollup
+    let mut new_apps = Vec::with_capacity(1_800);
+    for sec in total_secs..(total_secs + 60) {
+        let ts = base_ts + sec * 1_000;
+        for &bin_id in &bin_ids {
+            new_apps.push(AppMetricSample {
+                ts_ms: ts,
+                binary_id: bin_id,
+                cpu_pct: 5.0,
+                mem_bytes: 1_000_000,
+                disk_read_bps: 10_000,
+                disk_write_bps: 5_000,
+                net_rx_bps: 1_000,
+                net_tx_bps: 500,
+                gpu_pct: None,
+                instance_count: 1,
+            });
+        }
+    }
+    storage.insert_app_samples(&new_apps).unwrap();
+    let t = Instant::now();
+    storage
+        .run_rollup_and_prune(base_ts + (total_secs + 59) * 1_000, &retention)
+        .unwrap();
+    let d_inc_rollup = t.elapsed();
+
+    println!(
+        "heavy_stress (470k rows, seeded in {seed_elapsed:?}):\n  sys_1h={d_sys_1h:?} sys_3h={d_sys_3h:?}\n  top_apps_1s={d_apps_1s:?} top_apps_5m={d_apps_5m:?} top_apps_1h={d_apps_1h:?}\n  disk_1h={d_disk_1h:?} disk_all_1h={d_disk_all_1h:?} net_1h={d_net_1h:?}\n  disk_apps_1s={d_disk_apps_1s:?} disk_apps_5m={d_disk_apps_5m:?} net_apps_1s={d_net_apps_1s:?}\n  full_rollup={d_full_rollup:?} inc_rollup={d_inc_rollup:?}"
+    );
+
+    assert!(d_apps_1s < Duration::from_millis(100));
+    assert!(d_apps_5m < Duration::from_millis(250));
+    assert!(d_apps_1h < Duration::from_millis(500));
+    assert!(d_disk_1h < Duration::from_millis(250));
+    assert!(d_net_1h < Duration::from_millis(250));
+    assert!(d_disk_apps_1s < Duration::from_millis(100));
+    assert!(d_net_apps_1s < Duration::from_millis(100));
+    assert!(d_inc_rollup < Duration::from_millis(250));
+}

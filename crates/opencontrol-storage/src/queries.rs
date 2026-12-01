@@ -1445,6 +1445,7 @@ impl Storage {
                        AVG(temp_gpu_c),
                        CAST(AVG(process_count) AS INTEGER)
                 FROM sys_metrics_1s
+                WHERE ts_ms >= COALESCE((SELECT MAX(ts_ms) FROM sys_metrics_10s), 0) - 10000
                 GROUP BY bucket_ts",
                 [],
             )?;
@@ -1467,6 +1468,7 @@ impl Storage {
                        AVG(gpu_pct),
                        MAX(instance_count)
                 FROM app_metrics_1s
+                WHERE ts_ms >= COALESCE((SELECT MAX(ts_ms) FROM app_metrics_10s), 0) - 10000
                 GROUP BY bucket_ts, binary_id",
                 [],
             )?;
@@ -1491,6 +1493,7 @@ impl Storage {
                        AVG(temp_gpu_c),
                        CAST(AVG(process_count) AS INTEGER)
                 FROM sys_metrics_10s
+                WHERE ts_ms >= COALESCE((SELECT MAX(ts_ms) FROM sys_metrics_1m), 0) - 60000
                 GROUP BY bucket_ts",
                 [],
             )?;
@@ -1513,6 +1516,7 @@ impl Storage {
                        AVG(gpu_pct),
                        MAX(instance_count)
                 FROM app_metrics_10s
+                WHERE ts_ms >= COALESCE((SELECT MAX(ts_ms) FROM app_metrics_1m), 0) - 60000
                 GROUP BY bucket_ts, binary_id",
                 [],
             )?;
@@ -1533,6 +1537,7 @@ impl Storage {
                        MAX(raid_group),
                        MAX(is_raid_virtual)
                 FROM disk_metrics_1s
+                WHERE ts_ms >= COALESCE((SELECT MAX(ts_ms) FROM disk_metrics_10s), 0) - 10000
                 GROUP BY bucket_ts, disk_id",
                 [],
             )?;
@@ -1550,6 +1555,7 @@ impl Storage {
                        MAX(raid_group),
                        MAX(is_raid_virtual)
                 FROM disk_metrics_10s
+                WHERE ts_ms >= COALESCE((SELECT MAX(ts_ms) FROM disk_metrics_1m), 0) - 60000
                 GROUP BY bucket_ts, disk_id",
                 [],
             )?;
@@ -1565,6 +1571,7 @@ impl Storage {
                        CAST(AVG(rx_bps) AS INTEGER),
                        CAST(AVG(tx_bps) AS INTEGER)
                 FROM net_if_metrics_1s
+                WHERE ts_ms >= COALESCE((SELECT MAX(ts_ms) FROM net_if_metrics_10s), 0) - 10000
                 GROUP BY bucket_ts, if_id",
                 [],
             )?;
@@ -1580,6 +1587,7 @@ impl Storage {
                        CAST(AVG(rx_bps) AS INTEGER),
                        CAST(AVG(tx_bps) AS INTEGER)
                 FROM net_if_metrics_10s
+                WHERE ts_ms >= COALESCE((SELECT MAX(ts_ms) FROM net_if_metrics_1m), 0) - 60000
                 GROUP BY bucket_ts, if_id",
                 [],
             )?;
@@ -1595,6 +1603,7 @@ impl Storage {
                        CAST(AVG(read_bps) AS INTEGER),
                        CAST(AVG(write_bps) AS INTEGER)
                 FROM app_disk_metrics_1s
+                WHERE ts_ms >= COALESCE((SELECT MAX(ts_ms) FROM app_disk_metrics_10s), 0) - 10000
                 GROUP BY bucket_ts, disk_id, binary_id",
                 [],
             )?;
@@ -1610,6 +1619,7 @@ impl Storage {
                        CAST(AVG(read_bps) AS INTEGER),
                        CAST(AVG(write_bps) AS INTEGER)
                 FROM app_disk_metrics_10s
+                WHERE ts_ms >= COALESCE((SELECT MAX(ts_ms) FROM app_disk_metrics_1m), 0) - 60000
                 GROUP BY bucket_ts, disk_id, binary_id",
                 [],
             )?;
@@ -1625,6 +1635,7 @@ impl Storage {
                        CAST(AVG(rx_bps) AS INTEGER),
                        CAST(AVG(tx_bps) AS INTEGER)
                 FROM app_net_metrics_1s
+                WHERE ts_ms >= COALESCE((SELECT MAX(ts_ms) FROM app_net_metrics_10s), 0) - 10000
                 GROUP BY bucket_ts, if_id, binary_id",
                 [],
             )?;
@@ -1640,6 +1651,7 @@ impl Storage {
                        CAST(AVG(rx_bps) AS INTEGER),
                        CAST(AVG(tx_bps) AS INTEGER)
                 FROM app_net_metrics_10s
+                WHERE ts_ms >= COALESCE((SELECT MAX(ts_ms) FROM app_net_metrics_1m), 0) - 60000
                 GROUP BY bucket_ts, if_id, binary_id",
                 [],
             )?;

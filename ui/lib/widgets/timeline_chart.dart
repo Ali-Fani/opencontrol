@@ -26,6 +26,7 @@ class TimelineChart extends StatefulWidget {
     required this.accentColor,
     this.isDeviceFiltered = false,
     this.etwActive = false,
+    this.hoverWindowSecs = 1,
     this.onRangeSelected,
     this.onViewportChanged,
     this.onMomentTapped,
@@ -47,6 +48,7 @@ class TimelineChart extends StatefulWidget {
   final Color accentColor;
   final bool isDeviceFiltered;
   final bool etwActive;
+  final int hoverWindowSecs;
   final void Function(int fromMs, int toMs)? onRangeSelected;
   final void Function(int fromMs, int toMs)? onViewportChanged;
   final void Function(int tsMs, int viewStartMs, int viewEndMs)? onMomentTapped;
@@ -522,6 +524,7 @@ class _TimelineChartState extends State<TimelineChart>
                               activeTab: widget.activeTab,
                               isDeviceFiltered: widget.isDeviceFiltered,
                               etwActive: widget.etwActive,
+                              hoverWindowSecs: widget.hoverWindowSecs,
                               apps: _hoverApps,
                               loadingApps: _loadingHoverApps,
                               hoverX: hoverOffset.dx,
@@ -649,6 +652,7 @@ class _HoverTooltip extends StatelessWidget {
     required this.activeTab,
     required this.isDeviceFiltered,
     required this.etwActive,
+    this.hoverWindowSecs = 1,
     required this.apps,
     required this.loadingApps,
     required this.hoverX,
@@ -662,6 +666,7 @@ class _HoverTooltip extends StatelessWidget {
   final MonitorTab activeTab;
   final bool isDeviceFiltered;
   final bool etwActive;
+  final int hoverWindowSecs;
   final List<AppAggregate> apps;
   final bool loadingApps;
   final double hoverX;
@@ -670,11 +675,12 @@ class _HoverTooltip extends StatelessWidget {
   final Color accentColor;
 
   String _formatAppValue(AppAggregate app) {
+    final secs = math.max(1, hoverWindowSecs);
     return switch (activeTab) {
       MonitorTab.cpu || MonitorTab.gpu => Formatters.pct(app.avgCpuPct),
       MonitorTab.memory => Formatters.bytes(app.avgMemBytes),
-      MonitorTab.disk => Formatters.bps((app.totalDiskBytes / 4).round()),
-      MonitorTab.network => Formatters.bps((app.totalNetBytes / 4).round()),
+      MonitorTab.disk => Formatters.bps((app.totalDiskBytes / secs).round()),
+      MonitorTab.network => Formatters.bps((app.totalNetBytes / secs).round()),
     };
   }
 
