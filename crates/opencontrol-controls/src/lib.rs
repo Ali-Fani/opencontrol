@@ -2,7 +2,10 @@ use std::path::Path;
 use std::process::Command;
 
 use opencontrol_common::{ControlActionResult, CpuPriority};
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS,
     IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_CREATION_FLAGS,
@@ -228,6 +231,73 @@ pub fn set_network_block(exe_path: &str, blocked: bool) -> ControlActionResult {
     }
 }
 
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Terminate all other running processes matching `exe_name` (case-insensitive),
+/// excluding system PIDs (`<= 4`) and the current process.
+pub fn terminate_other_instances_of(exe_name: &str) -> ControlActionResult {
+    let snapshot = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
+        Ok(h) => OwnedHandle(h),
+        Err(e) => {
+            return ControlActionResult {
+                ok: false,
+                message: format!("CreateToolhelp32Snapshot failed: {e}"),
+                affected_pids: Vec::new(),
+                elevation_required: false,
+            };
+        }
+    };
+
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+
+    let mut target_pids = Vec::new();
+    let self_pid = std::process::id();
+
+    if unsafe { Process32FirstW(snapshot.0, &mut entry) }.is_ok() {
+        loop {
+            let pid = entry.th32ProcessID;
+            if pid > 4 && pid != self_pid {
+                let nul_pos = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..nul_pos]);
+                if name.eq_ignore_ascii_case(exe_name) {
+                    target_pids.push(pid);
+                }
+            }
+            if unsafe { Process32NextW(snapshot.0, &mut entry) }.is_err() {
+                break;
+            }
+        }
+    }
+
+    if target_pids.is_empty() {
+        return ControlActionResult {
+            ok: true,
+            message: "No other instances running".to_string(),
+            affected_pids: Vec::new(),
+            elevation_required: false,
+        };
+    }
+
+    kill_pids(&target_pids)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,6 +306,13 @@ mod tests {
     fn kill_pids_protects_self_and_system_pids() {
         let res = kill_pids(&[0, 4, std::process::id()]);
         assert!(!res.ok);
+        assert!(res.affected_pids.is_empty());
+    }
+
+    #[test]
+    fn terminate_other_instances_noop_for_nonexistent_exe() {
+        let res = terminate_other_instances_of("nonexistent-opencontrol-test.exe");
+        assert!(res.ok);
         assert!(res.affected_pids.is_empty());
     }
 

@@ -11,6 +11,25 @@ import 'state/monitor_controller.dart';
 import 'state/settings_controller.dart';
 import 'state/theme_controller.dart';
 
+String _defaultDataDir() {
+  final localAppData = Platform.environment['LOCALAPPDATA'];
+  if (localAppData != null && localAppData.isNotEmpty) {
+    return '$localAppData\\OpenControl';
+  }
+  return '${Directory.systemTemp.path}\\OpenControl';
+}
+
+Future<bool> _isServiceListening() async {
+  try {
+    final res = await http
+        .get(Uri.parse('http://127.0.0.1:47621/api/v1/health'))
+        .timeout(const Duration(milliseconds: 400));
+    return res.statusCode == 200 || res.statusCode == 401;
+  } catch (_) {
+    return false;
+  }
+}
+
 Future<void> _ensureBundledServiceRunning() async {
   if (!Platform.isWindows) return;
   try {
@@ -18,15 +37,9 @@ Future<void> _ensureBundledServiceRunning() async {
     final serviceExe = File('$exeDir\\opencontrol-service.exe');
     if (!await serviceExe.exists()) return;
 
-    try {
-      final res = await http
-          .get(Uri.parse('http://127.0.0.1:47621/api/v1/health'))
-          .timeout(const Duration(milliseconds: 400));
-      if (res.statusCode == 200 || res.statusCode == 401) return;
-    } catch (_) {
-      // Service is not listening yet; launch it detached.
-    }
+    if (await _isServiceListening()) return;
 
+    var launched = false;
     try {
       final q = await Process.run(
         'schtasks',
@@ -37,16 +50,23 @@ Future<void> _ensureBundledServiceRunning() async {
           'schtasks',
           ['/Run', '/TN', 'OpenControlService'],
         );
-        if (r.exitCode == 0) return;
+        launched = r.exitCode == 0;
       }
     } catch (_) {}
 
-    await Process.start(
-      serviceExe.path,
-      const [],
-      workingDirectory: exeDir,
-      mode: ProcessStartMode.detached,
-    );
+    if (!launched) {
+      await Process.start(
+        serviceExe.path,
+        ['--data-dir', _defaultDataDir()],
+        workingDirectory: exeDir,
+        mode: ProcessStartMode.detached,
+      );
+    }
+
+    for (var i = 0; i < 15; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      if (await _isServiceListening()) break;
+    }
   } catch (_) {}
 }
 

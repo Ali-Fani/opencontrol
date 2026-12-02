@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 
 import '../models/models.dart';
 import '../services/api_client.dart';
@@ -441,6 +442,17 @@ class SettingsController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<bool> _isServiceListening() async {
+    try {
+      final res = await http
+          .get(Uri.parse('http://127.0.0.1:47621/api/v1/health'))
+          .timeout(const Duration(milliseconds: 350));
+      return res.statusCode == 200 || res.statusCode == 401;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<bool> installElevatedServiceTask() async {
     if (!Platform.isWindows || _installingService) return false;
     _installingService = true;
@@ -481,6 +493,7 @@ class SettingsController extends ChangeNotifier {
   <Actions Context="Author">
     <Exec>
       <Command>${_xmlEscape(serviceExe.path)}</Command>
+      <Arguments>--replace --data-dir &quot;${_xmlEscape(defaultDataDir)}&quot;</Arguments>
       <WorkingDirectory>${_xmlEscape(exeDir)}</WorkingDirectory>
     </Exec>
   </Actions>
@@ -503,6 +516,14 @@ class SettingsController extends ChangeNotifier {
 
       await Future<void>.delayed(const Duration(milliseconds: 900));
       await refreshServiceTaskStatus();
+      if (_serviceTaskInstalled) {
+        try {
+          await Process.run(
+            'reg',
+            ['delete', _runKey, '/v', _serviceTaskName, '/f'],
+          );
+        } catch (_) {}
+      }
       if (_serviceTaskInstalled &&
           !(_monitorController?.health?.isElevated ?? false)) {
         await restartServiceElevated();
@@ -563,10 +584,28 @@ class SettingsController extends ChangeNotifier {
       try {
         await _api?.shutdownService();
       } catch (_) {}
-      await Future<void>.delayed(const Duration(milliseconds: 450));
 
+      for (var i = 0; i < 10; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+        if (!await _isServiceListening()) break;
+      }
+
+      if (await _isServiceListening()) {
+        try {
+          await Process.run(
+            'taskkill',
+            ['/F', '/IM', 'opencontrol-service.exe'],
+          );
+        } catch (_) {}
+        for (var i = 0; i < 5; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 150));
+          if (!await _isServiceListening()) break;
+        }
+      }
+
+      final stillListening = await _isServiceListening();
       var launched = false;
-      if (_serviceTaskInstalled) {
+      if (_serviceTaskInstalled && !stillListening) {
         try {
           final taskRun = await Process.run(
             'schtasks',
@@ -581,7 +620,7 @@ class SettingsController extends ChangeNotifier {
               'launchElevated',
               {
                 'path': serviceExe.path,
-                'args': '',
+                'args': '--replace --data-dir "$defaultDataDir"',
                 'workingDir': exeDir,
               },
             )) ==
@@ -589,14 +628,16 @@ class SettingsController extends ChangeNotifier {
       }
 
       if (!launched) {
-        try {
-          await Process.start(
-            serviceExe.path,
-            const [],
-            workingDirectory: exeDir,
-            mode: ProcessStartMode.detached,
-          );
-        } catch (_) {}
+        if (!stillListening) {
+          try {
+            await Process.start(
+              serviceExe.path,
+              ['--data-dir', defaultDataDir],
+              workingDirectory: exeDir,
+              mode: ProcessStartMode.detached,
+            );
+          } catch (_) {}
+        }
         return false;
       }
 
@@ -604,7 +645,9 @@ class SettingsController extends ChangeNotifier {
         await Future<void>.delayed(const Duration(milliseconds: 400));
         try {
           if (_api != null) {
+            _api!.reloadAuthToken();
             final h = await _api!.getHealth();
+            _api!.connectWebSocket();
             await _monitorController?.refreshHealth();
             _syncPerDeviceConfig();
             return h.isElevated;

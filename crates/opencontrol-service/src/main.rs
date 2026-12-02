@@ -40,6 +40,10 @@ struct Cli {
     /// Run collector for N seconds, print DB row counts, and exit
     #[arg(long)]
     smoke_test: Option<u64>,
+
+    /// Terminate any existing opencontrol-service.exe instance before binding
+    #[arg(long)]
+    replace: bool,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -75,6 +79,65 @@ async fn async_main(
     telemetry_enabled: Arc<AtomicBool>,
     sentry_configured: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(secs) = cli.smoke_test {
+        let storage = Storage::open(&config)?;
+        let collector_inner = SystemCollector::new();
+        if let Ok(existing_bins) = storage.list_binaries(None, false, 5000) {
+            collector_inner.seed_signatures(&existing_bins);
+        }
+        let collector = Arc::new(Mutex::new(collector_inner));
+        let (ws_tx, _) = broadcast::channel::<WsMessage>(256);
+        let per_device_path = config.data_dir.join("per_device_metrics.json");
+        let initial_per_device: PerDeviceConfig = std::fs::read_to_string(&per_device_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(PerDeviceConfig {
+                enabled: config.per_device_metrics,
+                ..Default::default()
+            });
+        let etw_active = Arc::new(AtomicBool::new(false));
+
+        tracing::info!(secs, data_dir = %config.data_dir.display(), "running OpenControl smoke test");
+        for i in 0..secs.max(1) {
+            let snap = collect_once(
+                collector.clone(),
+                storage.clone(),
+                ws_tx.clone(),
+                initial_per_device.clone(),
+                etw_active.clone(),
+            )
+            .await?;
+            tracing::info!(
+                tick = i + 1,
+                cpu_pct = snap.system.cpu_pct,
+                mem_used_mb = snap.system.mem_used_bytes / (1024 * 1024),
+                processes = snap.system.process_count,
+                "smoke tick recorded"
+            );
+            if i + 1 < secs {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        let (sys_rows, app_rows, bin_count, ev_count) = storage.get_stats()?;
+        println!(
+            "SMOKE_TEST_OK sys_1s_rows={sys_rows} app_1s_rows={app_rows} binary_count={bin_count} event_count={ev_count}"
+        );
+        return Ok(());
+    }
+
+    let Some(listener) = bind_service_listener(&config.bind_addr, cli.replace).await? else {
+        return Ok(());
+    };
+
+    let auth_token = Arc::new(generate_auth_token()?);
+    if let Err(e) = write_auth_token_atomically(&config.data_dir, auth_token.as_str()) {
+        tracing::warn!(
+            error = %e,
+            data_dir = %config.data_dir.display(),
+            "failed to write local auth token"
+        );
+    }
+
     let storage = Storage::open(&config)?;
     let collector_inner = SystemCollector::new();
     if let Ok(existing_bins) = storage.list_binaries(None, false, 5000) {
@@ -102,43 +165,6 @@ async fn async_main(
     let per_device_config = Arc::new(RwLock::new(initial_per_device));
     let etw_active = Arc::new(AtomicBool::new(false));
     let shutdown_notify = Arc::new(Notify::new());
-
-    let auth_token = Arc::new(generate_auth_token()?);
-    let token_path = config.data_dir.join("auth.token");
-    if let Err(e) = std::fs::write(&token_path, auth_token.as_str()) {
-        tracing::warn!(error = %e, path = %token_path.display(), "failed to write local auth token");
-    }
-
-    if let Some(secs) = cli.smoke_test {
-        tracing::info!(secs, data_dir = %config.data_dir.display(), "running OpenControl smoke test");
-        let per_device_snap = per_device_config.read().await.clone();
-        for i in 0..secs.max(1) {
-            let snap = collect_once(
-                collector.clone(),
-                storage.clone(),
-                ws_tx.clone(),
-                per_device_snap.clone(),
-                etw_active.clone(),
-            )
-            .await?;
-            tracing::info!(
-                tick = i + 1,
-                cpu_pct = snap.system.cpu_pct,
-                mem_used_mb = snap.system.mem_used_bytes / (1024 * 1024),
-                processes = snap.system.process_count,
-                "smoke tick recorded"
-            );
-            *latest_snapshot.write().await = Some(snap);
-            if i + 1 < secs {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        }
-        let (sys_rows, app_rows, bin_count, ev_count) = storage.get_stats()?;
-        println!(
-            "SMOKE_TEST_OK sys_1s_rows={sys_rows} app_1s_rows={app_rows} binary_count={bin_count} event_count={ev_count}"
-        );
-        return Ok(());
-    }
 
     // Spawn 1-second collector loop
     {
@@ -261,7 +287,6 @@ async fn async_main(
     };
 
     let app = api::router(state);
-    let listener = tokio::net::TcpListener::bind(&config.bind_addr).await?;
     tracing::info!(addr = %config.bind_addr, "opencontrol-service listening");
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
@@ -698,9 +723,59 @@ fn generate_auth_token() -> Result<String, std::io::Error> {
     Ok(hex::encode(buf))
 }
 
+fn write_auth_token_atomically(data_dir: &std::path::Path, token: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(data_dir)?;
+    let token_path = data_dir.join("auth.token");
+    let tmp_path = data_dir.join(format!("auth.token.{}.tmp", std::process::id()));
+    std::fs::write(&tmp_path, token)?;
+    if let Err(rename_err) = std::fs::rename(&tmp_path, &token_path) {
+        let write_res = std::fs::write(&token_path, token);
+        let _ = std::fs::remove_file(&tmp_path);
+        write_res.map_err(|_| rename_err)?;
+    }
+    Ok(token_path)
+}
+
+async fn bind_service_listener(
+    bind_addr: &str,
+    replace: bool,
+) -> Result<Option<tokio::net::TcpListener>, std::io::Error> {
+    if replace {
+        let term = opencontrol_controls::terminate_other_instances_of("opencontrol-service.exe");
+        tracing::info!(
+            ok = term.ok,
+            message = %term.message,
+            terminated = ?term.affected_pids,
+            "requested replacement of existing opencontrol-service instances"
+        );
+        for attempt in 0..30 {
+            match tokio::net::TcpListener::bind(bind_addr).await {
+                Ok(listener) => return Ok(Some(listener)),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt < 29 => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!("loop returns on final attempt");
+    }
+
+    match tokio::net::TcpListener::bind(bind_addr).await {
+        Ok(listener) => Ok(Some(listener)),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            tracing::info!(
+                addr = %bind_addr,
+                "another opencontrol-service instance is already listening; exiting without modifying auth.token"
+            );
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::scrub_windows_paths;
+    use super::{bind_service_listener, scrub_windows_paths, write_auth_token_atomically};
 
     #[test]
     fn scrub_windows_paths_redacts_usernames() {
@@ -710,5 +785,41 @@ mod tests {
         assert!(!scrubbed.contains("Bob.Smith"));
         assert!(scrubbed.contains(r"C:\Users\<redacted>\AppData\Local\OpenControl\metrics.db"));
         assert!(scrubbed.contains(r"C:\Users\<redacted>\file.txt"));
+    }
+
+    #[test]
+    fn write_auth_token_atomically_writes_and_cleans_tmp() {
+        let dir = std::env::temp_dir().join(format!(
+            "opencontrol_token_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let written_path = write_auth_token_atomically(&dir, "secret_token_123").unwrap();
+        assert_eq!(std::fs::read_to_string(&written_path).unwrap(), "secret_token_123");
+        let tmp_path = dir.join(format!("auth.token.{}.tmp", std::process::id()));
+        assert!(!tmp_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bind_service_listener_returns_none_on_addr_in_use_without_clobbering_token() {
+        let existing = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = existing.local_addr().unwrap().to_string();
+
+        let dir = std::env::temp_dir().join(format!(
+            "opencontrol_bind_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let token_path = write_auth_token_atomically(&dir, "original_token").unwrap();
+
+        let result = bind_service_listener(&addr, false).await.unwrap();
+        assert!(result.is_none());
+        assert_eq!(std::fs::read_to_string(&token_path).unwrap(), "original_token");
+
+        drop(existing);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
