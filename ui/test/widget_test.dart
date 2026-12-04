@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/gestures.dart';
@@ -900,4 +901,82 @@ void main() {
       expect(find.text('3.0 GB'), findsOneWidget);
     },
   );
+
+  test('OpenControlApiClient retries 401 after token reload and succeeds',
+      () async {
+    var calls = 0;
+    final mockHttp = MockClient((request) async {
+      calls++;
+      if (calls == 1) {
+        return http.Response('Unauthorized', 401);
+      }
+      return http.Response(
+        jsonEncode({
+          'version': '0.4.2',
+          'uptime_secs': 5,
+          'data_dir': r'C:\Data',
+          'sys_1s_rows': 10,
+          'app_1s_rows': 20,
+          'binary_count': 2,
+          'event_count': 1,
+          'active_modules': ['cpu'],
+        }),
+        200,
+      );
+    });
+
+    final api = OpenControlApiClient(httpClient: mockHttp);
+    addTearDown(api.dispose);
+
+    final health = await api.getHealth();
+    expect(calls, 2);
+    expect(health.version, '0.4.2');
+  });
+
+  test('MonitorController.inspectMoment retries once on TimeoutException',
+      () async {
+    var appsCalls = 0;
+    final mockHttp = MockClient((request) async {
+      if (request.url.path.endsWith('/history/apps')) {
+        appsCalls++;
+        if (appsCalls == 1) {
+          throw TimeoutException('simulated timeout');
+        }
+        return http.Response(
+          jsonEncode([
+            {
+              'binary_id': 7,
+              'name': 'app.exe',
+              'path': r'C:\Program Files\App\app.exe',
+              'is_signed': true,
+              'avg_cpu_pct': 14.5,
+              'max_cpu_pct': 22.0,
+              'avg_mem_bytes': 1024 * 1024,
+              'max_mem_bytes': 2 * 1024 * 1024,
+              'total_disk_read_bytes': 0,
+              'total_disk_write_bytes': 0,
+              'total_net_rx_bytes': 0,
+              'total_net_tx_bytes': 0,
+              'max_instance_count': 1,
+            }
+          ]),
+          200,
+        );
+      }
+      return http.Response('[]', 200);
+    });
+
+    final api = OpenControlApiClient(httpClient: mockHttp);
+    final ctrl = MonitorController(api);
+    addTearDown(() {
+      ctrl.dispose();
+      api.dispose();
+    });
+
+    await ctrl.inspectMoment(1700000010000, 1700000000000, 1700000020000);
+    expect(appsCalls, 2);
+    expect(ctrl.lastError, isNull);
+    expect(ctrl.historicalApps.length, 1);
+    expect(ctrl.historicalApps.first.name, 'app.exe');
+  });
 }

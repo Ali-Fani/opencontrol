@@ -181,15 +181,20 @@ class OpenControlApiClient {
     return base.replace(queryParameters: query);
   }
 
-  Future<dynamic> _getJson(String path, [Map<String, String>? query]) async {
+  Future<dynamic> _getJson(
+    String path, [
+    Map<String, String>? query,
+    Duration timeout = const Duration(seconds: 6),
+  ]) async {
     var response = await _http
         .get(_uri(path, query), headers: _headers())
-        .timeout(const Duration(seconds: 6));
+        .timeout(timeout);
     if (response.statusCode == 401) {
+      await Future<void>.delayed(const Duration(milliseconds: 150));
       reloadAuthToken();
       response = await _http
           .get(_uri(path, query), headers: _headers())
-          .timeout(const Duration(seconds: 6));
+          .timeout(timeout);
     }
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw ApiException(
@@ -206,6 +211,7 @@ class OpenControlApiClient {
         .post(_uri(path), headers: _headers(jsonBody: true), body: encoded)
         .timeout(const Duration(seconds: 6));
     if (response.statusCode == 401) {
+      await Future<void>.delayed(const Duration(milliseconds: 150));
       reloadAuthToken();
       response = await _http
           .post(_uri(path), headers: _headers(jsonBody: true), body: encoded)
@@ -226,6 +232,7 @@ class OpenControlApiClient {
         .put(_uri(path), headers: _headers(jsonBody: true), body: encoded)
         .timeout(const Duration(seconds: 6));
     if (response.statusCode == 401) {
+      await Future<void>.delayed(const Duration(milliseconds: 150));
       reloadAuthToken();
       response = await _http
           .put(_uri(path), headers: _headers(jsonBody: true), body: encoded)
@@ -255,11 +262,15 @@ class OpenControlApiClient {
     required int toMs,
     int maxPoints = 360,
   }) async {
-    final data = await _getJson('/history/system', {
-      'from_ms': '$fromMs',
-      'to_ms': '$toMs',
-      'max_points': '$maxPoints',
-    }) as List<dynamic>;
+    final data = await _getJson(
+      '/history/system',
+      {
+        'from_ms': '$fromMs',
+        'to_ms': '$toMs',
+        'max_points': '$maxPoints',
+      },
+      const Duration(seconds: 20),
+    ) as List<dynamic>;
     return data
         .map((e) => SystemSample.fromJson(e as Map<String, dynamic>))
         .toList();
@@ -277,7 +288,11 @@ class OpenControlApiClient {
       'max_points': '$maxPoints',
       if (diskId != null && diskId.isNotEmpty) 'disk_id': diskId,
     };
-    final data = await _getJson('/history/disks', query) as List<dynamic>;
+    final data = await _getJson(
+      '/history/disks',
+      query,
+      const Duration(seconds: 20),
+    ) as List<dynamic>;
     return data
         .map((e) => DiskSample.fromJson(e as Map<String, dynamic>))
         .toList();
@@ -295,8 +310,11 @@ class OpenControlApiClient {
       'max_points': '$maxPoints',
       if (ifId != null && ifId.isNotEmpty) 'if_id': ifId,
     };
-    final data =
-        await _getJson('/history/network-interfaces', query) as List<dynamic>;
+    final data = await _getJson(
+      '/history/network-interfaces',
+      query,
+      const Duration(seconds: 20),
+    ) as List<dynamic>;
     return data
         .map((e) => NetIfSample.fromJson(e as Map<String, dynamic>))
         .toList();
@@ -314,7 +332,11 @@ class OpenControlApiClient {
       'max_points': '$maxPoints',
       if (gpuId != null && gpuId.isNotEmpty) 'gpu_id': gpuId,
     };
-    final data = await _getJson('/history/gpus', query) as List<dynamic>;
+    final data = await _getJson(
+      '/history/gpus',
+      query,
+      const Duration(seconds: 20),
+    ) as List<dynamic>;
     return data
         .map((e) => GpuDeviceSample.fromJson(e as Map<String, dynamic>))
         .toList();
@@ -328,14 +350,18 @@ class OpenControlApiClient {
     String? ifId,
     int limit = 100,
   }) async {
-    final data = await _getJson('/history/apps', {
-      'from_ms': '$fromMs',
-      'to_ms': '$toMs',
-      'sort': sortBy.wireName,
-      if (diskId != null && diskId.isNotEmpty) 'disk_id': diskId,
-      if (ifId != null && ifId.isNotEmpty) 'if_id': ifId,
-      'limit': '$limit',
-    }) as List<dynamic>;
+    final data = await _getJson(
+      '/history/apps',
+      {
+        'from_ms': '$fromMs',
+        'to_ms': '$toMs',
+        'sort': sortBy.wireName,
+        if (diskId != null && diskId.isNotEmpty) 'disk_id': diskId,
+        if (ifId != null && ifId.isNotEmpty) 'if_id': ifId,
+        'limit': '$limit',
+      },
+      const Duration(seconds: 20),
+    ) as List<dynamic>;
     return data
         .map((e) => AppAggregate.fromJson(e as Map<String, dynamic>))
         .toList();

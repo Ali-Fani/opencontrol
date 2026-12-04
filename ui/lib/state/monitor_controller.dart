@@ -1008,7 +1008,7 @@ class MonitorController extends ChangeNotifier {
     _loadingHistory = true;
     notifyListeners();
 
-    try {
+    Future<List<AppAggregate>> fetchApps() async {
       final halfMs = momentWindowSecs * 500;
       final sortMetric = _sortMetricForTab(_activeTab);
       final diskId = _activeEtwDiskId();
@@ -1030,6 +1030,17 @@ class MonitorController extends ChangeNotifier {
           ifId: ifId,
           limit: 100,
         );
+      }
+      return apps;
+    }
+
+    try {
+      List<AppAggregate> apps;
+      try {
+        apps = await fetchApps();
+      } on TimeoutException {
+        await Future<void>.delayed(const Duration(milliseconds: 600));
+        apps = await fetchApps();
       }
       _historicalApps = apps;
       _lastError = null;
@@ -1081,19 +1092,27 @@ class MonitorController extends ChangeNotifier {
       unawaited(_fetchSelectedGpuHistory(_selectedGpuId!));
     }
 
+    Future<List<dynamic>> fetchAll() => Future.wait([
+          _api.getSystemHistory(fromMs: fromMs, toMs: toMs, maxPoints: 1200),
+          _api.getTopApps(
+            fromMs: viewFrom,
+            toMs: viewTo,
+            sortBy: _sortMetricForTab(_activeTab),
+            diskId: _activeEtwDiskId(),
+            ifId: _activeEtwIfId(),
+            limit: 100,
+          ),
+          _api.listPins(fromMs: fromMs, toMs: toMs),
+        ]);
+
     try {
-      final results = await Future.wait([
-        _api.getSystemHistory(fromMs: fromMs, toMs: toMs, maxPoints: 1200),
-        _api.getTopApps(
-          fromMs: viewFrom,
-          toMs: viewTo,
-          sortBy: _sortMetricForTab(_activeTab),
-          diskId: _activeEtwDiskId(),
-          ifId: _activeEtwIfId(),
-          limit: 100,
-        ),
-        _api.listPins(fromMs: fromMs, toMs: toMs),
-      ]);
+      List<dynamic> results;
+      try {
+        results = await fetchAll();
+      } on TimeoutException {
+        await Future<void>.delayed(const Duration(milliseconds: 800));
+        results = await fetchAll();
+      }
       _samples = results[0] as List<SystemSample>;
       _historicalApps = results[1] as List<AppAggregate>;
       _pins = results[2] as List<TimelinePin>;
