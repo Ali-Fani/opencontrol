@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 
 use rusqlite::Connection;
@@ -9,9 +10,37 @@ fn open_wal_connection(path: &Path) -> Result<Connection> {
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
          PRAGMA synchronous=NORMAL;
-         PRAGMA busy_timeout=5000;",
+         PRAGMA busy_timeout=5000;
+         PRAGMA cache_size=-16384;
+         PRAGMA temp_store=MEMORY;",
     )?;
     Ok(conn)
+}
+
+fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table});"))?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    let mut cols = HashSet::new();
+    for name in rows {
+        cols.insert(name?);
+    }
+    Ok(cols)
+}
+
+fn add_columns_if_missing(
+    conn: &Connection,
+    table: &str,
+    columns: &[(&str, &str)],
+) -> Result<()> {
+    let existing = table_columns(conn, table)?;
+    for (col_name, col_type) in columns {
+        if !existing.contains(*col_name) {
+            conn.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {col_name} {col_type};"
+            ))?;
+        }
+    }
+    Ok(())
 }
 
 pub fn open_metadata_db(path: &Path) -> Result<Connection> {
@@ -83,7 +112,6 @@ pub fn open_metrics_db(path: &Path) -> Result<Connection> {
             temp_gpu_c REAL,
             process_count INTEGER NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_sys_metrics_1s_ts ON sys_metrics_1s(ts_ms);
 
         CREATE TABLE IF NOT EXISTS sys_metrics_10s (
             ts_ms INTEGER PRIMARY KEY,
@@ -99,7 +127,6 @@ pub fn open_metrics_db(path: &Path) -> Result<Connection> {
             temp_gpu_c REAL,
             process_count INTEGER NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_sys_metrics_10s_ts ON sys_metrics_10s(ts_ms);
 
         CREATE TABLE IF NOT EXISTS sys_metrics_1m (
             ts_ms INTEGER PRIMARY KEY,
@@ -115,7 +142,6 @@ pub fn open_metrics_db(path: &Path) -> Result<Connection> {
             temp_gpu_c REAL,
             process_count INTEGER NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_sys_metrics_1m_ts ON sys_metrics_1m(ts_ms);
 
         CREATE TABLE IF NOT EXISTS app_metrics_1s (
             ts_ms INTEGER NOT NULL,
@@ -130,7 +156,6 @@ pub fn open_metrics_db(path: &Path) -> Result<Connection> {
             instance_count INTEGER NOT NULL,
             PRIMARY KEY (ts_ms, binary_id)
         );
-        CREATE INDEX IF NOT EXISTS idx_app_metrics_1s_ts ON app_metrics_1s(ts_ms);
         CREATE INDEX IF NOT EXISTS idx_app_metrics_1s_bin_ts ON app_metrics_1s(binary_id, ts_ms);
 
         CREATE TABLE IF NOT EXISTS app_metrics_10s (
@@ -146,7 +171,6 @@ pub fn open_metrics_db(path: &Path) -> Result<Connection> {
             instance_count INTEGER NOT NULL,
             PRIMARY KEY (ts_ms, binary_id)
         );
-        CREATE INDEX IF NOT EXISTS idx_app_metrics_10s_ts ON app_metrics_10s(ts_ms);
         CREATE INDEX IF NOT EXISTS idx_app_metrics_10s_bin_ts ON app_metrics_10s(binary_id, ts_ms);
 
         CREATE TABLE IF NOT EXISTS app_metrics_1m (
@@ -162,7 +186,6 @@ pub fn open_metrics_db(path: &Path) -> Result<Connection> {
             instance_count INTEGER NOT NULL,
             PRIMARY KEY (ts_ms, binary_id)
         );
-        CREATE INDEX IF NOT EXISTS idx_app_metrics_1m_ts ON app_metrics_1m(ts_ms);
         CREATE INDEX IF NOT EXISTS idx_app_metrics_1m_bin_ts ON app_metrics_1m(binary_id, ts_ms);",
     )?;
 
@@ -177,7 +200,6 @@ pub fn open_metrics_db(path: &Path) -> Result<Connection> {
                 write_bps INTEGER NOT NULL,
                 PRIMARY KEY (ts_ms, disk_id)
             );
-            CREATE INDEX IF NOT EXISTS idx_disk_metrics_1s_ts ON disk_metrics_1s(ts_ms);
             CREATE INDEX IF NOT EXISTS idx_disk_metrics_1s_id_ts ON disk_metrics_1s(disk_id, ts_ms);
 
             CREATE TABLE IF NOT EXISTS disk_metrics_10s (
@@ -188,7 +210,6 @@ pub fn open_metrics_db(path: &Path) -> Result<Connection> {
                 write_bps INTEGER NOT NULL,
                 PRIMARY KEY (ts_ms, disk_id)
             );
-            CREATE INDEX IF NOT EXISTS idx_disk_metrics_10s_ts ON disk_metrics_10s(ts_ms);
             CREATE INDEX IF NOT EXISTS idx_disk_metrics_10s_id_ts ON disk_metrics_10s(disk_id, ts_ms);
 
             CREATE TABLE IF NOT EXISTS disk_metrics_1m (
@@ -199,7 +220,6 @@ pub fn open_metrics_db(path: &Path) -> Result<Connection> {
                 write_bps INTEGER NOT NULL,
                 PRIMARY KEY (ts_ms, disk_id)
             );
-            CREATE INDEX IF NOT EXISTS idx_disk_metrics_1m_ts ON disk_metrics_1m(ts_ms);
             CREATE INDEX IF NOT EXISTS idx_disk_metrics_1m_id_ts ON disk_metrics_1m(disk_id, ts_ms);
 
             CREATE TABLE IF NOT EXISTS net_if_metrics_1s (
@@ -210,7 +230,6 @@ pub fn open_metrics_db(path: &Path) -> Result<Connection> {
                 tx_bps INTEGER NOT NULL,
                 PRIMARY KEY (ts_ms, if_id)
             );
-            CREATE INDEX IF NOT EXISTS idx_net_if_metrics_1s_ts ON net_if_metrics_1s(ts_ms);
             CREATE INDEX IF NOT EXISTS idx_net_if_metrics_1s_id_ts ON net_if_metrics_1s(if_id, ts_ms);
 
             CREATE TABLE IF NOT EXISTS net_if_metrics_10s (
@@ -221,7 +240,6 @@ pub fn open_metrics_db(path: &Path) -> Result<Connection> {
                 tx_bps INTEGER NOT NULL,
                 PRIMARY KEY (ts_ms, if_id)
             );
-            CREATE INDEX IF NOT EXISTS idx_net_if_metrics_10s_ts ON net_if_metrics_10s(ts_ms);
             CREATE INDEX IF NOT EXISTS idx_net_if_metrics_10s_id_ts ON net_if_metrics_10s(if_id, ts_ms);
 
             CREATE TABLE IF NOT EXISTS net_if_metrics_1m (
@@ -232,7 +250,6 @@ pub fn open_metrics_db(path: &Path) -> Result<Connection> {
                 tx_bps INTEGER NOT NULL,
                 PRIMARY KEY (ts_ms, if_id)
             );
-            CREATE INDEX IF NOT EXISTS idx_net_if_metrics_1m_ts ON net_if_metrics_1m(ts_ms);
             CREATE INDEX IF NOT EXISTS idx_net_if_metrics_1m_id_ts ON net_if_metrics_1m(if_id, ts_ms);
 
             PRAGMA user_version = 1;",
@@ -273,7 +290,6 @@ pub fn open_metrics_db(path: &Path) -> Result<Connection> {
                 write_bps INTEGER NOT NULL,
                 PRIMARY KEY (ts_ms, disk_id, binary_id)
             );
-            CREATE INDEX IF NOT EXISTS idx_app_disk_metrics_1s_ts ON app_disk_metrics_1s(ts_ms);
             CREATE INDEX IF NOT EXISTS idx_app_disk_metrics_1s_disk_ts ON app_disk_metrics_1s(disk_id, ts_ms);
 
             CREATE TABLE IF NOT EXISTS app_disk_metrics_10s (
@@ -284,7 +300,6 @@ pub fn open_metrics_db(path: &Path) -> Result<Connection> {
                 write_bps INTEGER NOT NULL,
                 PRIMARY KEY (ts_ms, disk_id, binary_id)
             );
-            CREATE INDEX IF NOT EXISTS idx_app_disk_metrics_10s_ts ON app_disk_metrics_10s(ts_ms);
             CREATE INDEX IF NOT EXISTS idx_app_disk_metrics_10s_disk_ts ON app_disk_metrics_10s(disk_id, ts_ms);
 
             CREATE TABLE IF NOT EXISTS app_disk_metrics_1m (
@@ -295,7 +310,6 @@ pub fn open_metrics_db(path: &Path) -> Result<Connection> {
                 write_bps INTEGER NOT NULL,
                 PRIMARY KEY (ts_ms, disk_id, binary_id)
             );
-            CREATE INDEX IF NOT EXISTS idx_app_disk_metrics_1m_ts ON app_disk_metrics_1m(ts_ms);
             CREATE INDEX IF NOT EXISTS idx_app_disk_metrics_1m_disk_ts ON app_disk_metrics_1m(disk_id, ts_ms);
 
             CREATE TABLE IF NOT EXISTS app_net_metrics_1s (
@@ -306,7 +320,6 @@ pub fn open_metrics_db(path: &Path) -> Result<Connection> {
                 tx_bps INTEGER NOT NULL,
                 PRIMARY KEY (ts_ms, if_id, binary_id)
             );
-            CREATE INDEX IF NOT EXISTS idx_app_net_metrics_1s_ts ON app_net_metrics_1s(ts_ms);
             CREATE INDEX IF NOT EXISTS idx_app_net_metrics_1s_if_ts ON app_net_metrics_1s(if_id, ts_ms);
 
             CREATE TABLE IF NOT EXISTS app_net_metrics_10s (
@@ -317,7 +330,6 @@ pub fn open_metrics_db(path: &Path) -> Result<Connection> {
                 tx_bps INTEGER NOT NULL,
                 PRIMARY KEY (ts_ms, if_id, binary_id)
             );
-            CREATE INDEX IF NOT EXISTS idx_app_net_metrics_10s_ts ON app_net_metrics_10s(ts_ms);
             CREATE INDEX IF NOT EXISTS idx_app_net_metrics_10s_if_ts ON app_net_metrics_10s(if_id, ts_ms);
 
             CREATE TABLE IF NOT EXISTS app_net_metrics_1m (
@@ -328,10 +340,87 @@ pub fn open_metrics_db(path: &Path) -> Result<Connection> {
                 tx_bps INTEGER NOT NULL,
                 PRIMARY KEY (ts_ms, if_id, binary_id)
             );
-            CREATE INDEX IF NOT EXISTS idx_app_net_metrics_1m_ts ON app_net_metrics_1m(ts_ms);
             CREATE INDEX IF NOT EXISTS idx_app_net_metrics_1m_if_ts ON app_net_metrics_1m(if_id, ts_ms);
 
             PRAGMA user_version = 3;",
+        )?;
+    }
+
+    if user_version < 4 {
+        for suffix in ["1s", "10s", "1m"] {
+            conn.execute_batch(&format!(
+                "CREATE TABLE IF NOT EXISTS gpu_metrics_{suffix} (
+                    ts_ms INTEGER NOT NULL,
+                    gpu_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    vendor TEXT NOT NULL,
+                    utilization_pct REAL NOT NULL,
+                    engine_3d_pct REAL,
+                    engine_copy_pct REAL,
+                    engine_video_decode_pct REAL,
+                    engine_video_encode_pct REAL,
+                    engine_compute_pct REAL,
+                    vram_used_bytes INTEGER NOT NULL,
+                    vram_total_bytes INTEGER NOT NULL,
+                    shared_mem_used_bytes INTEGER NOT NULL,
+                    shared_mem_total_bytes INTEGER NOT NULL,
+                    temp_c REAL,
+                    temp_hotspot_c REAL,
+                    power_w REAL,
+                    power_limit_w REAL,
+                    clock_core_mhz INTEGER,
+                    clock_mem_mhz INTEGER,
+                    fan_speed_pct REAL,
+                    fan_rpm INTEGER,
+                    PRIMARY KEY (ts_ms, gpu_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_gpu_metrics_{suffix}_id_ts ON gpu_metrics_{suffix}(gpu_id, ts_ms);"
+            ))?;
+        }
+
+        for table in ["sys_metrics_1s", "sys_metrics_10s", "sys_metrics_1m"] {
+            add_columns_if_missing(
+                &conn,
+                table,
+                &[
+                    ("gpu_vram_used_bytes", "INTEGER"),
+                    ("gpu_vram_total_bytes", "INTEGER"),
+                    ("gpu_power_w", "REAL"),
+                ],
+            )?;
+        }
+
+        for table in ["app_metrics_1s", "app_metrics_10s", "app_metrics_1m"] {
+            add_columns_if_missing(&conn, table, &[("gpu_vram_bytes", "INTEGER")])?;
+        }
+
+        conn.execute_batch("PRAGMA user_version = 4;")?;
+    }
+
+    if user_version < 5 {
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_sys_metrics_1s_ts;
+             DROP INDEX IF EXISTS idx_sys_metrics_10s_ts;
+             DROP INDEX IF EXISTS idx_sys_metrics_1m_ts;
+             DROP INDEX IF EXISTS idx_app_metrics_1s_ts;
+             DROP INDEX IF EXISTS idx_app_metrics_10s_ts;
+             DROP INDEX IF EXISTS idx_app_metrics_1m_ts;
+             DROP INDEX IF EXISTS idx_disk_metrics_1s_ts;
+             DROP INDEX IF EXISTS idx_disk_metrics_10s_ts;
+             DROP INDEX IF EXISTS idx_disk_metrics_1m_ts;
+             DROP INDEX IF EXISTS idx_net_if_metrics_1s_ts;
+             DROP INDEX IF EXISTS idx_net_if_metrics_10s_ts;
+             DROP INDEX IF EXISTS idx_net_if_metrics_1m_ts;
+             DROP INDEX IF EXISTS idx_app_disk_metrics_1s_ts;
+             DROP INDEX IF EXISTS idx_app_disk_metrics_10s_ts;
+             DROP INDEX IF EXISTS idx_app_disk_metrics_1m_ts;
+             DROP INDEX IF EXISTS idx_app_net_metrics_1s_ts;
+             DROP INDEX IF EXISTS idx_app_net_metrics_10s_ts;
+             DROP INDEX IF EXISTS idx_app_net_metrics_1m_ts;
+             DROP INDEX IF EXISTS idx_gpu_metrics_1s_ts;
+             DROP INDEX IF EXISTS idx_gpu_metrics_10s_ts;
+             DROP INDEX IF EXISTS idx_gpu_metrics_1m_ts;
+             PRAGMA user_version = 5;",
         )?;
     }
 

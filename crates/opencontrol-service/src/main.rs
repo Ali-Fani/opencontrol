@@ -12,11 +12,11 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use clap::Parser;
-use opencontrol_collectors::{IconCache, PrivacyWatcher, SystemCollector};
+use opencontrol_collectors::{CollectedProcess, IconCache, PrivacyWatcher, SystemCollector};
 use opencontrol_common::{
     AlertConfig, AlertMode, AppConfig, AppDiskMetricSample, AppMetricSample, AppNetMetricSample,
-    BinaryUpsertOutcome, CpuPriority, EventType, LiveSnapshot, PerDeviceConfig, RunningProcess,
-    SecurityEvent, Severity, TelemetryConfig, WsMessage,
+    AppRule, BinaryInfo, BinaryUpsertOutcome, CpuPriority, EventType, LiveSnapshot, PerDeviceConfig,
+    RunningProcess, SecurityEvent, Severity, TelemetryConfig, WsMessage,
 };
 use opencontrol_storage::Storage;
 use tokio::sync::{Notify, RwLock, broadcast};
@@ -73,6 +73,102 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     rt.block_on(async_main(cli, config, telemetry_enabled, sentry_configured))
 }
 
+struct CachedBinary {
+    id: i64,
+    name: String,
+    sha256: Option<String>,
+    file_size: Option<u64>,
+    company: Option<String>,
+    description: Option<String>,
+    file_version: Option<String>,
+    signer_cn: Option<String>,
+    is_signed: bool,
+}
+
+impl CachedBinary {
+    fn from_binary_info(b: &BinaryInfo) -> Self {
+        Self {
+            id: b.id,
+            name: b.name.clone(),
+            sha256: b.sha256.clone(),
+            file_size: b.file_size,
+            company: b.company.clone(),
+            description: b.description.clone(),
+            file_version: b.file_version.clone(),
+            signer_cn: b.signer_cn.clone(),
+            is_signed: b.is_signed,
+        }
+    }
+
+    fn from_proc(id: i64, proc: &CollectedProcess) -> Self {
+        Self {
+            id,
+            name: proc.name.clone(),
+            sha256: proc.metadata.sha256.clone(),
+            file_size: proc.metadata.file_size,
+            company: proc.metadata.company.clone(),
+            description: proc.metadata.description.clone(),
+            file_version: proc.metadata.file_version.clone(),
+            signer_cn: proc.metadata.signer_cn.clone(),
+            is_signed: proc.metadata.is_signed,
+        }
+    }
+
+    fn needs_upsert(&self, proc: &CollectedProcess) -> bool {
+        fn opt_differs<T: PartialEq>(incoming: &Option<T>, cached: &Option<T>) -> bool {
+            matches!(incoming, Some(v) if cached.as_ref() != Some(v))
+        }
+        self.name != proc.name
+            || self.is_signed != proc.metadata.is_signed
+            || opt_differs(&proc.metadata.sha256, &self.sha256)
+            || opt_differs(&proc.metadata.file_size, &self.file_size)
+            || opt_differs(&proc.metadata.company, &self.company)
+            || opt_differs(&proc.metadata.description, &self.description)
+            || opt_differs(&proc.metadata.file_version, &self.file_version)
+            || opt_differs(&proc.metadata.signer_cn, &self.signer_cn)
+    }
+}
+
+#[derive(Default)]
+struct BinaryCache {
+    entries: HashMap<String, CachedBinary>,
+    dirty_last_seen: HashMap<i64, (Option<String>, i64)>,
+}
+
+impl BinaryCache {
+    fn from_binaries(binaries: &[BinaryInfo]) -> Self {
+        let mut entries = HashMap::with_capacity(binaries.len());
+        for b in binaries {
+            entries.insert(b.path.clone(), CachedBinary::from_binary_info(b));
+        }
+        Self {
+            entries,
+            dirty_last_seen: HashMap::new(),
+        }
+    }
+
+    fn record_touch(&mut self, id: i64, signer_cn: Option<String>, ts_ms: i64) {
+        self.dirty_last_seen
+            .entry(id)
+            .and_modify(|(cn, prev_ts)| {
+                if ts_ms > *prev_ts {
+                    *prev_ts = ts_ms;
+                }
+                if cn.is_none() && signer_cn.is_some() {
+                    *cn = signer_cn.clone();
+                }
+            })
+            .or_insert((signer_cn, ts_ms));
+    }
+
+    fn drain_touches(&mut self) -> Vec<(i64, Option<String>, i64)> {
+        self.dirty_last_seen
+            .drain()
+            .map(|(id, (signer_cn, ts_ms))| (id, signer_cn, ts_ms))
+            .collect()
+    }
+}
+
 async fn async_main(
     cli: Cli,
     config: AppConfig,
@@ -82,9 +178,12 @@ async fn async_main(
     if let Some(secs) = cli.smoke_test {
         let storage = Storage::open(&config)?;
         let collector_inner = SystemCollector::new();
-        if let Ok(existing_bins) = storage.list_binaries(None, false, 5000) {
+        let existing_bins = storage.list_binaries(None, false, 5000).unwrap_or_default();
+        if !existing_bins.is_empty() {
             collector_inner.seed_signatures(&existing_bins);
         }
+        let binary_cache = Arc::new(Mutex::new(BinaryCache::from_binaries(&existing_bins)));
+        let active_rules = Arc::new(RwLock::new(storage.list_rules(true).unwrap_or_default()));
         let collector = Arc::new(Mutex::new(collector_inner));
         let (ws_tx, _) = broadcast::channel::<WsMessage>(256);
         let per_device_path = config.data_dir.join("per_device_metrics.json");
@@ -102,6 +201,8 @@ async fn async_main(
             let snap = collect_once(
                 collector.clone(),
                 storage.clone(),
+                binary_cache.clone(),
+                active_rules.clone(),
                 ws_tx.clone(),
                 initial_per_device.clone(),
                 etw_active.clone(),
@@ -140,9 +241,12 @@ async fn async_main(
 
     let storage = Storage::open(&config)?;
     let collector_inner = SystemCollector::new();
-    if let Ok(existing_bins) = storage.list_binaries(None, false, 5000) {
+    let existing_bins = storage.list_binaries(None, false, 5000).unwrap_or_default();
+    if !existing_bins.is_empty() {
         collector_inner.seed_signatures(&existing_bins);
     }
+    let binary_cache = Arc::new(Mutex::new(BinaryCache::from_binaries(&existing_bins)));
+    let active_rules = Arc::new(RwLock::new(storage.list_rules(true).unwrap_or_default()));
     let collector = Arc::new(Mutex::new(collector_inner));
     let latest_snapshot: Arc<RwLock<Option<LiveSnapshot>>> = Arc::new(RwLock::new(None));
     let (ws_tx, _) = broadcast::channel::<WsMessage>(256);
@@ -170,6 +274,8 @@ async fn async_main(
     {
         let collector = collector.clone();
         let storage = storage.clone();
+        let binary_cache = binary_cache.clone();
+        let active_rules = active_rules.clone();
         let latest_snapshot = latest_snapshot.clone();
         let ws_tx = ws_tx.clone();
         let per_device_config = per_device_config.clone();
@@ -182,6 +288,8 @@ async fn async_main(
                 match collect_once(
                     collector.clone(),
                     storage.clone(),
+                    binary_cache.clone(),
+                    active_rules.clone(),
                     ws_tx.clone(),
                     per_device_snap,
                     etw_active.clone(),
@@ -211,15 +319,27 @@ async fn async_main(
     // Spawn 60-second rollup & retention loop
     {
         let storage = storage.clone();
+        let binary_cache = binary_cache.clone();
         let retention = config.retention.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 let st = storage.clone();
+                let cache = binary_cache.clone();
                 let ret = retention.clone();
                 let now_ms = Utc::now().timestamp_millis();
-                if let Err(e) =
-                    tokio::task::spawn_blocking(move || st.run_rollup_and_prune(now_ms, &ret)).await
+                if let Err(e) = tokio::task::spawn_blocking(move || {
+                    let touches = cache
+                        .lock()
+                        .map(|mut guard| guard.drain_touches())
+                        .unwrap_or_default();
+                    if !touches.is_empty() {
+                        st.touch_binaries_batch(&touches)?;
+                    }
+                    st.checkpoint_metadata_wal()?;
+                    st.run_rollup_and_prune(now_ms, &ret)
+                })
+                .await
                 {
                     tracing::error!(error = %e, "rollup task join failed");
                     sentry::capture_message(
@@ -282,6 +402,7 @@ async fn async_main(
         sentry_configured,
         per_device_config,
         etw_active,
+        active_rules,
         shutdown_notify: shutdown_notify.clone(),
         auth_token,
     };
@@ -300,10 +421,13 @@ async fn async_main(
 async fn collect_once(
     collector: Arc<Mutex<SystemCollector>>,
     storage: Storage,
+    binary_cache: Arc<Mutex<BinaryCache>>,
+    active_rules_lock: Arc<RwLock<Vec<AppRule>>>,
     ws_tx: broadcast::Sender<WsMessage>,
     per_device_cfg: PerDeviceConfig,
     etw_active: Arc<AtomicBool>,
 ) -> Result<LiveSnapshot, String> {
+    let active_rules = active_rules_lock.read().await.clone();
     tokio::task::spawn_blocking(move || -> Result<LiveSnapshot, String> {
         let ts_ms = Utc::now().timestamp_millis();
         let tick = {
@@ -314,36 +438,26 @@ async fn collect_once(
         };
         etw_active.store(tick.etw_active, Ordering::Relaxed);
 
-        storage
-            .insert_system_sample(&tick.system)
-            .map_err(|e| e.to_string())?;
-
-        if per_device_cfg.enabled {
-            let disks_to_store: Vec<_> = tick
-                .disks
+        let disks_to_store: Vec<_> = if per_device_cfg.enabled {
+            tick.disks
                 .iter()
                 .filter(|d| !per_device_cfg.excluded_disks.contains(&d.disk_id))
                 .cloned()
-                .collect();
-            if !disks_to_store.is_empty() {
-                storage
-                    .insert_disk_samples(&disks_to_store)
-                    .map_err(|e| e.to_string())?;
-            }
-            let ifs_to_store: Vec<_> = tick
-                .interfaces
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let ifs_to_store: Vec<_> = if per_device_cfg.enabled {
+            tick.interfaces
                 .iter()
                 .filter(|i| !per_device_cfg.excluded_interfaces.contains(&i.if_id))
                 .cloned()
-                .collect();
-            if !ifs_to_store.is_empty() {
-                storage
-                    .insert_net_if_samples(&ifs_to_store)
-                    .map_err(|e| e.to_string())?;
-            }
-        }
+                .collect()
+        } else {
+            Vec::new()
+        };
 
-        // Upsert binaries & aggregate per-binary metrics
+        // Upsert binaries (using in-memory cache for unchanged binaries) & aggregate per-binary metrics
         let mut path_to_binary_id: HashMap<String, i64> = HashMap::new();
         let mut pid_to_binary_id: HashMap<u32, i64> = HashMap::with_capacity(tick.processes.len());
         let mut app_agg: HashMap<i64, AppMetricSample> = HashMap::new();
@@ -354,63 +468,87 @@ async fn collect_once(
             let binary_id = if let Some(&id) = path_to_binary_id.get(&proc.path) {
                 id
             } else {
-                let (id, outcome) = storage
-                    .upsert_binary(
-                        &proc.path,
-                        &proc.name,
-                        proc.metadata.sha256.as_deref(),
-                        proc.metadata.file_size,
-                        proc.metadata.company.as_deref(),
-                        proc.metadata.description.as_deref(),
-                        proc.metadata.file_version.as_deref(),
-                        proc.metadata.signer_cn.as_deref(),
-                        proc.metadata.is_signed,
-                        ts_ms,
-                    )
-                    .map_err(|e| e.to_string())?;
+                let cached_hit = binary_cache.lock().ok().and_then(|mut cache| {
+                    let hit = cache
+                        .entries
+                        .get(&proc.path)
+                        .filter(|c| !c.needs_upsert(proc))
+                        .map(|c| (c.id, c.signer_cn.clone()));
+                    if let Some((id, ref signer_cn)) = hit {
+                        cache.record_touch(id, signer_cn.clone(), ts_ms);
+                    }
+                    hit.map(|(id, _)| id)
+                });
 
-                match outcome {
-                    BinaryUpsertOutcome::FirstSeen => {
-                        pending_events.push(SecurityEvent {
-                            id: 0,
+                let id = if let Some(id) = cached_hit {
+                    id
+                } else {
+                    let (id, outcome) = storage
+                        .upsert_binary(
+                            &proc.path,
+                            &proc.name,
+                            proc.metadata.sha256.as_deref(),
+                            proc.metadata.file_size,
+                            proc.metadata.company.as_deref(),
+                            proc.metadata.description.as_deref(),
+                            proc.metadata.file_version.as_deref(),
+                            proc.metadata.signer_cn.as_deref(),
+                            proc.metadata.is_signed,
                             ts_ms,
-                            event_type: EventType::BinaryFirstSeen,
-                            binary_id: Some(id),
-                            pid: Some(proc.pid),
-                            parent_pid: proc.parent_pid,
-                            severity: if proc.metadata.is_signed {
-                                Severity::Info
-                            } else {
-                                Severity::Notice
-                            },
-                            summary: format!("New binary observed: {}", proc.name),
-                            details_json: serde_json::json!({
-                                "path": proc.path,
-                                "is_signed": proc.metadata.is_signed,
-                                "signer_cn": proc.metadata.signer_cn,
-                            })
-                            .to_string(),
-                        });
+                        )
+                        .map_err(|e| e.to_string())?;
+
+                    if let Ok(mut cache) = binary_cache.lock() {
+                        cache
+                            .entries
+                            .insert(proc.path.clone(), CachedBinary::from_proc(id, proc));
                     }
-                    BinaryUpsertOutcome::HashChanged => {
-                        pending_events.push(SecurityEvent {
-                            id: 0,
-                            ts_ms,
-                            event_type: EventType::HashChanged,
-                            binary_id: Some(id),
-                            pid: Some(proc.pid),
-                            parent_pid: proc.parent_pid,
-                            severity: Severity::Warning,
-                            summary: format!("Binary updated / hash changed: {}", proc.name),
-                            details_json: serde_json::json!({
-                                "path": proc.path,
-                                "sha256": proc.metadata.sha256,
-                            })
-                            .to_string(),
-                        });
+
+                    match outcome {
+                        BinaryUpsertOutcome::FirstSeen => {
+                            pending_events.push(SecurityEvent {
+                                id: 0,
+                                ts_ms,
+                                event_type: EventType::BinaryFirstSeen,
+                                binary_id: Some(id),
+                                pid: Some(proc.pid),
+                                parent_pid: proc.parent_pid,
+                                severity: if proc.metadata.is_signed {
+                                    Severity::Info
+                                } else {
+                                    Severity::Notice
+                                },
+                                summary: format!("New binary observed: {}", proc.name),
+                                details_json: serde_json::json!({
+                                    "path": proc.path,
+                                    "is_signed": proc.metadata.is_signed,
+                                    "signer_cn": proc.metadata.signer_cn,
+                                })
+                                .to_string(),
+                            });
+                        }
+                        BinaryUpsertOutcome::HashChanged => {
+                            pending_events.push(SecurityEvent {
+                                id: 0,
+                                ts_ms,
+                                event_type: EventType::HashChanged,
+                                binary_id: Some(id),
+                                pid: Some(proc.pid),
+                                parent_pid: proc.parent_pid,
+                                severity: Severity::Warning,
+                                summary: format!("Binary updated / hash changed: {}", proc.name),
+                                details_json: serde_json::json!({
+                                    "path": proc.path,
+                                    "sha256": proc.metadata.sha256,
+                                })
+                                .to_string(),
+                            });
+                        }
+                        BinaryUpsertOutcome::Existing => {}
                     }
-                    BinaryUpsertOutcome::Existing => {}
-                }
+
+                    id
+                };
 
                 path_to_binary_id.insert(proc.path.clone(), id);
                 id
@@ -428,6 +566,7 @@ async fn collect_once(
                 net_rx_bps: 0,
                 net_tx_bps: 0,
                 gpu_pct: None,
+                gpu_vram_bytes: None,
                 instance_count: 0,
             });
             entry.cpu_pct += proc.cpu_pct;
@@ -438,6 +577,9 @@ async fn collect_once(
             entry.net_tx_bps = entry.net_tx_bps.saturating_add(proc.net_tx_bps);
             if let Some(g) = proc.gpu_pct {
                 entry.gpu_pct = Some(entry.gpu_pct.unwrap_or(0.0) + g);
+            }
+            if let Some(vram) = proc.gpu_vram_bytes {
+                entry.gpu_vram_bytes = Some(entry.gpu_vram_bytes.unwrap_or(0).saturating_add(vram));
             }
             entry.instance_count += 1;
 
@@ -456,6 +598,8 @@ async fn collect_once(
                 net_rx_bps: proc.net_rx_bps,
                 net_tx_bps: proc.net_tx_bps,
                 gpu_pct: proc.gpu_pct,
+                gpu_vram_bytes: proc.gpu_vram_bytes,
+                gpu_shared_bytes: proc.gpu_shared_bytes,
                 is_app: proc.is_app,
                 display_name: proc.metadata.description.clone(),
                 sig_pending: !proc.path.is_empty() && !proc.metadata.inspected,
@@ -465,11 +609,7 @@ async fn collect_once(
         }
 
         let app_samples: Vec<AppMetricSample> = app_agg.into_values().collect();
-        storage
-            .insert_app_samples(&app_samples)
-            .map_err(|e| e.to_string())?;
-
-        if tick.etw_active && per_device_cfg.enabled {
+        let (disk_app_samples, net_app_samples) = if tick.etw_active && per_device_cfg.enabled {
             let mut disk_agg: HashMap<(String, i64), (u64, u64)> = HashMap::new();
             for (pid, disk_id, r, w) in &tick.app_disks {
                 if per_device_cfg.excluded_disks.contains(disk_id) {
@@ -493,11 +633,6 @@ async fn collect_once(
                     write_bps,
                 })
                 .collect();
-            if !disk_app_samples.is_empty() {
-                storage
-                    .insert_app_disk_samples(&disk_app_samples)
-                    .map_err(|e| e.to_string())?;
-            }
 
             let mut net_agg: HashMap<(String, i64), (u64, u64)> = HashMap::new();
             for (pid, if_id, rx, tx) in &tick.app_nets {
@@ -522,11 +657,26 @@ async fn collect_once(
                     tx_bps,
                 })
                 .collect();
-            if !net_app_samples.is_empty() {
-                storage
-                    .insert_app_net_samples(&net_app_samples)
-                    .map_err(|e| e.to_string())?;
-            }
+
+            (disk_app_samples, net_app_samples)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        storage
+            .insert_tick_metrics(
+                &tick.system,
+                &app_samples,
+                &disks_to_store,
+                &ifs_to_store,
+                &disk_app_samples,
+                &net_app_samples,
+            )
+            .map_err(|e| e.to_string())?;
+        if !tick.gpus.is_empty() {
+            storage
+                .insert_gpu_samples(&tick.gpus)
+                .map_err(|e| e.to_string())?;
         }
 
         for started in &tick.started_pids {
@@ -584,9 +734,7 @@ async fn collect_once(
         }
 
         // Enforce active disable & CPU priority rules on running processes
-        if let Ok(active_rules) = storage.list_rules(true)
-            && !active_rules.is_empty()
-        {
+        if !active_rules.is_empty() {
             let mut disabled_paths: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
             let mut priority_paths: HashMap<String, CpuPriority> = HashMap::new();
@@ -629,6 +777,7 @@ async fn collect_once(
             processes: running_processes,
             disks: tick.disks,
             interfaces: tick.interfaces,
+            gpus: tick.gpus,
         })
     })
     .await
@@ -821,5 +970,104 @@ mod tests {
 
         drop(existing);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn binary_cache_skips_upsert_for_unchanged_and_detects_metadata_changes() {
+        use opencontrol_collectors::{BinaryMetadata, CollectedProcess};
+        use opencontrol_common::BinaryInfo;
+
+        let seeded = BinaryInfo {
+            id: 42,
+            path: r"C:\Tools\demo.exe".to_string(),
+            name: "demo.exe".to_string(),
+            sha256: Some("abc123".to_string()),
+            file_size: Some(4096),
+            company: Some("Acme".to_string()),
+            description: Some("Demo App".to_string()),
+            file_version: Some("1.0.0".to_string()),
+            signer_cn: Some("Acme Signer".to_string()),
+            is_signed: true,
+            first_seen_ms: 1_000,
+            last_seen_ms: 1_000,
+        };
+        let cache = BinaryCache::from_binaries(&[seeded]);
+        let cached = cache.entries.get(r"C:\Tools\demo.exe").unwrap();
+
+        let make_proc = |name: &str, meta: BinaryMetadata| CollectedProcess {
+            pid: 100,
+            parent_pid: Some(1),
+            name: name.to_string(),
+            path: r"C:\Tools\demo.exe".to_string(),
+            user: None,
+            start_time_ms: 1_000,
+            cpu_pct: 0.0,
+            mem_bytes: 0,
+            disk_read_bps: 0,
+            disk_write_bps: 0,
+            net_rx_bps: 0,
+            net_tx_bps: 0,
+            gpu_pct: None,
+            is_app: false,
+            metadata: meta,
+        };
+
+        // Exact match -> no upsert needed
+        let matching = make_proc(
+            "demo.exe",
+            BinaryMetadata {
+                sha256: Some("abc123".to_string()),
+                file_size: Some(4096),
+                company: Some("Acme".to_string()),
+                description: Some("Demo App".to_string()),
+                file_version: Some("1.0.0".to_string()),
+                signer_cn: Some("Acme Signer".to_string()),
+                is_signed: true,
+                inspected: true,
+            },
+        );
+        assert!(!cached.needs_upsert(&matching));
+
+        // Pending async inspection (None optional fields) with matching is_signed -> no upsert needed
+        let pending = make_proc(
+            "demo.exe",
+            BinaryMetadata {
+                is_signed: true,
+                ..Default::default()
+            },
+        );
+        assert!(!cached.needs_upsert(&pending));
+
+        // Changed sha256 -> upsert needed
+        let mut hash_changed = matching.clone();
+        hash_changed.metadata.sha256 = Some("def456".to_string());
+        assert!(cached.needs_upsert(&hash_changed));
+
+        // Flipped is_signed -> upsert needed
+        let mut sig_changed = matching.clone();
+        sig_changed.metadata.is_signed = false;
+        assert!(cached.needs_upsert(&sig_changed));
+
+        // Changed name -> upsert needed
+        let mut name_changed = matching.clone();
+        name_changed.name = "demo2.exe".to_string();
+        assert!(cached.needs_upsert(&name_changed));
+
+        // Newly populated Some(...) metadata field -> upsert needed
+        let mut desc_changed = matching;
+        desc_changed.metadata.description = Some("Demo App v2".to_string());
+        assert!(cached.needs_upsert(&desc_changed));
+    }
+
+    #[test]
+    fn binary_cache_record_touch_coalesces_max_ts_and_drains() {
+        let mut cache = BinaryCache::default();
+        cache.record_touch(7, None, 2_000);
+        cache.record_touch(7, Some("Acme Signer".to_string()), 5_000);
+        cache.record_touch(7, None, 3_000);
+
+        let drained = cache.drain_touches();
+        assert_eq!(drained, vec![(7, Some("Acme Signer".to_string()), 5_000)]);
+        assert!(cache.drain_touches().is_empty());
     }
 }

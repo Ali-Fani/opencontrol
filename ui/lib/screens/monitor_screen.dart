@@ -13,7 +13,7 @@ import '../widgets/app_inspector_drawer.dart';
 import '../widgets/oc_dropdown.dart';
 import '../widgets/timeline_chart.dart';
 
-enum _AppSortColumn { name, cpu, memory, disk, network, instances }
+enum _AppSortColumn { name, cpu, memory, disk, network, gpu, gpuVram, instances }
 
 enum _SortMode { activeMetric, publisher, appType }
 
@@ -50,10 +50,11 @@ class _MonitorScreenState extends State<MonitorScreen> {
 
   _AppSortColumn _columnForTab(MonitorTab tab) {
     return switch (tab) {
-      MonitorTab.cpu || MonitorTab.gpu => _AppSortColumn.cpu,
+      MonitorTab.cpu => _AppSortColumn.cpu,
       MonitorTab.memory => _AppSortColumn.memory,
       MonitorTab.disk => _AppSortColumn.disk,
       MonitorTab.network => _AppSortColumn.network,
+      MonitorTab.gpu => _AppSortColumn.gpu,
     };
   }
 
@@ -232,11 +233,31 @@ class _MonitorScreenState extends State<MonitorScreen> {
         final hasSelectedIf = ctrl.perDeviceMetricsEnabled &&
             ctrl.activeTab == MonitorTab.network &&
             ctrl.selectedIfId != null;
+        final hasSelectedGpu =
+            ctrl.activeTab == MonitorTab.gpu && ctrl.selectedGpuId != null;
         final chartLatest = chartSamples.isNotEmpty
             ? chartSamples.last
-            : ((hasSelectedDisk || hasSelectedIf) ? null : ctrl.latestSample);
+            : ((hasSelectedDisk || hasSelectedIf || hasSelectedGpu)
+                ? null
+                : ctrl.latestSample);
         final latest = _hoveredSample ?? selectedSample ?? chartLatest;
         final sysLatest = _hoveredSample ?? selectedSample ?? ctrl.latestSample;
+        final isInspectingPoint =
+            _hoveredSample != null || selectedSample != null;
+        final activeLiveGpu = ctrl.selectedGpu ??
+            (ctrl.liveGpus.isNotEmpty ? ctrl.liveGpus.first : null);
+        final gpuSample = hasSelectedGpu ? latest : sysLatest;
+        final gpuFallback = isInspectingPoint ? null : activeLiveGpu;
+        final gpuUtilPct = isInspectingPoint
+            ? (gpuSample?.gpuPct ?? gpuFallback?.utilizationPct)
+            : (ctrl.selectedGpu?.utilizationPct ??
+                gpuSample?.gpuPct ??
+                gpuFallback?.utilizationPct);
+        final gpuTempC = gpuSample?.tempGpuC ?? gpuFallback?.tempC;
+        final gpuVramUsed =
+            gpuSample?.gpuVramUsedBytes ?? gpuFallback?.vramUsedBytes;
+        final gpuVramTotal =
+            gpuSample?.gpuVramTotalBytes ?? gpuFallback?.vramTotalBytes;
 
         int? selectedDiskRead;
         int? selectedDiskWrite;
@@ -277,6 +298,8 @@ class _MonitorScreenState extends State<MonitorScreen> {
         final showNetBreakdown = ctrl.perDeviceMetricsEnabled &&
             ctrl.activeTab == MonitorTab.network &&
             ctrl.liveInterfaces.isNotEmpty;
+        final showGpuBreakdown =
+            ctrl.activeTab == MonitorTab.gpu && ctrl.liveGpus.isNotEmpty;
 
         final isNarrow = MediaQuery.sizeOf(context).width < 1150;
         final hasDrawer = ctrl.selectedBinaryId != null;
@@ -284,11 +307,17 @@ class _MonitorScreenState extends State<MonitorScreen> {
         final mainContent = LayoutBuilder(
           builder: (context, constraints) {
             final isCompactHeight = constraints.maxHeight < 680;
+            final useCompactGpuStrip = constraints.maxHeight < 860;
             final outerPad = isCompactHeight ? 12.0 : 20.0;
-            final gap = isCompactHeight ? 10.0 : 14.0;
+            final gap = isCompactHeight ? 8.0 : 14.0;
+            final chartRatio = showGpuBreakdown
+                ? 0.14
+                : ((showDiskBreakdown || showNetBreakdown) ? 0.18 : 0.23);
             final chartHeight = isCompactHeight
-                ? (constraints.maxHeight * 0.23).clamp(105.0, 240.0)
-                : 240.0;
+                ? (constraints.maxHeight * chartRatio).clamp(72.0, 240.0)
+                : (showGpuBreakdown
+                    ? (constraints.maxHeight - 540.0).clamp(110.0, 220.0)
+                    : 240.0);
             return Padding(
               padding: EdgeInsets.all(outerPad),
               child: Column(
@@ -303,13 +332,19 @@ class _MonitorScreenState extends State<MonitorScreen> {
                     overrideNetRx: hasSelectedIf ? selectedNetRx : null,
                     overrideNetTx: hasSelectedIf ? selectedNetTx : null,
                     hasSelectedIf: hasSelectedIf,
+                    gpuUtilPct: gpuUtilPct,
+                    gpuTempC: gpuTempC,
+                    gpuVramUsedBytes: gpuVramUsed,
+                    gpuVramTotalBytes: gpuVramTotal,
                     activeTab: ctrl.activeTab,
                     onSelect: _onMetricTabSelected,
                   ),
                   SizedBox(height: gap),
                   Card(
                     child: Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+                      padding: isCompactHeight
+                          ? const EdgeInsets.fromLTRB(12, 10, 12, 8)
+                          : const EdgeInsets.fromLTRB(16, 14, 16, 12),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
@@ -436,6 +471,19 @@ class _MonitorScreenState extends State<MonitorScreen> {
                                         aliasKey: 'net:$id',
                                         hardwareLabel: ctrl.ifLabelFor(id),
                                       ),
+                            ),
+                          ] else if (showGpuBreakdown) ...[
+                            SizedBox(height: isCompactHeight ? 6 : 10),
+                            _GpuSelectorBar(
+                              gpus: ctrl.liveGpus,
+                              selectedGpuId: ctrl.selectedGpuId,
+                              systemGpuPct: sysLatest?.gpuPct,
+                              onSelect: ctrl.setSelectedGpuId,
+                            ),
+                            SizedBox(height: isCompactHeight ? 6 : 8),
+                            _GpuTelemetryStrip(
+                              gpu: ctrl.selectedGpu ?? ctrl.liveGpus.first,
+                              compact: useCompactGpuStrip,
                             ),
                           ],
                         ],
@@ -617,6 +665,10 @@ class _MetricSelectorRow extends StatelessWidget {
     this.overrideNetRx,
     this.overrideNetTx,
     this.hasSelectedIf = false,
+    this.gpuUtilPct,
+    this.gpuTempC,
+    this.gpuVramUsedBytes,
+    this.gpuVramTotalBytes,
   });
 
   final SystemSample? latest;
@@ -628,6 +680,25 @@ class _MetricSelectorRow extends StatelessWidget {
   final int? overrideNetRx;
   final int? overrideNetTx;
   final bool hasSelectedIf;
+  final double? gpuUtilPct;
+  final double? gpuTempC;
+  final int? gpuVramUsedBytes;
+  final int? gpuVramTotalBytes;
+
+  String _gpuSubtitle() {
+    final parts = <String>[];
+    if (gpuTempC != null) {
+      parts.add('${gpuTempC!.round()}°C');
+    }
+    if (gpuVramTotalBytes != null && gpuVramTotalBytes! > 0) {
+      parts.add(
+        '${Formatters.bytes(gpuVramUsedBytes ?? 0)} / ${Formatters.bytes(gpuVramTotalBytes!)}',
+      );
+    } else if (gpuVramUsedBytes != null && gpuVramUsedBytes! > 0) {
+      parts.add(Formatters.bytes(gpuVramUsedBytes!));
+    }
+    return parts.isEmpty ? 'GPU utilization' : parts.join(' · ');
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -695,9 +766,8 @@ class _MetricSelectorRow extends StatelessWidget {
         final gpuCard = _MetricCard(
           tab: MonitorTab.gpu,
           selected: activeTab == MonitorTab.gpu,
-          primaryValue:
-              latest?.gpuPct != null ? Formatters.pct(latest!.gpuPct!) : 'N/A',
-          subtitle: 'GPU utilization',
+          primaryValue: gpuUtilPct != null ? Formatters.pct(gpuUtilPct!) : 'N/A',
+          subtitle: _gpuSubtitle(),
           icon: Icons.developer_board,
           compact: compact,
           onTap: () => onSelect(MonitorTab.gpu),
@@ -1031,6 +1101,35 @@ class _TimeControlBar extends StatelessWidget {
               minMenuWidth: 220,
               items: _buildNetMenuItems(),
               onSelected: controller.setSelectedIfId,
+            ),
+          ),
+        ] else if (controller.activeTab == MonitorTab.gpu &&
+            controller.knownGpuIds.isNotEmpty) ...[
+          const SizedBox(width: 8),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 230),
+            child: OcDropdown<String?>(
+              icon: Icons.developer_board,
+              label: controller.selectedGpuId == null
+                  ? 'All GPUs'
+                  : controller.gpuLabelFor(controller.selectedGpuId!),
+              tooltip: 'Filter by GPU',
+              minMenuWidth: 220,
+              items: [
+                OcMenuItem<String?>(
+                  value: null,
+                  label: 'All GPUs',
+                  selected: controller.selectedGpuId == null,
+                ),
+                for (final id in controller.knownGpuIds)
+                  OcMenuItem<String?>(
+                    value: id,
+                    label: controller.gpuLabelFor(id),
+                    icon: Icons.developer_board,
+                    selected: controller.selectedGpuId == id,
+                  ),
+              ],
+              onSelected: controller.setSelectedGpuId,
             ),
           ),
         ],
@@ -1448,6 +1547,466 @@ class _PerDeviceBreakdownBar extends StatelessWidget {
   }
 }
 
+class _GpuSelectorBar extends StatelessWidget {
+  const _GpuSelectorBar({
+    required this.gpus,
+    required this.selectedGpuId,
+    required this.onSelect,
+    this.systemGpuPct,
+  });
+
+  final List<GpuDeviceSample> gpus;
+  final String? selectedGpuId;
+  final ValueChanged<String?> onSelect;
+  final double? systemGpuPct;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final ocColors = theme.extension<OpenControlColors>();
+    final accent = ocColors?.chartAccent ?? theme.colorScheme.primary;
+    final borderBase =
+        theme.dividerTheme.color ?? theme.colorScheme.outlineVariant;
+    final trackColor = theme.colorScheme.onSurface.withValues(alpha: 0.10);
+
+    var totalVramUsed = 0;
+    var totalVramCap = 0;
+    var maxUtil = 0.0;
+    for (final g in gpus) {
+      totalVramUsed += g.vramUsedBytes;
+      totalVramCap += g.vramTotalBytes;
+      if (g.utilizationPct > maxUtil) maxUtil = g.utilizationPct;
+    }
+    final allUtil = systemGpuPct ?? maxUtil;
+    final allSubParts = <String>[
+      Formatters.pct(allUtil),
+      if (totalVramCap > 0)
+        '${Formatters.bytes(totalVramUsed)} / ${Formatters.bytes(totalVramCap)}'
+      else if (totalVramUsed > 0)
+        Formatters.bytes(totalVramUsed),
+    ];
+
+    Widget buildGpuPill({
+      required String title,
+      required String subtitle,
+      required String tooltip,
+      required bool selected,
+      required double fraction,
+      required VoidCallback onTap,
+      String? badge,
+    }) {
+      return Tooltip(
+        message: tooltip,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(9),
+          onTap: onTap,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 140),
+            constraints: const BoxConstraints(minWidth: 158, maxWidth: 248),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+            decoration: BoxDecoration(
+              color: selected
+                  ? accent.withValues(alpha: 0.12)
+                  : theme.scaffoldBackgroundColor.withValues(alpha: 0.55),
+              borderRadius: BorderRadius.circular(9),
+              border: Border.all(
+                color: selected ? accent : borderBase,
+                width: selected ? 1.4 : 1,
+              ),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.developer_board,
+                      size: 13,
+                      color: selected
+                          ? accent
+                          : theme.colorScheme.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 5),
+                    Flexible(
+                      child: Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          fontWeight: FontWeight.w600,
+                          color: selected
+                              ? accent
+                              : theme.colorScheme.onSurface,
+                        ),
+                      ),
+                    ),
+                    if (badge != null && badge.isNotEmpty) ...[
+                      const SizedBox(width: 5),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 5,
+                          vertical: 1,
+                        ),
+                        decoration: BoxDecoration(
+                          color: accent.withValues(alpha: 0.16),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Text(
+                          badge,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 9,
+                            fontWeight: FontWeight.w700,
+                            color: accent,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    fontSize: 10.5,
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 5),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(2),
+                  child: Container(
+                    height: 3,
+                    width: double.infinity,
+                    color: trackColor,
+                    alignment: Alignment.centerLeft,
+                    child: FractionallySizedBox(
+                      widthFactor: fraction.clamp(0.0, 1.0),
+                      child: Container(
+                        height: 3,
+                        color:
+                            selected ? accent : accent.withValues(alpha: 0.65),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Row(
+        children: [
+          buildGpuPill(
+            title: 'All GPUs',
+            badge: gpus.length > 1 ? '${gpus.length}' : null,
+            subtitle: allSubParts.join(' · '),
+            tooltip: 'Combined view across ${gpus.length} GPU(s)',
+            selected: selectedGpuId == null,
+            fraction: allUtil / 100.0,
+            onTap: () => onSelect(null),
+          ),
+          for (final g in gpus) ...[
+            const SizedBox(width: 8),
+            () {
+              final title = g.name.isNotEmpty ? g.name : g.gpuId;
+              final parts = <String>[
+                Formatters.pct(g.utilizationPct),
+                if (g.tempC != null) '${g.tempC!.round()}°C',
+                if (g.vramTotalBytes > 0)
+                  '${Formatters.bytes(g.vramUsedBytes)} / ${Formatters.bytes(g.vramTotalBytes)}'
+                else if (g.vramUsedBytes > 0)
+                  Formatters.bytes(g.vramUsedBytes),
+              ];
+              final tooltipLines = <String>[
+                if (g.vendor.isNotEmpty) '$title (${g.vendor})' else title,
+                'Utilization: ${Formatters.pct(g.utilizationPct)}',
+                if (g.tempC != null) 'Temp: ${g.tempC!.round()}°C',
+                if (g.vramTotalBytes > 0)
+                  'VRAM: ${Formatters.bytes(g.vramUsedBytes)} / ${Formatters.bytes(g.vramTotalBytes)}',
+              ];
+              return buildGpuPill(
+                title: title,
+                badge: g.vendor.isNotEmpty ? g.vendor.toUpperCase() : null,
+                subtitle: parts.join(' · '),
+                tooltip: tooltipLines.join('\n'),
+                selected: selectedGpuId == g.gpuId,
+                fraction: g.utilizationPct / 100.0,
+                onTap: () => onSelect(selectedGpuId == g.gpuId ? null : g.gpuId),
+              );
+            }(),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _GpuTelemetryStrip extends StatelessWidget {
+  const _GpuTelemetryStrip({required this.gpu, this.compact = false});
+
+  final GpuDeviceSample gpu;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final ocColors = theme.extension<OpenControlColors>();
+    final accent = ocColors?.chartAccent ?? theme.colorScheme.primary;
+    final midHeat = ocColors?.chartMidHeat ?? const Color(0xFFF59E0B);
+    final peakHeat = ocColors?.chartPeakHeat ?? theme.colorScheme.error;
+    final borderBase =
+        theme.dividerTheme.color ?? theme.colorScheme.outlineVariant;
+    final trackColor = theme.colorScheme.onSurface.withValues(alpha: 0.10);
+
+    final engines = <(String, double)>[
+      if (gpu.engine3dPct != null) ('3D', gpu.engine3dPct!),
+      if (gpu.engineVideoDecodePct != null)
+        ('Vid Dec', gpu.engineVideoDecodePct!),
+      if (gpu.engineVideoEncodePct != null)
+        ('Vid Enc', gpu.engineVideoEncodePct!),
+      if (gpu.engineCopyPct != null) ('Copy', gpu.engineCopyPct!),
+      if (gpu.engineComputePct != null) ('Compute', gpu.engineComputePct!),
+    ];
+
+    final maxTemp = math.max(gpu.tempC ?? 0.0, gpu.tempHotspotC ?? 0.0);
+    final isHot = maxTemp >= 80.0;
+    final isWarm = !isHot && maxTemp >= 70.0;
+    final tempColor = isHot
+        ? peakHeat
+        : (isWarm ? midHeat : theme.colorScheme.onSurface);
+
+    final vramFrac = gpu.vramTotalBytes > 0
+        ? (gpu.vramUsedBytes / gpu.vramTotalBytes).clamp(0.0, 1.0)
+        : 0.0;
+    final vramBarColor =
+        vramFrac >= 0.9 ? peakHeat : (vramFrac >= 0.75 ? midHeat : accent);
+
+    final clockParts = <String>[
+      if (gpu.clockCoreMhz != null) 'Core ${gpu.clockCoreMhz} MHz',
+      if (gpu.clockMemMhz != null) 'Mem ${gpu.clockMemMhz} MHz',
+    ];
+    final fanParts = <String>[
+      if (gpu.fanSpeedPct != null)
+        Formatters.pct(gpu.fanSpeedPct!, decimals: 0),
+      if (gpu.fanRpm != null) '${gpu.fanRpm} RPM',
+    ];
+
+    Widget statBlock({
+      required IconData icon,
+      required String label,
+      required String value,
+      Color? tint,
+      bool highlightBg = false,
+      Widget? extra,
+    }) {
+      final fg = tint ?? theme.colorScheme.onSurface;
+      return Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        decoration: highlightBg
+            ? BoxDecoration(
+                color: fg.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(color: fg.withValues(alpha: 0.35)),
+              )
+            : null,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 13,
+              color: tint ?? theme.colorScheme.onSurfaceVariant,
+            ),
+            const SizedBox(width: 5),
+            Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      '$label ',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        fontSize: 10.5,
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                    Text(
+                      value,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: fg,
+                      ),
+                    ),
+                  ],
+                ),
+                if (extra != null) ...[
+                  const SizedBox(height: 3),
+                  extra,
+                ],
+              ],
+            ),
+          ],
+        ),
+      );
+    }
+
+    final stripChildren = <Widget>[
+          if (gpu.vramTotalBytes > 0 ||
+              gpu.vramUsedBytes > 0 ||
+              gpu.sharedMemTotalBytes > 0 ||
+              gpu.sharedMemUsedBytes > 0)
+            statBlock(
+              icon: Icons.memory_outlined,
+              label: 'VRAM',
+              value: gpu.vramTotalBytes > 0
+                  ? '${Formatters.bytes(gpu.vramUsedBytes)} / ${Formatters.bytes(gpu.vramTotalBytes)}'
+                  : Formatters.bytes(gpu.vramUsedBytes),
+              extra: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (gpu.vramTotalBytes > 0)
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(2),
+                      child: Container(
+                        width: 112,
+                        height: 3.5,
+                        color: trackColor,
+                        alignment: Alignment.centerLeft,
+                        child: FractionallySizedBox(
+                          widthFactor: vramFrac,
+                          child: Container(height: 3.5, color: vramBarColor),
+                        ),
+                      ),
+                    ),
+                  if (gpu.sharedMemTotalBytes > 0 ||
+                      gpu.sharedMemUsedBytes > 0) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      gpu.sharedMemTotalBytes > 0
+                          ? 'Shared ${Formatters.bytes(gpu.sharedMemUsedBytes)} / ${Formatters.bytes(gpu.sharedMemTotalBytes)}'
+                          : 'Shared ${Formatters.bytes(gpu.sharedMemUsedBytes)}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        fontSize: 9.5,
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          if (gpu.tempC != null || gpu.tempHotspotC != null)
+            statBlock(
+              icon: Icons.thermostat_outlined,
+              label: 'Temp',
+              value: [
+                if (gpu.tempC != null) '${gpu.tempC!.round()}°C',
+                if (gpu.tempHotspotC != null)
+                  'Hotspot ${gpu.tempHotspotC!.round()}°C',
+              ].join(' · '),
+              tint: isHot || isWarm ? tempColor : null,
+              highlightBg: isHot,
+            ),
+          if (gpu.powerW != null)
+            statBlock(
+              icon: Icons.bolt_outlined,
+              label: 'Power',
+              value: (gpu.powerLimitW != null && gpu.powerLimitW! > 0)
+                  ? '${gpu.powerW!.toStringAsFixed(0)} W / ${gpu.powerLimitW!.toStringAsFixed(0)} W'
+                  : '${gpu.powerW!.toStringAsFixed(0)} W',
+            ),
+          if (clockParts.isNotEmpty)
+            statBlock(
+              icon: Icons.speed_outlined,
+              label: 'Clocks',
+              value: clockParts.join(' · '),
+            ),
+          if (fanParts.isNotEmpty)
+            statBlock(
+              icon: Icons.air_outlined,
+              label: 'Fan',
+              value: fanParts.join(' · '),
+            ),
+          for (final (engLabel, engVal) in engines)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+              decoration: BoxDecoration(
+                color: engVal > 1.0
+                    ? accent.withValues(alpha: 0.11)
+                    : theme.colorScheme.onSurface.withValues(alpha: 0.05),
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(
+                  color: engVal > 1.0
+                      ? accent.withValues(alpha: 0.35)
+                      : borderBase,
+                ),
+              ),
+              child: Text(
+                '$engLabel ${Formatters.pct(engVal, decimals: 0)}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.labelSmall?.copyWith(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w600,
+                  color: engVal > 1.0
+                      ? accent
+                      : theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+        ];
+
+    return Container(
+      padding: EdgeInsets.symmetric(
+        horizontal: 10,
+        vertical: compact ? 5 : 7,
+      ),
+      decoration: BoxDecoration(
+        color: theme.scaffoldBackgroundColor.withValues(alpha: 0.45),
+        borderRadius: BorderRadius.circular(9),
+        border: Border.all(color: borderBase),
+      ),
+      child: compact
+          ? SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  for (var i = 0; i < stripChildren.length; i++) ...[
+                    if (i > 0) const SizedBox(width: 8),
+                    stripChildren[i],
+                  ],
+                ],
+              ),
+            )
+          : Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: stripChildren,
+            ),
+    );
+  }
+}
+
 class _ProcessGroup {
   _ProcessGroup({
     required this.key,
@@ -1464,6 +2023,7 @@ class _ProcessGroup {
     required this.totalDiskBps,
     required this.totalNetBps,
     required this.gpuPct,
+    required this.gpuVramBytes,
     required this.instances,
   });
 
@@ -1481,6 +2041,7 @@ class _ProcessGroup {
   int totalDiskBps;
   int totalNetBps;
   double? gpuPct;
+  int? gpuVramBytes;
   final List<RunningProcess> instances;
 
   int get count => instances.length;
@@ -1595,6 +2156,7 @@ class _LiveProcessTableState extends State<_LiveProcessTable> {
           totalDiskBps: p.totalDiskBps,
           totalNetBps: p.totalNetBps,
           gpuPct: p.gpuPct,
+          gpuVramBytes: p.gpuVramBytes,
           instances: [p],
         );
       } else {
@@ -1610,6 +2172,10 @@ class _LiveProcessTableState extends State<_LiveProcessTable> {
         existing.totalNetBps += p.totalNetBps;
         if (p.gpuPct != null) {
           existing.gpuPct = (existing.gpuPct ?? 0.0) + p.gpuPct!;
+        }
+        if (p.gpuVramBytes != null) {
+          existing.gpuVramBytes =
+              (existing.gpuVramBytes ?? 0) + p.gpuVramBytes!;
         }
         existing.instances.add(p);
       }
@@ -1637,12 +2203,25 @@ class _LiveProcessTableState extends State<_LiveProcessTable> {
       if (widget.sortMode == _SortMode.appType) {
         return a.label.toLowerCase().compareTo(b.label.toLowerCase());
       }
-      if (widget.activeTab == MonitorTab.gpu &&
-          widget.sortColumn == _AppSortColumn.cpu) {
+      if (widget.sortColumn == _AppSortColumn.gpu) {
         final ga = a.gpuPct ?? 0.0;
         final gb = b.gpuPct ?? 0.0;
         final cmp = ga.compareTo(gb);
-        return widget.sortAsc ? cmp : -cmp;
+        if (cmp != 0) return widget.sortAsc ? cmp : -cmp;
+        final va = a.gpuVramBytes ?? 0;
+        final vb = b.gpuVramBytes ?? 0;
+        final vCmp = va.compareTo(vb);
+        return widget.sortAsc ? vCmp : -vCmp;
+      }
+      if (widget.sortColumn == _AppSortColumn.gpuVram) {
+        final va = a.gpuVramBytes ?? 0;
+        final vb = b.gpuVramBytes ?? 0;
+        final cmp = va.compareTo(vb);
+        if (cmp != 0) return widget.sortAsc ? cmp : -cmp;
+        final ga = a.gpuPct ?? 0.0;
+        final gb = b.gpuPct ?? 0.0;
+        final gCmp = ga.compareTo(gb);
+        return widget.sortAsc ? gCmp : -gCmp;
       }
       final cmp = switch (widget.sortColumn) {
         _AppSortColumn.name =>
@@ -1651,6 +2230,7 @@ class _LiveProcessTableState extends State<_LiveProcessTable> {
         _AppSortColumn.memory => a.memBytes.compareTo(b.memBytes),
         _AppSortColumn.disk => a.totalDiskBps.compareTo(b.totalDiskBps),
         _AppSortColumn.network => a.totalNetBps.compareTo(b.totalNetBps),
+        _AppSortColumn.gpu || _AppSortColumn.gpuVram => 0,
         _AppSortColumn.instances => a.count.compareTo(b.count),
       };
       return widget.sortAsc ? cmp : -cmp;
@@ -1891,26 +2471,66 @@ class _LiveProcessTableState extends State<_LiveProcessTable> {
                         ],
                       ),
                     ),
-                    Expanded(
-                      child: Text(
-                        Formatters.pct(group.cpuPct),
-                        textAlign: TextAlign.right,
+                    if (widget.activeTab == MonitorTab.gpu) ...[
+                      Expanded(
+                        child: Text(
+                          group.gpuPct != null
+                              ? Formatters.pct(group.gpuPct!)
+                              : '—',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.right,
+                        ),
                       ),
-                    ),
-                    Expanded(
-                      child: Text(
-                        Formatters.bytes(group.memBytes),
-                        textAlign: TextAlign.right,
+                      Expanded(
+                        child: Text(
+                          (group.gpuVramBytes != null &&
+                                  group.gpuVramBytes! > 0)
+                              ? Formatters.bytes(group.gpuVramBytes!)
+                              : '—',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.right,
+                        ),
                       ),
-                    ),
-                    Expanded(
-                      child: Text(
-                        widget.activeTab == MonitorTab.network
-                            ? Formatters.bps(group.totalNetBps)
-                            : Formatters.bps(group.totalDiskBps),
-                        textAlign: TextAlign.right,
+                      Expanded(
+                        child: Text(
+                          Formatters.pct(group.cpuPct),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.right,
+                        ),
                       ),
-                    ),
+                      Expanded(
+                        child: Text(
+                          Formatters.bytes(group.memBytes),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.right,
+                        ),
+                      ),
+                    ] else ...[
+                      Expanded(
+                        child: Text(
+                          Formatters.pct(group.cpuPct),
+                          textAlign: TextAlign.right,
+                        ),
+                      ),
+                      Expanded(
+                        child: Text(
+                          Formatters.bytes(group.memBytes),
+                          textAlign: TextAlign.right,
+                        ),
+                      ),
+                      Expanded(
+                        child: Text(
+                          widget.activeTab == MonitorTab.network
+                              ? Formatters.bps(group.totalNetBps)
+                              : Formatters.bps(group.totalDiskBps),
+                          textAlign: TextAlign.right,
+                        ),
+                      ),
+                    ],
                     Expanded(
                       child: Text(
                         group.count > 1
@@ -1943,29 +2563,72 @@ class _LiveProcessTableState extends State<_LiveProcessTable> {
                           ),
                     ),
                   ),
-                  Expanded(
-                    child: Text(
-                      Formatters.pct(child.cpuPct),
-                      textAlign: TextAlign.right,
-                      style: Theme.of(context).textTheme.bodySmall,
+                  if (widget.activeTab == MonitorTab.gpu) ...[
+                    Expanded(
+                      child: Text(
+                        child.gpuPct != null
+                            ? Formatters.pct(child.gpuPct!)
+                            : '—',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.right,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
                     ),
-                  ),
-                  Expanded(
-                    child: Text(
-                      Formatters.bytes(child.memBytes),
-                      textAlign: TextAlign.right,
-                      style: Theme.of(context).textTheme.bodySmall,
+                    Expanded(
+                      child: Text(
+                        (child.gpuVramBytes != null && child.gpuVramBytes! > 0)
+                            ? Formatters.bytes(child.gpuVramBytes!)
+                            : '—',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.right,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
                     ),
-                  ),
-                  Expanded(
-                    child: Text(
-                      widget.activeTab == MonitorTab.network
-                          ? Formatters.bps(child.totalNetBps)
-                          : Formatters.bps(child.totalDiskBps),
-                      textAlign: TextAlign.right,
-                      style: Theme.of(context).textTheme.bodySmall,
+                    Expanded(
+                      child: Text(
+                        Formatters.pct(child.cpuPct),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.right,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
                     ),
-                  ),
+                    Expanded(
+                      child: Text(
+                        Formatters.bytes(child.memBytes),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.right,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ),
+                  ] else ...[
+                    Expanded(
+                      child: Text(
+                        Formatters.pct(child.cpuPct),
+                        textAlign: TextAlign.right,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ),
+                    Expanded(
+                      child: Text(
+                        Formatters.bytes(child.memBytes),
+                        textAlign: TextAlign.right,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ),
+                    Expanded(
+                      child: Text(
+                        widget.activeTab == MonitorTab.network
+                            ? Formatters.bps(child.totalNetBps)
+                            : Formatters.bps(child.totalDiskBps),
+                        textAlign: TextAlign.right,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ),
+                  ],
                   Expanded(
                     child: Text(
                       'PID ${child.pid}',
@@ -2073,12 +2736,25 @@ class _HistoricalAppsTable extends StatelessWidget {
       if (sortMode == _SortMode.appType) {
         return a.name.toLowerCase().compareTo(b.name.toLowerCase());
       }
+      if (sortColumn == _AppSortColumn.gpu) {
+        final cmp = a.avgGpuPct.compareTo(b.avgGpuPct);
+        if (cmp != 0) return sortAsc ? cmp : -cmp;
+        final vCmp = a.avgGpuVramBytes.compareTo(b.avgGpuVramBytes);
+        return sortAsc ? vCmp : -vCmp;
+      }
+      if (sortColumn == _AppSortColumn.gpuVram) {
+        final cmp = a.avgGpuVramBytes.compareTo(b.avgGpuVramBytes);
+        if (cmp != 0) return sortAsc ? cmp : -cmp;
+        final gCmp = a.avgGpuPct.compareTo(b.avgGpuPct);
+        return sortAsc ? gCmp : -gCmp;
+      }
       final cmp = switch (sortColumn) {
         _AppSortColumn.name => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
         _AppSortColumn.cpu => a.avgCpuPct.compareTo(b.avgCpuPct),
         _AppSortColumn.memory => a.avgMemBytes.compareTo(b.avgMemBytes),
         _AppSortColumn.disk => a.totalDiskBytes.compareTo(b.totalDiskBytes),
         _AppSortColumn.network => a.totalNetBytes.compareTo(b.totalNetBytes),
+        _AppSortColumn.gpu || _AppSortColumn.gpuVram => 0,
         _AppSortColumn.instances =>
           a.maxInstanceCount.compareTo(b.maxInstanceCount),
       };
@@ -2157,34 +2833,71 @@ class _HistoricalAppsTable extends StatelessWidget {
                     ],
                   ),
                 ),
-                Expanded(
-                  child: Text(
-                    Formatters.pct(app.avgCpuPct),
-                    textAlign: TextAlign.right,
+                if (activeTab == MonitorTab.gpu) ...[
+                  Expanded(
+                    child: Text(
+                      Formatters.pct(app.avgGpuPct),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.right,
+                    ),
                   ),
-                ),
-                Expanded(
-                  child: Text(
-                    Formatters.bytes(app.avgMemBytes),
-                    textAlign: TextAlign.right,
+                  Expanded(
+                    child: Text(
+                      app.avgGpuVramBytes > 0
+                          ? Formatters.bytes(app.avgGpuVramBytes)
+                          : '—',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.right,
+                    ),
                   ),
-                ),
-                Expanded(
-                  child: Text(
-                    () {
-                      final bytes = activeTab == MonitorTab.network
-                          ? app.totalNetBytes
-                          : app.totalDiskBytes;
-                      if (momentWindowSecs != null) {
-                        return Formatters.bps(
-                          (bytes / math.max(1, momentWindowSecs!)).round(),
-                        );
-                      }
-                      return Formatters.bytes(bytes);
-                    }(),
-                    textAlign: TextAlign.right,
+                  Expanded(
+                    child: Text(
+                      Formatters.pct(app.avgCpuPct),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.right,
+                    ),
                   ),
-                ),
+                  Expanded(
+                    child: Text(
+                      Formatters.bytes(app.avgMemBytes),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.right,
+                    ),
+                  ),
+                ] else ...[
+                  Expanded(
+                    child: Text(
+                      Formatters.pct(app.avgCpuPct),
+                      textAlign: TextAlign.right,
+                    ),
+                  ),
+                  Expanded(
+                    child: Text(
+                      Formatters.bytes(app.avgMemBytes),
+                      textAlign: TextAlign.right,
+                    ),
+                  ),
+                  Expanded(
+                    child: Text(
+                      () {
+                        final bytes = activeTab == MonitorTab.network
+                            ? app.totalNetBytes
+                            : app.totalDiskBytes;
+                        if (momentWindowSecs != null) {
+                          return Formatters.bps(
+                            (bytes / math.max(1, momentWindowSecs!)).round(),
+                          );
+                        }
+                        return Formatters.bytes(bytes);
+                      }(),
+                      textAlign: TextAlign.right,
+                    ),
+                  ),
+                ],
                 Expanded(
                   child: Text(
                     '${app.maxInstanceCount}',
@@ -2286,11 +2999,18 @@ class _TableHeaderRow extends StatelessWidget {
             flex: 4,
             alignRight: false,
           ),
-          _headerCell(context, 'CPU', _AppSortColumn.cpu),
-          _headerCell(context, 'Memory', _AppSortColumn.memory),
-          activeTab == MonitorTab.network
-              ? _headerCell(context, 'Network', _AppSortColumn.network)
-              : _headerCell(context, 'Disk', _AppSortColumn.disk),
+          if (activeTab == MonitorTab.gpu) ...[
+            _headerCell(context, 'GPU', _AppSortColumn.gpu),
+            _headerCell(context, 'VRAM', _AppSortColumn.gpuVram),
+            _headerCell(context, 'CPU', _AppSortColumn.cpu),
+            _headerCell(context, 'Memory', _AppSortColumn.memory),
+          ] else ...[
+            _headerCell(context, 'CPU', _AppSortColumn.cpu),
+            _headerCell(context, 'Memory', _AppSortColumn.memory),
+            activeTab == MonitorTab.network
+                ? _headerCell(context, 'Network', _AppSortColumn.network)
+                : _headerCell(context, 'Disk', _AppSortColumn.disk),
+          ],
           _headerCell(context, fourthLabel, _AppSortColumn.instances),
         ],
       ),

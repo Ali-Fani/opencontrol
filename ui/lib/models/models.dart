@@ -54,7 +54,9 @@ enum SortMetric {
   cpu('cpu', 'CPU'),
   mem('mem', 'Memory'),
   disk('disk', 'Disk'),
-  net('net', 'Network');
+  net('net', 'Network'),
+  gpu('gpu', 'GPU'),
+  gpuVram('gpu_vram', 'GPU VRAM');
 
   const SortMetric(this.wireName, this.displayName);
 
@@ -75,6 +77,9 @@ class SystemSample {
     required this.gpuPct,
     required this.tempCpuC,
     required this.tempGpuC,
+    this.gpuVramUsedBytes,
+    this.gpuVramTotalBytes,
+    this.gpuPowerW,
     required this.processCount,
   });
 
@@ -89,6 +94,9 @@ class SystemSample {
   final double? gpuPct;
   final double? tempCpuC;
   final double? tempGpuC;
+  final int? gpuVramUsedBytes;
+  final int? gpuVramTotalBytes;
+  final double? gpuPowerW;
   final int processCount;
 
   double get memPct =>
@@ -110,6 +118,9 @@ class SystemSample {
       gpuPct: (json['gpu_pct'] as num?)?.toDouble(),
       tempCpuC: (json['temp_cpu_c'] as num?)?.toDouble(),
       tempGpuC: (json['temp_gpu_c'] as num?)?.toDouble(),
+      gpuVramUsedBytes: (json['gpu_vram_used_bytes'] as num?)?.toInt(),
+      gpuVramTotalBytes: (json['gpu_vram_total_bytes'] as num?)?.toInt(),
+      gpuPowerW: (json['gpu_power_w'] as num?)?.toDouble(),
       processCount: (json['process_count'] as num).toInt(),
     );
   }
@@ -126,6 +137,7 @@ class AppMetricSample {
     required this.netRxBps,
     required this.netTxBps,
     required this.gpuPct,
+    this.gpuVramBytes,
     required this.instanceCount,
   });
 
@@ -138,6 +150,7 @@ class AppMetricSample {
   final int netRxBps;
   final int netTxBps;
   final double? gpuPct;
+  final int? gpuVramBytes;
   final int instanceCount;
 
   factory AppMetricSample.fromJson(Map<String, dynamic> json) {
@@ -151,6 +164,7 @@ class AppMetricSample {
       netRxBps: (json['net_rx_bps'] as num).toInt(),
       netTxBps: (json['net_tx_bps'] as num).toInt(),
       gpuPct: (json['gpu_pct'] as num?)?.toDouble(),
+      gpuVramBytes: (json['gpu_vram_bytes'] as num?)?.toInt(),
       instanceCount: (json['instance_count'] as num).toInt(),
     );
   }
@@ -172,6 +186,10 @@ class AppAggregate {
     required this.totalDiskWriteBytes,
     required this.totalNetRxBytes,
     required this.totalNetTxBytes,
+    this.avgGpuPct = 0.0,
+    this.maxGpuPct = 0.0,
+    this.avgGpuVramBytes = 0,
+    this.maxGpuVramBytes = 0,
     required this.maxInstanceCount,
   });
 
@@ -189,6 +207,10 @@ class AppAggregate {
   final int totalDiskWriteBytes;
   final int totalNetRxBytes;
   final int totalNetTxBytes;
+  final double avgGpuPct;
+  final double maxGpuPct;
+  final int avgGpuVramBytes;
+  final int maxGpuVramBytes;
   final int maxInstanceCount;
 
   int get totalDiskBytes => totalDiskReadBytes + totalDiskWriteBytes;
@@ -210,6 +232,10 @@ class AppAggregate {
       totalDiskWriteBytes: (json['total_disk_write_bytes'] as num).toInt(),
       totalNetRxBytes: (json['total_net_rx_bytes'] as num).toInt(),
       totalNetTxBytes: (json['total_net_tx_bytes'] as num).toInt(),
+      avgGpuPct: (json['avg_gpu_pct'] as num? ?? 0).toDouble(),
+      maxGpuPct: (json['max_gpu_pct'] as num? ?? 0).toDouble(),
+      avgGpuVramBytes: (json['avg_gpu_vram_bytes'] as num? ?? 0).toInt(),
+      maxGpuVramBytes: (json['max_gpu_vram_bytes'] as num? ?? 0).toInt(),
       maxInstanceCount: (json['max_instance_count'] as num).toInt(),
     );
   }
@@ -284,6 +310,8 @@ class RunningProcess {
     this.netRxBps = 0,
     this.netTxBps = 0,
     this.gpuPct,
+    this.gpuVramBytes,
+    this.gpuSharedBytes,
     this.isApp = false,
     this.displayName,
     this.sigPending = false,
@@ -305,6 +333,8 @@ class RunningProcess {
   final int netRxBps;
   final int netTxBps;
   final double? gpuPct;
+  final int? gpuVramBytes;
+  final int? gpuSharedBytes;
   final bool isApp;
   final String? displayName;
   final bool sigPending;
@@ -330,6 +360,8 @@ class RunningProcess {
       netRxBps: (json['net_rx_bps'] as num?)?.toInt() ?? 0,
       netTxBps: (json['net_tx_bps'] as num?)?.toInt() ?? 0,
       gpuPct: (json['gpu_pct'] as num?)?.toDouble(),
+      gpuVramBytes: (json['gpu_vram_bytes'] as num?)?.toInt(),
+      gpuSharedBytes: (json['gpu_shared_bytes'] as num?)?.toInt(),
       isApp: json['is_app'] as bool? ?? false,
       displayName: json['display_name'] as String?,
       sigPending: json['sig_pending'] as bool? ?? false,
@@ -604,18 +636,103 @@ class PerDeviceConfig {
   }
 }
 
+class GpuDeviceSample {
+  const GpuDeviceSample({
+    required this.tsMs,
+    required this.gpuId,
+    required this.name,
+    required this.vendor,
+    required this.utilizationPct,
+    this.engine3dPct,
+    this.engineCopyPct,
+    this.engineVideoDecodePct,
+    this.engineVideoEncodePct,
+    this.engineComputePct,
+    this.vramUsedBytes = 0,
+    this.vramTotalBytes = 0,
+    this.sharedMemUsedBytes = 0,
+    this.sharedMemTotalBytes = 0,
+    this.tempC,
+    this.tempHotspotC,
+    this.powerW,
+    this.powerLimitW,
+    this.clockCoreMhz,
+    this.clockMemMhz,
+    this.fanSpeedPct,
+    this.fanRpm,
+  });
+
+  final int tsMs;
+  final String gpuId;
+  final String name;
+  final String vendor;
+  final double utilizationPct;
+  final double? engine3dPct;
+  final double? engineCopyPct;
+  final double? engineVideoDecodePct;
+  final double? engineVideoEncodePct;
+  final double? engineComputePct;
+  final int vramUsedBytes;
+  final int vramTotalBytes;
+  final int sharedMemUsedBytes;
+  final int sharedMemTotalBytes;
+  final double? tempC;
+  final double? tempHotspotC;
+  final double? powerW;
+  final double? powerLimitW;
+  final int? clockCoreMhz;
+  final int? clockMemMhz;
+  final double? fanSpeedPct;
+  final int? fanRpm;
+
+  double get vramPct =>
+      vramTotalBytes > 0 ? (vramUsedBytes / vramTotalBytes) * 100.0 : 0.0;
+
+  factory GpuDeviceSample.fromJson(Map<String, dynamic> json) {
+    return GpuDeviceSample(
+      tsMs: (json['ts_ms'] as num? ?? 0).toInt(),
+      gpuId: json['gpu_id'] as String? ?? '',
+      name: json['name'] as String? ?? '',
+      vendor: json['vendor'] as String? ?? '',
+      utilizationPct: (json['utilization_pct'] as num? ?? 0).toDouble(),
+      engine3dPct: (json['engine_3d_pct'] as num?)?.toDouble(),
+      engineCopyPct: (json['engine_copy_pct'] as num?)?.toDouble(),
+      engineVideoDecodePct:
+          (json['engine_video_decode_pct'] as num?)?.toDouble(),
+      engineVideoEncodePct:
+          (json['engine_video_encode_pct'] as num?)?.toDouble(),
+      engineComputePct: (json['engine_compute_pct'] as num?)?.toDouble(),
+      vramUsedBytes: (json['vram_used_bytes'] as num? ?? 0).toInt(),
+      vramTotalBytes: (json['vram_total_bytes'] as num? ?? 0).toInt(),
+      sharedMemUsedBytes: (json['shared_mem_used_bytes'] as num? ?? 0).toInt(),
+      sharedMemTotalBytes:
+          (json['shared_mem_total_bytes'] as num? ?? 0).toInt(),
+      tempC: (json['temp_c'] as num?)?.toDouble(),
+      tempHotspotC: (json['temp_hotspot_c'] as num?)?.toDouble(),
+      powerW: (json['power_w'] as num?)?.toDouble(),
+      powerLimitW: (json['power_limit_w'] as num?)?.toDouble(),
+      clockCoreMhz: (json['clock_core_mhz'] as num?)?.toInt(),
+      clockMemMhz: (json['clock_mem_mhz'] as num?)?.toInt(),
+      fanSpeedPct: (json['fan_speed_pct'] as num?)?.toDouble(),
+      fanRpm: (json['fan_rpm'] as num?)?.toInt(),
+    );
+  }
+}
+
 class LiveSnapshot {
   const LiveSnapshot({
     required this.system,
     required this.processes,
     this.disks = const [],
     this.interfaces = const [],
+    this.gpus = const [],
   });
 
   final SystemSample system;
   final List<RunningProcess> processes;
   final List<DiskSample> disks;
   final List<NetIfSample> interfaces;
+  final List<GpuDeviceSample> gpus;
 
   factory LiveSnapshot.fromJson(Map<String, dynamic> json) {
     return LiveSnapshot(
@@ -628,6 +745,9 @@ class LiveSnapshot {
           .toList(),
       interfaces: (json['interfaces'] as List<dynamic>? ?? const [])
           .map((e) => NetIfSample.fromJson(e as Map<String, dynamic>))
+          .toList(),
+      gpus: (json['gpus'] as List<dynamic>? ?? const [])
+          .map((e) => GpuDeviceSample.fromJson(e as Map<String, dynamic>))
           .toList(),
     );
   }

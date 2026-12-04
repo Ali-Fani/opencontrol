@@ -302,6 +302,24 @@ class OpenControlApiClient {
         .toList();
   }
 
+  Future<List<GpuDeviceSample>> getGpuHistory({
+    required int fromMs,
+    required int toMs,
+    String? gpuId,
+    int maxPoints = 600,
+  }) async {
+    final query = <String, String>{
+      'from_ms': '$fromMs',
+      'to_ms': '$toMs',
+      'max_points': '$maxPoints',
+      if (gpuId != null && gpuId.isNotEmpty) 'gpu_id': gpuId,
+    };
+    final data = await _getJson('/history/gpus', query) as List<dynamic>;
+    return data
+        .map((e) => GpuDeviceSample.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
   Future<List<AppAggregate>> getTopApps({
     required int fromMs,
     required int toMs,

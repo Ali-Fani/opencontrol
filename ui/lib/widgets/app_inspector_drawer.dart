@@ -188,6 +188,7 @@ class _DetailBodyState extends State<_DetailBody> {
     // Live aggregated stats when running, otherwise last recorded metric
     double cpuPct = 0;
     double? gpuPct;
+    int? gpuVramBytes;
     int memBytes = 0;
     int diskReadBps = 0;
     int diskWriteBps = 0;
@@ -200,10 +201,14 @@ class _DetailBodyState extends State<_DetailBody> {
         if (p.gpuPct != null) {
           gpuPct = (gpuPct ?? 0) + p.gpuPct!;
         }
+        if (p.gpuVramBytes != null) {
+          gpuVramBytes = (gpuVramBytes ?? 0) + p.gpuVramBytes!;
+        }
       }
     } else if (latestMetric != null) {
       cpuPct = latestMetric.cpuPct;
       gpuPct = latestMetric.gpuPct;
+      gpuVramBytes = latestMetric.gpuVramBytes;
       memBytes = latestMetric.memBytes;
       diskReadBps = latestMetric.diskReadBps;
       diskWriteBps = latestMetric.diskWriteBps;
@@ -378,15 +383,17 @@ class _DetailBodyState extends State<_DetailBody> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: _UsageTile(
-                      value: Formatters.bytes(memBytes),
-                      label: 'Mem',
+                      value: gpuVramBytes != null
+                          ? Formatters.bytes(gpuVramBytes)
+                          : '—',
+                      label: 'VRAM',
                     ),
                   ),
                   const SizedBox(width: 8),
                   Expanded(
                     child: _UsageTile(
-                      value: Formatters.bps(diskReadBps + diskWriteBps),
-                      label: 'Disk',
+                      value: Formatters.bytes(memBytes),
+                      label: 'Mem',
                     ),
                   ),
                 ],
@@ -394,6 +401,13 @@ class _DetailBodyState extends State<_DetailBody> {
               const SizedBox(height: 8),
               Row(
                 children: [
+                  Expanded(
+                    child: _UsageTile(
+                      value: Formatters.bps(diskReadBps + diskWriteBps),
+                      label: 'Disk',
+                    ),
+                  ),
+                  const SizedBox(width: 8),
                   Expanded(
                     child: _UsageTile(
                       value: Formatters.bps(diskReadBps),
@@ -795,6 +809,8 @@ class _UsageTile extends StatelessWidget {
           const SizedBox(height: 2),
           Text(
             label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
             style: theme.textTheme.labelSmall?.copyWith(
               color: theme.colorScheme.onSurfaceVariant,
               fontSize: 10.5,

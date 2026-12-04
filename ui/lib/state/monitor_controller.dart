@@ -46,7 +46,7 @@ class MonitorController extends ChangeNotifier {
       if (status == ConnectionStateStatus.connected) {
         refreshHealth();
         onConnectedResync?.call();
-        if (_perDeviceMetricsEnabled) {
+        if (_perDeviceMetricsEnabled || _selectedGpuId != null) {
           _fetchHistoryAndPins();
         }
       }
@@ -79,14 +79,19 @@ class MonitorController extends ChangeNotifier {
   bool get _perDeviceMetricsEnabled => _perDeviceConfig.enabled;
   List<DiskSample> _liveDisks = [];
   List<NetIfSample> _liveInterfaces = [];
+  List<GpuDeviceSample> _liveGpus = [];
   String? _selectedDiskId;
   String? _selectedIfId;
+  String? _selectedGpuId;
   List<DiskSample> _selectedDiskHistory = [];
   List<NetIfSample> _selectedIfHistory = [];
+  List<GpuDeviceSample> _selectedGpuHistory = [];
   final List<String> _knownDiskIds = [];
   final List<String> _knownIfIds = [];
+  final List<String> _knownGpuIds = [];
   final Map<String, String> _diskLabels = {};
   final Map<String, String> _ifLabels = {};
+  final Map<String, String> _gpuLabels = {};
   List<AppAggregate> _historicalApps = [];
   List<TimelinePin> _pins = [];
   List<AppRule> _rules = [];
@@ -108,10 +113,13 @@ class MonitorController extends ChangeNotifier {
   String? _lastError;
   int _diskHistoryGen = 0;
   int _ifHistoryGen = 0;
+  int _gpuHistoryGen = 0;
   bool _loadingDiskHistory = false;
   bool _loadingIfHistory = false;
+  bool _loadingGpuHistory = false;
   String? _diskHistoryError;
   String? _ifHistoryError;
+  String? _gpuHistoryError;
 
   ConnectionStateStatus get connectionStatus => _connectionStatus;
   MonitorTab get activeTab => _activeTab;
@@ -135,16 +143,29 @@ class MonitorController extends ChangeNotifier {
   List<NetIfSample> get liveInterfaces => _liveInterfaces
       .where((n) => !_perDeviceConfig.excludedInterfaces.contains(n.ifId))
       .toList();
+  List<GpuDeviceSample> get liveGpus => List.unmodifiable(_liveGpus);
   String? get selectedDiskId => _selectedDiskId;
   String? get selectedIfId => _selectedIfId;
+  String? get selectedGpuId => _selectedGpuId;
+  GpuDeviceSample? get selectedGpu {
+    if (_selectedGpuId == null) return null;
+    for (final g in _liveGpus) {
+      if (g.gpuId == _selectedGpuId) return g;
+    }
+    return null;
+  }
+
   List<DiskSample> get selectedDiskHistory => _selectedDiskHistory;
   List<NetIfSample> get selectedIfHistory => _selectedIfHistory;
+  List<GpuDeviceSample> get selectedGpuHistory =>
+      List.unmodifiable(_selectedGpuHistory);
   List<String> get knownDiskIds => _knownDiskIds
       .where((id) => !_perDeviceConfig.excludedDisks.contains(id))
       .toList();
   List<String> get knownIfIds => _knownIfIds
       .where((id) => !_perDeviceConfig.excludedInterfaces.contains(id))
       .toList();
+  List<String> get knownGpuIds => List.unmodifiable(_knownGpuIds);
 
   String diskLabelFor(String diskId) {
     final label = _diskLabels[diskId];
@@ -156,7 +177,49 @@ class MonitorController extends ChangeNotifier {
     return (label != null && label.isNotEmpty) ? label : ifId;
   }
 
+  String gpuLabelFor(String gpuId) {
+    final label = _gpuLabels[gpuId];
+    return (label != null && label.isNotEmpty) ? label : gpuId;
+  }
+
   List<SystemSample> get chartSamples {
+    if (_activeTab == MonitorTab.gpu && _selectedGpuId != null) {
+      if (_selectedGpuHistory.isEmpty) return const [];
+      final out = <SystemSample>[];
+      var sysIdx = 0;
+      for (final g in _selectedGpuHistory) {
+        SystemSample? base;
+        if (_samples.isNotEmpty) {
+          while (sysIdx + 1 < _samples.length &&
+              (_samples[sysIdx + 1].tsMs - g.tsMs).abs() <=
+                  (_samples[sysIdx].tsMs - g.tsMs).abs()) {
+            sysIdx++;
+          }
+          base = _samples[sysIdx];
+        }
+        out.add(
+          SystemSample(
+            tsMs: g.tsMs,
+            cpuPct: base?.cpuPct ?? 0.0,
+            memUsedBytes: base?.memUsedBytes ?? 0,
+            memTotalBytes: base?.memTotalBytes ?? 0,
+            diskReadBps: base?.diskReadBps ?? 0,
+            diskWriteBps: base?.diskWriteBps ?? 0,
+            netRxBps: base?.netRxBps ?? 0,
+            netTxBps: base?.netTxBps ?? 0,
+            gpuPct: g.utilizationPct,
+            tempCpuC: base?.tempCpuC,
+            tempGpuC: g.tempC,
+            gpuVramUsedBytes: g.vramUsedBytes,
+            gpuVramTotalBytes: g.vramTotalBytes,
+            gpuPowerW: g.powerW,
+            processCount: base?.processCount ?? 0,
+          ),
+        );
+      }
+      return out;
+    }
+
     if (!_perDeviceMetricsEnabled) return _samples;
 
     if (_activeTab == MonitorTab.disk && _selectedDiskId != null) {
@@ -265,7 +328,12 @@ class MonitorController extends ChangeNotifier {
   String? get lastError => _lastError;
   bool get loadingDiskHistory => _loadingDiskHistory;
   bool get loadingIfHistory => _loadingIfHistory;
+  bool get loadingGpuHistory => _loadingGpuHistory;
+  String? get gpuHistoryError => _gpuHistoryError;
   String? get activeDeviceHistoryError {
+    if (_activeTab == MonitorTab.gpu && _selectedGpuId != null) {
+      return _gpuHistoryError;
+    }
     if (!_perDeviceMetricsEnabled) return null;
     if (_activeTab == MonitorTab.disk && _selectedDiskId != null) {
       return _diskHistoryError;
@@ -277,7 +345,9 @@ class MonitorController extends ChangeNotifier {
   }
 
   Future<void> retrySelectedDeviceHistory() async {
-    if (_activeTab == MonitorTab.disk && _selectedDiskId != null) {
+    if (_activeTab == MonitorTab.gpu && _selectedGpuId != null) {
+      await _fetchSelectedGpuHistory(_selectedGpuId!);
+    } else if (_activeTab == MonitorTab.disk && _selectedDiskId != null) {
       await _fetchSelectedDiskHistory(_selectedDiskId!);
     } else if (_activeTab == MonitorTab.network && _selectedIfId != null) {
       await _fetchSelectedIfHistory(_selectedIfId!);
@@ -601,10 +671,12 @@ class MonitorController extends ChangeNotifier {
 
   void _updateKnownDevices(
     List<DiskSample> disks,
-    List<NetIfSample> interfaces,
-  ) {
+    List<NetIfSample> interfaces, [
+    List<GpuDeviceSample> gpus = const [],
+  ]) {
     _liveDisks = disks;
     _liveInterfaces = interfaces;
+    _liveGpus = gpus;
     for (final d in disks) {
       if (d.diskId.isEmpty) continue;
       if (!_knownDiskIds.contains(d.diskId)) {
@@ -621,6 +693,15 @@ class MonitorController extends ChangeNotifier {
       }
       if (n.label.isNotEmpty) {
         _ifLabels[n.ifId] = n.label;
+      }
+    }
+    for (final g in gpus) {
+      if (g.gpuId.isEmpty) continue;
+      if (!_knownGpuIds.contains(g.gpuId)) {
+        _knownGpuIds.add(g.gpuId);
+      }
+      if (g.name.isNotEmpty) {
+        _gpuLabels[g.gpuId] = g.name;
       }
     }
   }
@@ -680,6 +761,22 @@ class MonitorController extends ChangeNotifier {
     notifyListeners();
     if (ifId != null && _perDeviceMetricsEnabled) {
       await _fetchSelectedIfHistory(ifId);
+    }
+    if (!_isLive) {
+      unawaited(_refreshHistoricalAppsForCurrentWindow());
+    }
+  }
+
+  Future<void> setSelectedGpuId(String? gpuId) async {
+    if (_selectedGpuId == gpuId) return;
+    _gpuHistoryGen++;
+    _selectedGpuId = gpuId;
+    _selectedGpuHistory = [];
+    _gpuHistoryError = null;
+    _loadingGpuHistory = false;
+    notifyListeners();
+    if (gpuId != null) {
+      await _fetchSelectedGpuHistory(gpuId);
     }
     if (!_isLive) {
       unawaited(_refreshHistoricalAppsForCurrentWindow());
@@ -764,11 +861,50 @@ class MonitorController extends ChangeNotifier {
     }
   }
 
+  Future<void> _fetchSelectedGpuHistory(String gpuId) async {
+    final gen = ++_gpuHistoryGen;
+    final fromMs = rangeStartMs;
+    final toMs = rangeEndMs;
+    _loadingGpuHistory = true;
+    _gpuHistoryError = null;
+    notifyListeners();
+    try {
+      final hist = await _api.getGpuHistory(
+        fromMs: fromMs,
+        toMs: toMs,
+        gpuId: gpuId,
+        maxPoints: 1200,
+      );
+      if (gen != _gpuHistoryGen || _selectedGpuId != gpuId) return;
+      final merged = <int, GpuDeviceSample>{
+        for (final s in hist) s.tsMs: s,
+        for (final s in _selectedGpuHistory)
+          if (s.tsMs > toMs && s.tsMs >= fromMs) s.tsMs: s,
+      };
+      var list = merged.values.toList()
+        ..sort((a, b) => a.tsMs.compareTo(b.tsMs));
+      if (list.length > 1500) {
+        list = list.sublist(list.length - 1500);
+      }
+      _selectedGpuHistory = list;
+      _gpuHistoryError = null;
+    } catch (e, st) {
+      if (gen != _gpuHistoryGen || _selectedGpuId != gpuId) return;
+      _gpuHistoryError = e.toString();
+      ErrorReportingService.instance.captureError(e, st);
+    } finally {
+      if (gen == _gpuHistoryGen && _selectedGpuId == gpuId) {
+        _loadingGpuHistory = false;
+        notifyListeners();
+      }
+    }
+  }
+
   Future<void> _fetchLiveFallback() async {
     try {
       final snapshot = await _api.getLiveSnapshot();
       _liveProcesses = snapshot.processes;
-      _updateKnownDevices(snapshot.disks, snapshot.interfaces);
+      _updateKnownDevices(snapshot.disks, snapshot.interfaces, snapshot.gpus);
       if (_isLive && _samples.isEmpty) {
         _samples = [snapshot.system];
       }
@@ -941,6 +1077,9 @@ class MonitorController extends ChangeNotifier {
     if (ifId != null) {
       unawaited(_fetchSelectedIfHistory(ifId));
     }
+    if (_selectedGpuId != null) {
+      unawaited(_fetchSelectedGpuHistory(_selectedGpuId!));
+    }
 
     try {
       final results = await Future.wait([
@@ -1024,10 +1163,11 @@ class MonitorController extends ChangeNotifier {
 
   SortMetric _sortMetricForTab(MonitorTab tab) {
     return switch (tab) {
-      MonitorTab.cpu || MonitorTab.gpu => SortMetric.cpu,
+      MonitorTab.cpu => SortMetric.cpu,
       MonitorTab.memory => SortMetric.mem,
       MonitorTab.disk => SortMetric.disk,
       MonitorTab.network => SortMetric.net,
+      MonitorTab.gpu => SortMetric.gpu,
     };
   }
 
@@ -1035,7 +1175,7 @@ class MonitorController extends ChangeNotifier {
     switch (message) {
       case WsSnapshotMessage(:final snapshot):
         _liveProcesses = snapshot.processes;
-        _updateKnownDevices(snapshot.disks, snapshot.interfaces);
+        _updateKnownDevices(snapshot.disks, snapshot.interfaces, snapshot.gpus);
         if (_isLive) {
           final cutoff =
               snapshot.system.tsMs - activeRangeDuration.inMilliseconds;
@@ -1075,6 +1215,23 @@ class MonitorController extends ChangeNotifier {
                   if (_selectedIfHistory.length > 1500) {
                     _selectedIfHistory = _selectedIfHistory
                         .sublist(_selectedIfHistory.length - 1500);
+                  }
+                }
+                break;
+              }
+            }
+          }
+          if (_selectedGpuId != null) {
+            for (final g in snapshot.gpus) {
+              if (g.gpuId == _selectedGpuId) {
+                if (_selectedGpuHistory.isEmpty ||
+                    g.tsMs > _selectedGpuHistory.last.tsMs) {
+                  _selectedGpuHistory = [..._selectedGpuHistory, g]
+                      .where((s) => s.tsMs >= cutoff)
+                      .toList();
+                  if (_selectedGpuHistory.length > 1500) {
+                    _selectedGpuHistory = _selectedGpuHistory
+                        .sublist(_selectedGpuHistory.length - 1500);
                   }
                 }
                 break;

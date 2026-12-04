@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use opencontrol_common::{BinaryInfo, DiskSample, NetIfSample, SystemSample};
+use opencontrol_common::{BinaryInfo, DiskSample, GpuDeviceSample, NetIfSample, SystemSample};
 use sysinfo::{Networks, ProcessesToUpdate, System};
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -15,6 +15,7 @@ use crate::etw::{EtwCollector, is_process_elevated};
 use crate::gpu::GpuCollector;
 use crate::network::NetworkTopology;
 use crate::signature::{AsyncSignatureCache, BinaryMetadata};
+use crate::thermal::ThermalCollector;
 
 #[derive(Debug, Clone)]
 pub struct CollectedProcess {
@@ -31,6 +32,8 @@ pub struct CollectedProcess {
     pub net_rx_bps: u64,
     pub net_tx_bps: u64,
     pub gpu_pct: Option<f32>,
+    pub gpu_vram_bytes: Option<u64>,
+    pub gpu_shared_bytes: Option<u64>,
     pub is_app: bool,
     pub metadata: BinaryMetadata,
 }
@@ -43,6 +46,7 @@ pub struct CollectorTick {
     pub exited_pids: Vec<(u32, String)>,
     pub disks: Vec<DiskSample>,
     pub interfaces: Vec<NetIfSample>,
+    pub gpus: Vec<GpuDeviceSample>,
     /// `(pid, disk_id, read_bps, write_bps)` from ETW when elevated
     pub app_disks: Vec<(u32, String, u64, u64)>,
     /// `(pid, if_id, rx_bps, tx_bps)` from ETW when elevated
@@ -105,6 +109,7 @@ pub struct SystemCollector {
     sys: System,
     networks: Networks,
     gpu: GpuCollector,
+    thermal: ThermalCollector,
     disk: Option<DiskCollector>,
     net_topology: Option<NetworkTopology>,
     etw: Option<EtwCollector>,
@@ -130,6 +135,7 @@ impl SystemCollector {
             sys,
             networks,
             gpu: GpuCollector::new(),
+            thermal: ThermalCollector::new(),
             disk: None,
             net_topology: None,
             etw: None,
@@ -172,7 +178,8 @@ impl SystemCollector {
         } else {
             self.net_topology = None;
         }
-        let gpu_sample = self.gpu.sample();
+        let gpu_sample = self.gpu.sample(ts_ms);
+        let thermal_sample = self.thermal.sample();
         let app_pids = visible_window_pids();
 
         let num_cpus = self.sys.cpus().len().max(1) as f32;
@@ -319,6 +326,8 @@ impl SystemCollector {
                 net_rx_bps: proc_net_rx,
                 net_tx_bps: proc_net_tx,
                 gpu_pct: gpu_sample.per_pid_gpu_pct.get(&proc_pid).copied(),
+                gpu_vram_bytes: gpu_sample.per_pid_vram_bytes.get(&proc_pid).copied(),
+                gpu_shared_bytes: gpu_sample.per_pid_shared_bytes.get(&proc_pid).copied(),
                 is_app: app_pids.contains(&proc_pid),
                 metadata,
             });
@@ -348,8 +357,11 @@ impl SystemCollector {
             net_rx_bps,
             net_tx_bps,
             gpu_pct: gpu_sample.system_gpu_pct,
-            temp_cpu_c: None,
-            temp_gpu_c: None,
+            temp_cpu_c: thermal_sample.temp_cpu_c,
+            temp_gpu_c: gpu_sample.temp_gpu_c,
+            gpu_vram_used_bytes: gpu_sample.vram_used_bytes,
+            gpu_vram_total_bytes: gpu_sample.vram_total_bytes,
+            gpu_power_w: gpu_sample.power_w,
             process_count,
         };
 
@@ -360,6 +372,7 @@ impl SystemCollector {
             exited_pids,
             disks,
             interfaces,
+            gpus: gpu_sample.gpus,
             app_disks,
             app_nets,
             etw_active,
@@ -439,6 +452,8 @@ mod tests {
             net_rx_bps: 0,
             net_tx_bps: 0,
             gpu_pct: None,
+            gpu_vram_bytes: None,
+            gpu_shared_bytes: None,
             is_app: false,
             metadata: BinaryMetadata::default(),
         };

@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use opencontrol_common::config::{AppConfig, RetentionConfig};
 use opencontrol_common::models::{
-    AppMetricSample, BinaryUpsertOutcome, DiskSample, EventType, NetIfSample, SecurityEvent,
-    Severity, SortMetric, SystemSample,
+    AppMetricSample, BinaryUpsertOutcome, DiskSample, EventType, GpuDeviceSample, NetIfSample,
+    SecurityEvent, Severity, SortMetric, SystemSample,
 };
 use opencontrol_storage::Storage;
 use rusqlite::Connection;
@@ -195,6 +195,9 @@ fn test_system_history_downsampling_and_rollup_fallback() {
                 gpu_pct: Some(12.5),
                 temp_cpu_c: Some(55.0),
                 temp_gpu_c: None,
+                gpu_vram_used_bytes: Some(1_073_741_824),
+                gpu_vram_total_bytes: Some(8_589_934_592),
+                gpu_power_w: Some(45.5),
                 process_count: 150,
             })
             .expect("insert system sample");
@@ -269,6 +272,7 @@ fn test_app_samples_and_top_apps() {
             net_rx_bps: 50,
             net_tx_bps: 50,
             gpu_pct: None,
+            gpu_vram_bytes: None,
             instance_count: 2,
         },
         AppMetricSample {
@@ -281,6 +285,7 @@ fn test_app_samples_and_top_apps() {
             net_rx_bps: 50,
             net_tx_bps: 50,
             gpu_pct: None,
+            gpu_vram_bytes: None,
             instance_count: 3,
         },
         AppMetricSample {
@@ -293,6 +298,7 @@ fn test_app_samples_and_top_apps() {
             net_rx_bps: 50_000,
             net_tx_bps: 25_000,
             gpu_pct: None,
+            gpu_vram_bytes: None,
             instance_count: 1,
         },
     ];
@@ -349,6 +355,7 @@ fn test_events_detail_pins_and_stats() {
             net_rx_bps: 0,
             net_tx_bps: 0,
             gpu_pct: None,
+            gpu_vram_bytes: None,
             instance_count: 1,
         }])
         .unwrap();
@@ -442,6 +449,9 @@ fn test_rollup_and_prune_retention() {
                 gpu_pct: None,
                 temp_cpu_c: None,
                 temp_gpu_c: None,
+                gpu_vram_used_bytes: None,
+                gpu_vram_total_bytes: None,
+                gpu_power_w: None,
                 process_count: 10,
             })
             .unwrap();
@@ -540,7 +550,7 @@ fn test_metrics_db_forward_migration_from_v0_preserves_data_and_wal() {
     let user_version: i64 = conn
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .expect("query user_version");
-    assert_eq!(user_version, 3);
+    assert_eq!(user_version, 5);
 
     let journal_mode: String = conn
         .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
@@ -827,6 +837,9 @@ fn test_query_and_rollup_performance_budget() {
                 gpu_pct: Some(15.0),
                 temp_cpu_c: None,
                 temp_gpu_c: None,
+                gpu_vram_used_bytes: None,
+                gpu_vram_total_bytes: None,
+                gpu_power_w: None,
                 process_count: 100,
             })
             .unwrap();
@@ -842,6 +855,7 @@ fn test_query_and_rollup_performance_budget() {
                 net_rx_bps: 1_000,
                 net_tx_bps: 500,
                 gpu_pct: None,
+                gpu_vram_bytes: None,
                 instance_count: 1,
             });
         }
@@ -925,6 +939,7 @@ fn test_query_and_rollup_performance_budget() {
                 net_rx_bps: 1_000,
                 net_tx_bps: 500,
                 gpu_pct: None,
+                gpu_vram_bytes: None,
                 instance_count: 1,
             });
         }
@@ -1001,6 +1016,9 @@ fn test_heavy_storage_query_and_rollup_stress() {
                 gpu_pct: Some(20.0),
                 temp_cpu_c: None,
                 temp_gpu_c: None,
+                gpu_vram_used_bytes: None,
+                gpu_vram_total_bytes: None,
+                gpu_power_w: None,
                 process_count: 150,
             })
             .unwrap();
@@ -1016,6 +1034,7 @@ fn test_heavy_storage_query_and_rollup_stress() {
                 net_rx_bps: (idx as u64 + 1) * 2_000,
                 net_tx_bps: (idx as u64 + 1) * 1_000,
                 gpu_pct: None,
+                gpu_vram_bytes: None,
                 instance_count: 1,
             });
         }
@@ -1183,6 +1202,7 @@ fn test_heavy_storage_query_and_rollup_stress() {
                 net_rx_bps: 1_000,
                 net_tx_bps: 500,
                 gpu_pct: None,
+                gpu_vram_bytes: None,
                 instance_count: 1,
             });
         }
@@ -1206,4 +1226,725 @@ fn test_heavy_storage_query_and_rollup_stress() {
     assert!(d_disk_apps_1s < Duration::from_millis(100));
     assert!(d_net_apps_1s < Duration::from_millis(100));
     assert!(d_inc_rollup < Duration::from_millis(250));
+}
+
+fn make_gpu_sample(
+    ts_ms: i64,
+    gpu_id: &str,
+    name: &str,
+    vendor: &str,
+    utilization_pct: f32,
+    vram_used_bytes: u64,
+    temp_c: Option<f32>,
+    power_w: Option<f32>,
+) -> GpuDeviceSample {
+    GpuDeviceSample {
+        ts_ms,
+        gpu_id: gpu_id.to_string(),
+        name: name.to_string(),
+        vendor: vendor.to_string(),
+        utilization_pct,
+        engine_3d_pct: Some(utilization_pct * 0.8),
+        engine_copy_pct: Some(2.5),
+        engine_video_decode_pct: Some(1.0),
+        engine_video_encode_pct: Some(0.5),
+        engine_compute_pct: Some(5.0),
+        vram_used_bytes,
+        vram_total_bytes: 24 * 1024 * 1024 * 1024,
+        shared_mem_used_bytes: 256 * 1024 * 1024,
+        shared_mem_total_bytes: 16 * 1024 * 1024 * 1024,
+        temp_c,
+        temp_hotspot_c: temp_c.map(|t| t + 10.0),
+        power_w,
+        power_limit_w: Some(450.0),
+        clock_core_mhz: Some(2520),
+        clock_mem_mhz: Some(10501),
+        fan_speed_pct: Some(40.0),
+        fan_rpm: Some(1400),
+    }
+}
+
+#[test]
+fn test_metrics_db_forward_migration_v3_to_v4_preserves_data_and_wal() {
+    let dir = TempDirGuard::new("migration_v3_to_v4");
+    let metrics_path = dir.path().join("metrics.db");
+
+    // Seed a realistic v3 metrics.db (without v4 gpu_* columns or gpu_metrics_* tables)
+    {
+        let conn = Connection::open(&metrics_path).expect("open v3 metrics.db");
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             CREATE TABLE sys_metrics_1s (
+                 ts_ms INTEGER PRIMARY KEY,
+                 cpu_pct REAL NOT NULL,
+                 mem_used_bytes INTEGER NOT NULL,
+                 mem_total_bytes INTEGER NOT NULL,
+                 disk_read_bps INTEGER NOT NULL,
+                 disk_write_bps INTEGER NOT NULL,
+                 net_rx_bps INTEGER NOT NULL,
+                 net_tx_bps INTEGER NOT NULL,
+                 gpu_pct REAL,
+                 temp_cpu_c REAL,
+                 temp_gpu_c REAL,
+                 process_count INTEGER NOT NULL
+             );
+             CREATE TABLE sys_metrics_10s (
+                 ts_ms INTEGER PRIMARY KEY,
+                 cpu_pct REAL NOT NULL,
+                 mem_used_bytes INTEGER NOT NULL,
+                 mem_total_bytes INTEGER NOT NULL,
+                 disk_read_bps INTEGER NOT NULL,
+                 disk_write_bps INTEGER NOT NULL,
+                 net_rx_bps INTEGER NOT NULL,
+                 net_tx_bps INTEGER NOT NULL,
+                 gpu_pct REAL,
+                 temp_cpu_c REAL,
+                 temp_gpu_c REAL,
+                 process_count INTEGER NOT NULL
+             );
+             CREATE TABLE sys_metrics_1m (
+                 ts_ms INTEGER PRIMARY KEY,
+                 cpu_pct REAL NOT NULL,
+                 mem_used_bytes INTEGER NOT NULL,
+                 mem_total_bytes INTEGER NOT NULL,
+                 disk_read_bps INTEGER NOT NULL,
+                 disk_write_bps INTEGER NOT NULL,
+                 net_rx_bps INTEGER NOT NULL,
+                 net_tx_bps INTEGER NOT NULL,
+                 gpu_pct REAL,
+                 temp_cpu_c REAL,
+                 temp_gpu_c REAL,
+                 process_count INTEGER NOT NULL
+             );
+             CREATE TABLE app_metrics_1s (
+                 ts_ms INTEGER NOT NULL,
+                 binary_id INTEGER NOT NULL,
+                 cpu_pct REAL NOT NULL,
+                 mem_bytes INTEGER NOT NULL,
+                 disk_read_bps INTEGER NOT NULL,
+                 disk_write_bps INTEGER NOT NULL,
+                 net_rx_bps INTEGER NOT NULL,
+                 net_tx_bps INTEGER NOT NULL,
+                 gpu_pct REAL,
+                 instance_count INTEGER NOT NULL,
+                 PRIMARY KEY (ts_ms, binary_id)
+             );
+             CREATE TABLE app_metrics_10s (
+                 ts_ms INTEGER NOT NULL,
+                 binary_id INTEGER NOT NULL,
+                 cpu_pct REAL NOT NULL,
+                 mem_bytes INTEGER NOT NULL,
+                 disk_read_bps INTEGER NOT NULL,
+                 disk_write_bps INTEGER NOT NULL,
+                 net_rx_bps INTEGER NOT NULL,
+                 net_tx_bps INTEGER NOT NULL,
+                 gpu_pct REAL,
+                 instance_count INTEGER NOT NULL,
+                 PRIMARY KEY (ts_ms, binary_id)
+             );
+             CREATE TABLE app_metrics_1m (
+                 ts_ms INTEGER NOT NULL,
+                 binary_id INTEGER NOT NULL,
+                 cpu_pct REAL NOT NULL,
+                 mem_bytes INTEGER NOT NULL,
+                 disk_read_bps INTEGER NOT NULL,
+                 disk_write_bps INTEGER NOT NULL,
+                 net_rx_bps INTEGER NOT NULL,
+                 net_tx_bps INTEGER NOT NULL,
+                 gpu_pct REAL,
+                 instance_count INTEGER NOT NULL,
+                 PRIMARY KEY (ts_ms, binary_id)
+             );
+             INSERT INTO sys_metrics_1s (
+                 ts_ms, cpu_pct, mem_used_bytes, mem_total_bytes,
+                 disk_read_bps, disk_write_bps, net_rx_bps, net_tx_bps,
+                 gpu_pct, temp_cpu_c, temp_gpu_c, process_count
+             ) VALUES (1700000000000, 22.5, 4096, 8192, 100, 200, 300, 400, 15.0, 52.0, 48.0, 77);
+             INSERT INTO app_metrics_1s (
+                 ts_ms, binary_id, cpu_pct, mem_bytes,
+                 disk_read_bps, disk_write_bps, net_rx_bps, net_tx_bps,
+                 gpu_pct, instance_count
+             ) VALUES (1700000000000, 1, 10.0, 2048, 50, 25, 10, 5, 12.5, 2);
+             PRAGMA user_version = 3;",
+        )
+        .expect("seed v3 tables");
+    }
+
+    let storage = Storage::open(&make_config(&dir)).expect("open storage migrating v3 -> v4");
+
+    // Existing sys_metrics_1s row preserved with None for new GPU columns
+    let sys = storage
+        .query_system_history(1_699_999_999_000, 1_700_000_001_000, 10)
+        .expect("query migrated sys history");
+    assert_eq!(sys.len(), 1);
+    assert_eq!(sys[0].process_count, 77);
+    assert_eq!(sys[0].gpu_pct, Some(15.0));
+    assert_eq!(sys[0].gpu_vram_used_bytes, None);
+    assert_eq!(sys[0].gpu_vram_total_bytes, None);
+    assert_eq!(sys[0].gpu_power_w, None);
+
+    // Existing app_metrics_1s row preserved with 0/None for new gpu_vram_bytes column
+    let apps = storage
+        .query_top_apps(1_699_999_999_000, 1_700_000_001_000, SortMetric::Gpu, 10)
+        .expect("query migrated top apps");
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0].binary_id, 1);
+    assert!((apps[0].avg_gpu_pct - 12.5).abs() < 0.01);
+    assert_eq!(apps[0].avg_gpu_vram_bytes, 0);
+
+    // Verify new GPU table accepts writes and reads after migration
+    let gpu_sample = make_gpu_sample(
+        1_700_000_001_000,
+        "gpu:0",
+        "RTX 4090",
+        "NVIDIA",
+        33.0,
+        2_000_000_000,
+        Some(58.0),
+        Some(180.0),
+    );
+    storage
+        .insert_gpu_samples(&[gpu_sample])
+        .expect("insert gpu sample after v4 migration");
+    let gpus = storage
+        .query_gpu_history(1_700_000_000_000, 1_700_000_002_000, None, 10)
+        .expect("query gpu history after migration");
+    assert_eq!(gpus.len(), 1);
+    assert_eq!(gpus[0].gpu_id, "gpu:0");
+
+    let conn = Connection::open(&metrics_path).expect("reopen metrics.db");
+    let user_version: i64 = conn
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .expect("query user_version");
+    assert_eq!(user_version, 5);
+
+    let journal_mode: String = conn
+        .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+        .expect("query journal_mode");
+    assert_eq!(journal_mode.to_lowercase(), "wal");
+
+    let locking_mode: String = conn
+        .query_row("PRAGMA locking_mode;", [], |r| r.get(0))
+        .expect("query locking_mode");
+    assert_ne!(locking_mode.to_lowercase(), "exclusive");
+
+    for table in ["gpu_metrics_1s", "gpu_metrics_10s", "gpu_metrics_1m"] {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                [table],
+                |r| r.get(0),
+            )
+            .expect("check gpu table");
+        assert_eq!(count, 1, "{table} should exist");
+    }
+}
+
+#[test]
+fn test_gpu_samples_insert_and_query_history_all_and_filtered() {
+    let dir = TempDirGuard::new("gpu_history");
+    let storage = Storage::open(&make_config(&dir)).expect("open storage");
+
+    let base_ts = 1_700_000_000_000_i64;
+    let mut batch = Vec::new();
+    for i in 0..20_i64 {
+        let ts = base_ts + i * 1_000;
+        batch.push(make_gpu_sample(
+            ts,
+            "gpu:0",
+            "NVIDIA GeForce RTX 4090",
+            "NVIDIA",
+            40.0 + i as f32,
+            4_000_000_000 + (i as u64) * 100_000_000,
+            Some(62.5),
+            Some(220.5),
+        ));
+        let mut igpu = make_gpu_sample(
+            ts,
+            "gpu:1",
+            "AMD Radeon Graphics",
+            "AMD",
+            10.0 + i as f32 * 0.5,
+            512_000_000,
+            None,
+            None,
+        );
+        igpu.engine_compute_pct = None;
+        igpu.clock_core_mhz = None;
+        igpu.clock_mem_mhz = None;
+        igpu.fan_speed_pct = None;
+        igpu.fan_rpm = None;
+        igpu.power_limit_w = None;
+        batch.push(igpu);
+    }
+
+    storage.insert_gpu_samples(&batch).expect("insert gpu batch");
+
+    // Unfiltered query returns both GPUs ordered by (ts_ms, gpu_id)
+    let all = storage
+        .query_gpu_history(base_ts, base_ts + 19_000, None, 0)
+        .expect("query all gpus");
+    assert_eq!(all.len(), 40);
+    assert_eq!(all[0].gpu_id, "gpu:0");
+    assert_eq!(all[1].gpu_id, "gpu:1");
+    assert_eq!(all[0].name, "NVIDIA GeForce RTX 4090");
+    assert_eq!(all[0].vendor, "NVIDIA");
+    assert_eq!(all[0].vram_total_bytes, 24 * 1024 * 1024 * 1024);
+    assert_eq!(all[0].shared_mem_used_bytes, 256 * 1024 * 1024);
+    assert_eq!(all[0].clock_core_mhz, Some(2520));
+    assert_eq!(all[0].fan_rpm, Some(1400));
+    assert_eq!(all[1].temp_c, None);
+    assert_eq!(all[1].fan_rpm, None);
+
+    // Filtered query with downsampling
+    let filtered = storage
+        .query_gpu_history(base_ts, base_ts + 19_000, Some("gpu:0"), 5)
+        .expect("query filtered gpu");
+    assert_eq!(filtered.len(), 5);
+    assert!(filtered.iter().all(|s| s.gpu_id == "gpu:0"));
+    assert_eq!(filtered.first().unwrap().ts_ms, base_ts);
+    assert_eq!(filtered.last().unwrap().ts_ms, base_ts + 19_000);
+}
+
+#[test]
+fn test_gpu_metrics_rollups_and_pruning() {
+    let dir = TempDirGuard::new("gpu_rollup_prune");
+    let storage = Storage::open(&make_config(&dir)).expect("open storage");
+
+    // Align base_ts to a 1-minute boundary so 30s falls cleanly into 3x10s buckets and 1x1m bucket
+    let base_ts = 1_700_000_040_000_i64;
+    assert_eq!(base_ts % 60_000, 0);
+
+    let mut gpu_samples = Vec::new();
+    for i in 0..30_i64 {
+        let ts = base_ts + i * 1_000;
+        let util = if i < 10 {
+            20.0
+        } else if i < 20 {
+            40.0
+        } else {
+            60.0
+        };
+        gpu_samples.push(make_gpu_sample(
+            ts,
+            "gpu:0",
+            "RTX 4090",
+            "NVIDIA",
+            util,
+            1_000_000_000 + (i as u64) * 10_000_000,
+            Some(60.0),
+            Some(200.0),
+        ));
+        gpu_samples.push(make_gpu_sample(
+            ts,
+            "gpu:1",
+            "Radeon",
+            "AMD",
+            10.0,
+            500_000_000,
+            Some(45.0),
+            Some(50.0),
+        ));
+
+        storage
+            .insert_system_sample(&SystemSample {
+                ts_ms: ts,
+                cpu_pct: 25.0,
+                mem_used_bytes: 4_000_000_000,
+                mem_total_bytes: 16_000_000_000,
+                disk_read_bps: 0,
+                disk_write_bps: 0,
+                net_rx_bps: 0,
+                net_tx_bps: 0,
+                gpu_pct: Some(util),
+                temp_cpu_c: Some(50.0),
+                temp_gpu_c: Some(60.0),
+                gpu_vram_used_bytes: Some(1_500_000_000),
+                gpu_vram_total_bytes: Some(24_000_000_000),
+                gpu_power_w: Some(250.0),
+                process_count: 100,
+            })
+            .unwrap();
+    }
+    storage
+        .insert_gpu_samples(&gpu_samples)
+        .expect("insert gpu samples");
+
+    let now_ms = base_ts + 3_600_000;
+    let retention = RetentionConfig {
+        raw_1s_hours: 0,
+        rollup_10s_days: 7,
+        rollup_1m_days: 30,
+        rollup_5m_days: 365,
+    };
+    storage
+        .run_rollup_and_prune(now_ms, &retention)
+        .expect("rollup and prune");
+
+    // 1s rows pruned, 10s has 3 buckets per GPU, 1m has 1 bucket per GPU
+    let metrics_path = dir.path().join("metrics.db");
+    let conn = Connection::open(&metrics_path).expect("open metrics.db");
+    let count_1s: i64 = conn
+        .query_row("SELECT COUNT(*) FROM gpu_metrics_1s", [], |r| r.get(0))
+        .unwrap();
+    let count_10s: i64 = conn
+        .query_row("SELECT COUNT(*) FROM gpu_metrics_10s", [], |r| r.get(0))
+        .unwrap();
+    let count_1m: i64 = conn
+        .query_row("SELECT COUNT(*) FROM gpu_metrics_1m", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count_1s, 0, "gpu_metrics_1s should be pruned");
+    assert_eq!(count_10s, 6, "3 buckets x 2 GPUs in 10s rollup");
+    assert_eq!(count_1m, 2, "1 bucket x 2 GPUs in 1m rollup");
+
+    // Verify 10s query for gpu:0 has bucket averages (20.0, 40.0, 60.0)
+    let rolled_10s = storage
+        .query_gpu_history(base_ts, base_ts + 7_200_000, Some("gpu:0"), 0)
+        .expect("query 10s gpu rollup");
+    assert_eq!(rolled_10s.len(), 3);
+    assert!((rolled_10s[0].utilization_pct - 20.0).abs() < 0.01);
+    assert!((rolled_10s[1].utilization_pct - 40.0).abs() < 0.01);
+    assert!((rolled_10s[2].utilization_pct - 60.0).abs() < 0.01);
+    assert_eq!(rolled_10s[0].vram_total_bytes, 24 * 1024 * 1024 * 1024);
+
+    // Verify > 24h query uses 1m rollup (average of 20, 40, 60 = 40.0)
+    let rolled_1m = storage
+        .query_gpu_history(base_ts, base_ts + 2 * 86_400_000, Some("gpu:0"), 0)
+        .expect("query 1m gpu rollup");
+    assert_eq!(rolled_1m.len(), 1);
+    assert!((rolled_1m[0].utilization_pct - 40.0).abs() < 0.01);
+
+    // Verify system 10s rollup retained new GPU columns
+    let sys_10s = storage
+        .query_system_history(base_ts, base_ts + 7_200_000, 0)
+        .expect("query 10s sys rollup");
+    assert_eq!(sys_10s.len(), 3);
+    assert_eq!(sys_10s[0].gpu_vram_used_bytes, Some(1_500_000_000));
+    assert_eq!(sys_10s[0].gpu_vram_total_bytes, Some(24_000_000_000));
+    assert_eq!(sys_10s[0].gpu_power_w, Some(250.0));
+
+    // Prune 10s and 1m too by advancing now_ms far into the future
+    storage
+        .run_rollup_and_prune(base_ts + 40 * 86_400_000, &retention)
+        .expect("prune 10s and 1m");
+    let count_10s_after: i64 = conn
+        .query_row("SELECT COUNT(*) FROM gpu_metrics_10s", [], |r| r.get(0))
+        .unwrap();
+    let count_1m_after: i64 = conn
+        .query_row("SELECT COUNT(*) FROM gpu_metrics_1m", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count_10s_after, 0);
+    assert_eq!(count_1m_after, 0);
+}
+
+#[test]
+fn test_top_apps_sort_by_gpu_and_gpu_vram() {
+    let dir = TempDirGuard::new("top_apps_gpu");
+    let storage = Storage::open(&make_config(&dir)).expect("open storage");
+
+    let (bin_compute, _) = storage
+        .upsert_binary(
+            r"C:\Apps\shader_heavy.exe",
+            "shader_heavy.exe",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            10_000,
+        )
+        .unwrap();
+    let (bin_vram, _) = storage
+        .upsert_binary(
+            r"C:\Apps\llm_runner.exe",
+            "llm_runner.exe",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            10_000,
+        )
+        .unwrap();
+    let (bin_none, _) = storage
+        .upsert_binary(
+            r"C:\Apps\idle.exe",
+            "idle.exe",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            10_000,
+        )
+        .unwrap();
+
+    storage
+        .insert_app_samples(&[
+            AppMetricSample {
+                ts_ms: 10_000,
+                binary_id: bin_compute,
+                cpu_pct: 15.0,
+                mem_bytes: 200_000_000,
+                disk_read_bps: 0,
+                disk_write_bps: 0,
+                net_rx_bps: 0,
+                net_tx_bps: 0,
+                gpu_pct: Some(70.0),
+                gpu_vram_bytes: Some(1_000_000_000),
+                instance_count: 1,
+            },
+            AppMetricSample {
+                ts_ms: 11_000,
+                binary_id: bin_compute,
+                cpu_pct: 15.0,
+                mem_bytes: 200_000_000,
+                disk_read_bps: 0,
+                disk_write_bps: 0,
+                net_rx_bps: 0,
+                net_tx_bps: 0,
+                gpu_pct: Some(90.0),
+                gpu_vram_bytes: Some(2_000_000_000),
+                instance_count: 1,
+            },
+            AppMetricSample {
+                ts_ms: 10_000,
+                binary_id: bin_vram,
+                cpu_pct: 5.0,
+                mem_bytes: 500_000_000,
+                disk_read_bps: 0,
+                disk_write_bps: 0,
+                net_rx_bps: 0,
+                net_tx_bps: 0,
+                gpu_pct: Some(20.0),
+                gpu_vram_bytes: Some(12_000_000_000),
+                instance_count: 1,
+            },
+            AppMetricSample {
+                ts_ms: 10_000,
+                binary_id: bin_none,
+                cpu_pct: 1.0,
+                mem_bytes: 50_000_000,
+                disk_read_bps: 0,
+                disk_write_bps: 0,
+                net_rx_bps: 0,
+                net_tx_bps: 0,
+                gpu_pct: None,
+                gpu_vram_bytes: None,
+                instance_count: 1,
+            },
+        ])
+        .unwrap();
+
+    let by_gpu = storage
+        .query_top_apps(10_000, 12_000, SortMetric::Gpu, 10)
+        .expect("sort by gpu");
+    assert_eq!(by_gpu.len(), 3);
+    assert_eq!(by_gpu[0].binary_id, bin_compute);
+    assert!((by_gpu[0].avg_gpu_pct - 80.0).abs() < 0.01);
+    assert!((by_gpu[0].max_gpu_pct - 90.0).abs() < 0.01);
+    assert_eq!(by_gpu[0].avg_gpu_vram_bytes, 1_500_000_000);
+    assert_eq!(by_gpu[0].max_gpu_vram_bytes, 2_000_000_000);
+    assert_eq!(by_gpu[1].binary_id, bin_vram);
+    assert_eq!(by_gpu[2].binary_id, bin_none);
+    assert_eq!(by_gpu[2].avg_gpu_pct, 0.0);
+    assert_eq!(by_gpu[2].avg_gpu_vram_bytes, 0);
+
+    let by_vram = storage
+        .query_top_apps(10_000, 12_000, SortMetric::GpuVram, 10)
+        .expect("sort by gpu vram");
+    assert_eq!(by_vram.len(), 3);
+    assert_eq!(by_vram[0].binary_id, bin_vram);
+    assert_eq!(by_vram[0].avg_gpu_vram_bytes, 12_000_000_000);
+    assert_eq!(by_vram[1].binary_id, bin_compute);
+    assert_eq!(by_vram[2].binary_id, bin_none);
+}
+
+
+#[test]
+fn test_stats_cache_tracks_inserts_and_prunes() {
+    let dir = TempDirGuard::new("stats_cache");
+    let storage = Storage::open(&make_config(&dir)).expect("open storage");
+
+    assert_eq!(storage.get_stats().expect("initial stats"), (0, 0, 0, 0));
+
+    let (bin_id, _) = storage
+        .upsert_binary(
+            r"C:\Tools\app.exe",
+            "app.exe",
+            Some("hash1"),
+            Some(1024),
+            None,
+            None,
+            None,
+            None,
+            true,
+            1_000,
+        )
+        .expect("upsert binary");
+
+    storage
+        .insert_event(&SecurityEvent {
+            id: 0,
+            ts_ms: 1_000,
+            event_type: EventType::BinaryFirstSeen,
+            binary_id: Some(bin_id),
+            pid: Some(42),
+            parent_pid: None,
+            severity: Severity::Info,
+            summary: "new binary".to_string(),
+            details_json: "{}".to_string(),
+        })
+        .expect("insert event");
+
+    let sys = SystemSample {
+        ts_ms: 1_000,
+        cpu_pct: 10.0,
+        mem_used_bytes: 1_000_000,
+        mem_total_bytes: 8_000_000,
+        disk_read_bps: 100,
+        disk_write_bps: 200,
+        net_rx_bps: 300,
+        net_tx_bps: 400,
+        gpu_pct: None,
+        gpu_vram_used_bytes: None,
+        gpu_vram_total_bytes: None,
+        gpu_power_w: None,
+        temp_cpu_c: None,
+        temp_gpu_c: None,
+        process_count: 10,
+    };
+    let app = AppMetricSample {
+        ts_ms: 1_000,
+        binary_id: bin_id,
+        cpu_pct: 5.0,
+        mem_bytes: 500_000,
+        disk_read_bps: 10,
+        disk_write_bps: 20,
+        net_rx_bps: 30,
+        net_tx_bps: 40,
+        gpu_pct: None,
+        gpu_vram_bytes: None,
+        instance_count: 1,
+    };
+    storage
+        .insert_tick_metrics(&sys, &[app], &[], &[], &[], &[])
+        .expect("insert_tick_metrics");
+
+    assert_eq!(storage.get_stats().expect("after inserts"), (1, 1, 1, 1));
+
+    // Reopening storage seeds StatsCache from SQLite counts
+    drop(storage);
+    let reopened = Storage::open(&make_config(&dir)).expect("reopen storage");
+    assert_eq!(reopened.get_stats().expect("reopened stats"), (1, 1, 1, 1));
+
+    // Pruning old rows decrements the cached counts
+    let retention = RetentionConfig {
+        raw_1s_hours: 1,
+        rollup_10s_days: 1,
+        rollup_1m_days: 1,
+        rollup_5m_days: 1,
+    };
+    let future_now = 1_000 + 2 * 86_400_000;
+    reopened
+        .run_rollup_and_prune(future_now, &retention)
+        .expect("prune");
+    assert_eq!(reopened.get_stats().expect("after prune"), (0, 0, 1, 0));
+}
+
+#[test]
+fn test_touch_binaries_batch_updates_last_seen() {
+    let dir = TempDirGuard::new("touch_batch");
+    let storage = Storage::open(&make_config(&dir)).expect("open storage");
+
+    let (bin_id, _) = storage
+        .upsert_binary(
+            r"C:\Tools\svc.exe",
+            "svc.exe",
+            Some("h1"),
+            Some(2048),
+            None,
+            None,
+            None,
+            Some("Acme Corp"),
+            true,
+            1_000,
+        )
+        .expect("upsert");
+
+    storage
+        .touch_binaries_batch(&[(bin_id, Some("Acme Corp".to_string()), 5_000)])
+        .expect("touch batch");
+
+    let detail = storage
+        .get_binary_detail(bin_id)
+        .expect("detail")
+        .expect("exists");
+    assert_eq!(detail.binary.last_seen_ms, 5_000);
+
+    let meta_conn = Connection::open(dir.path().join("metadata.db")).expect("open metadata");
+    let pub_last_seen: i64 = meta_conn
+        .query_row(
+            "SELECT last_seen_ms FROM publishers WHERE signer_cn = 'Acme Corp'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("publisher row");
+    assert_eq!(pub_last_seen, 5_000);
+}
+
+#[test]
+fn test_migration_v5_drops_redundant_ts_indexes() {
+    let dir = TempDirGuard::new("mig_v5");
+    let metrics_path = dir.path().join("metrics.db");
+
+    {
+        let conn = Connection::open(&metrics_path).expect("create v3 metrics db");
+        conn.execute_batch(
+            "CREATE TABLE sys_metrics_1s (ts_ms INTEGER PRIMARY KEY);
+             CREATE INDEX idx_sys_metrics_1s_ts ON sys_metrics_1s(ts_ms);
+             CREATE TABLE app_metrics_1s (ts_ms INTEGER NOT NULL, binary_id INTEGER NOT NULL, PRIMARY KEY (ts_ms, binary_id));
+             CREATE INDEX idx_app_metrics_1s_ts ON app_metrics_1s(ts_ms);
+             CREATE INDEX idx_app_metrics_1s_bin_ts ON app_metrics_1s(binary_id, ts_ms);
+             CREATE TABLE sys_metrics_10s (ts_ms INTEGER PRIMARY KEY);
+             CREATE TABLE sys_metrics_1m (ts_ms INTEGER PRIMARY KEY);
+             CREATE TABLE app_metrics_10s (ts_ms INTEGER NOT NULL, binary_id INTEGER NOT NULL, PRIMARY KEY (ts_ms, binary_id));
+             CREATE TABLE app_metrics_1m (ts_ms INTEGER NOT NULL, binary_id INTEGER NOT NULL, PRIMARY KEY (ts_ms, binary_id));
+             PRAGMA user_version = 3;",
+        )
+        .expect("seed v3");
+    }
+
+    let _storage = Storage::open(&make_config(&dir)).expect("migrate to v5");
+
+    let conn = Connection::open(&metrics_path).expect("reopen metrics");
+    let ver: i64 = conn
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .expect("user_version");
+    assert_eq!(ver, 5);
+
+    let redundant_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_sys_metrics_1s_ts', 'idx_app_metrics_1s_ts', 'idx_gpu_metrics_1s_ts')",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count redundant");
+    assert_eq!(redundant_count, 0);
+
+    let secondary_exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name = 'idx_app_metrics_1s_bin_ts'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("secondary index");
+    assert_eq!(secondary_exists, 1);
 }

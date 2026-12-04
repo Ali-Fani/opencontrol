@@ -1,6 +1,7 @@
 pub mod disk;
 pub mod etw;
 pub mod gpu;
+pub mod gpu_backends;
 pub mod icon;
 pub mod network;
 pub mod signature;
@@ -11,6 +12,7 @@ pub mod watchers;
 pub use disk::DiskCollector;
 pub use etw::{EtwCollector, EtwTick, is_process_elevated};
 pub use gpu::{GpuCollector, GpuSample};
+pub use gpu_backends::{GpuSensorBackend, VendorGpuTelemetry};
 pub use icon::{IconCache, extract_exe_icon_png};
 pub use network::{NetworkTopology, NicMeta};
 pub use signature::{

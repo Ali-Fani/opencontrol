@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -121,6 +123,119 @@ void main() {
           settingsController: settingsCtrl,
         ),
       );
+    }
+  });
+
+  testWidgets('MonitorScreen GPU tab renders without overflow across themes and sizes',
+      (tester) async {
+    final mockHttp = MockClient((request) async {
+      if (request.url.path.endsWith('/live')) {
+        return http.Response(
+          jsonEncode({
+            'system': {
+              'ts_ms': 1700000020000,
+              'cpu_pct': 18.0,
+              'mem_used_bytes': 8 * 1024 * 1024 * 1024,
+              'mem_total_bytes': 16 * 1024 * 1024 * 1024,
+              'disk_read_bps': 0,
+              'disk_write_bps': 0,
+              'net_rx_bps': 0,
+              'net_tx_bps': 0,
+              'gpu_pct': 62.0,
+              'temp_gpu_c': 82.0,
+              'gpu_vram_used_bytes': 3200000000,
+              'gpu_vram_total_bytes': 12000000000,
+              'gpu_power_w': 190.0,
+              'process_count': 1,
+            },
+            'processes': [
+              {
+                'pid': 101,
+                'binary_id': 11,
+                'name': 'blender.exe',
+                'path': r'C:\Program Files\Blender\blender.exe',
+                'start_time_ms': 1000,
+                'cpu_pct': 12.0,
+                'mem_bytes': 512 * 1024 * 1024,
+                'disk_read_bps': 0,
+                'disk_write_bps': 0,
+                'gpu_pct': 55.0,
+                'gpu_vram_bytes': 2 * 1024 * 1024 * 1024,
+                'is_app': true,
+                'is_signed': true,
+              },
+            ],
+            'gpus': [
+              {
+                'ts_ms': 1700000020000,
+                'gpu_id': 'gpu:0',
+                'name': 'NVIDIA GeForce RTX 4070',
+                'vendor': 'nvidia',
+                'utilization_pct': 62.0,
+                'engine_3d_pct': 58.0,
+                'engine_video_decode_pct': 12.0,
+                'vram_used_bytes': 3200000000,
+                'vram_total_bytes': 12000000000,
+                'shared_mem_used_bytes': 268435456,
+                'shared_mem_total_bytes': 8589934592,
+                'temp_c': 82.0,
+                'temp_hotspot_c': 91.0,
+                'power_w': 190.0,
+                'power_limit_w': 220.0,
+                'clock_core_mhz': 2505,
+                'clock_mem_mhz': 10501,
+                'fan_speed_pct': 65.0,
+                'fan_rpm': 1850,
+              },
+            ],
+          }),
+          200,
+        );
+      }
+      if (request.url.path.endsWith('/events') ||
+          request.url.path.endsWith('/binaries') ||
+          request.url.path.endsWith('/history/system') ||
+          request.url.path.endsWith('/history/apps') ||
+          request.url.path.endsWith('/pins') ||
+          request.url.path.endsWith('/rules')) {
+        return http.Response('[]', 200);
+      }
+      return http.Response('{}', 200);
+    });
+
+    final api = OpenControlApiClient(httpClient: mockHttp);
+    final monitorCtrl = MonitorController(api);
+    final themeCtrl = ThemeController();
+
+    addTearDown(() {
+      monitorCtrl.dispose();
+      themeCtrl.dispose();
+      api.dispose();
+    });
+
+    await monitorCtrl.initialize();
+    monitorCtrl.setActiveTab(MonitorTab.gpu);
+
+    final gpuTestSizes = [
+      ...testSizes,
+      const Size(1200, 690),
+      const Size(1200, 740),
+    ];
+
+    for (final preset in [
+      AppThemePreset.midnightIndigo,
+      AppThemePreset.daylightClean,
+    ]) {
+      themeCtrl.setThemePreset(preset);
+      final theme = themeCtrl.buildActiveTheme();
+      for (final size in gpuTestSizes) {
+        await _pumpAndVerifyNoOverflow(
+          tester,
+          size: size,
+          theme: theme,
+          child: MonitorScreen(controller: monitorCtrl),
+        );
+      }
     }
   });
 }

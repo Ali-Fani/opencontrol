@@ -677,7 +677,10 @@ class _HoverTooltip extends StatelessWidget {
   String _formatAppValue(AppAggregate app) {
     final secs = math.max(1, hoverWindowSecs);
     return switch (activeTab) {
-      MonitorTab.cpu || MonitorTab.gpu => Formatters.pct(app.avgCpuPct),
+      MonitorTab.cpu => Formatters.pct(app.avgCpuPct),
+      MonitorTab.gpu => app.avgGpuVramBytes > 0
+          ? '${Formatters.pct(app.avgGpuPct)} · ${Formatters.bytes(app.avgGpuVramBytes)}'
+          : Formatters.pct(app.avgGpuPct),
       MonitorTab.memory => Formatters.bytes(app.avgMemBytes),
       MonitorTab.disk => Formatters.bps((app.totalDiskBytes / secs).round()),
       MonitorTab.network => Formatters.bps((app.totalNetBytes / secs).round()),
@@ -697,7 +700,13 @@ class _HoverTooltip extends StatelessWidget {
     final sortedApps = List<AppAggregate>.from(apps)
       ..sort((a, b) {
         final cmp = switch (activeTab) {
-          MonitorTab.cpu || MonitorTab.gpu => b.avgCpuPct.compareTo(a.avgCpuPct),
+          MonitorTab.cpu => b.avgCpuPct.compareTo(a.avgCpuPct),
+          MonitorTab.gpu => () {
+              final c = b.avgGpuPct.compareTo(a.avgGpuPct);
+              return c != 0
+                  ? c
+                  : b.avgGpuVramBytes.compareTo(a.avgGpuVramBytes);
+            }(),
           MonitorTab.memory => b.avgMemBytes.compareTo(a.avgMemBytes),
           MonitorTab.disk => b.totalDiskBytes.compareTo(a.totalDiskBytes),
           MonitorTab.network => b.totalNetBytes.compareTo(a.totalNetBytes),
@@ -758,6 +767,35 @@ class _HoverTooltip extends StatelessWidget {
                 ],
               ),
               const SizedBox(height: 8),
+              if (activeTab == MonitorTab.gpu &&
+                  (sample.tempGpuC != null ||
+                      sample.gpuVramUsedBytes != null ||
+                      sample.gpuPowerW != null)) ...[
+                if (sample.tempGpuC != null)
+                  _TooltipMetricRow(
+                    label: 'GPU Temp',
+                    value: '${sample.tempGpuC!.round()}°C',
+                  ),
+                if (sample.gpuVramUsedBytes != null)
+                  _TooltipMetricRow(
+                    label: 'VRAM',
+                    value: (sample.gpuVramTotalBytes != null &&
+                            sample.gpuVramTotalBytes! > 0)
+                        ? '${Formatters.bytes(sample.gpuVramUsedBytes!)} / ${Formatters.bytes(sample.gpuVramTotalBytes!)}'
+                        : Formatters.bytes(sample.gpuVramUsedBytes!),
+                  ),
+                if (sample.gpuPowerW != null)
+                  _TooltipMetricRow(
+                    label: 'Power',
+                    value: '${sample.gpuPowerW!.toStringAsFixed(0)} W',
+                  ),
+                const SizedBox(height: 6),
+                Divider(
+                  height: 1,
+                  color: theme.colorScheme.onSurface.withValues(alpha: 0.08),
+                ),
+                const SizedBox(height: 5),
+              ],
               if (activeTab == MonitorTab.disk ||
                   activeTab == MonitorTab.network) ...[
                 _TooltipMetricRow(

@@ -14,6 +14,12 @@ pub struct SystemSample {
     pub gpu_pct: Option<f32>,
     pub temp_cpu_c: Option<f32>,
     pub temp_gpu_c: Option<f32>,
+    #[serde(default)]
+    pub gpu_vram_used_bytes: Option<u64>,
+    #[serde(default)]
+    pub gpu_vram_total_bytes: Option<u64>,
+    #[serde(default)]
+    pub gpu_power_w: Option<f32>,
     pub process_count: u32,
 }
 
@@ -28,6 +34,8 @@ pub struct AppMetricSample {
     pub net_rx_bps: u64,
     pub net_tx_bps: u64,
     pub gpu_pct: Option<f32>,
+    #[serde(default)]
+    pub gpu_vram_bytes: Option<u64>,
     pub instance_count: u32,
 }
 
@@ -47,6 +55,14 @@ pub struct AppAggregate {
     pub total_disk_write_bytes: u64,
     pub total_net_rx_bytes: u64,
     pub total_net_tx_bytes: u64,
+    #[serde(default)]
+    pub avg_gpu_pct: f32,
+    #[serde(default)]
+    pub max_gpu_pct: f32,
+    #[serde(default)]
+    pub avg_gpu_vram_bytes: u64,
+    #[serde(default)]
+    pub max_gpu_vram_bytes: u64,
     pub max_instance_count: u32,
 }
 
@@ -93,6 +109,10 @@ pub struct RunningProcess {
     pub net_tx_bps: u64,
     #[serde(default)]
     pub gpu_pct: Option<f32>,
+    #[serde(default)]
+    pub gpu_vram_bytes: Option<u64>,
+    #[serde(default)]
+    pub gpu_shared_bytes: Option<u64>,
     #[serde(default)]
     pub is_app: bool,
     #[serde(default)]
@@ -236,6 +256,8 @@ pub enum SortMetric {
     Mem,
     Disk,
     Net,
+    Gpu,
+    GpuVram,
 }
 
 impl SortMetric {
@@ -244,6 +266,8 @@ impl SortMetric {
             "mem" | "memory" => Self::Mem,
             "disk" => Self::Disk,
             "net" | "network" => Self::Net,
+            "gpu" => Self::Gpu,
+            "gpu_vram" | "vram" => Self::GpuVram,
             _ => Self::Cpu,
         }
     }
@@ -333,6 +357,47 @@ pub struct PerDeviceConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuDeviceSample {
+    pub ts_ms: i64,
+    pub gpu_id: String,
+    pub name: String,
+    pub vendor: String,
+    pub utilization_pct: f32,
+    #[serde(default)]
+    pub engine_3d_pct: Option<f32>,
+    #[serde(default)]
+    pub engine_copy_pct: Option<f32>,
+    #[serde(default)]
+    pub engine_video_decode_pct: Option<f32>,
+    #[serde(default)]
+    pub engine_video_encode_pct: Option<f32>,
+    #[serde(default)]
+    pub engine_compute_pct: Option<f32>,
+    pub vram_used_bytes: u64,
+    pub vram_total_bytes: u64,
+    #[serde(default)]
+    pub shared_mem_used_bytes: u64,
+    #[serde(default)]
+    pub shared_mem_total_bytes: u64,
+    #[serde(default)]
+    pub temp_c: Option<f32>,
+    #[serde(default)]
+    pub temp_hotspot_c: Option<f32>,
+    #[serde(default)]
+    pub power_w: Option<f32>,
+    #[serde(default)]
+    pub power_limit_w: Option<f32>,
+    #[serde(default)]
+    pub clock_core_mhz: Option<u32>,
+    #[serde(default)]
+    pub clock_mem_mhz: Option<u32>,
+    #[serde(default)]
+    pub fan_speed_pct: Option<f32>,
+    #[serde(default)]
+    pub fan_rpm: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveSnapshot {
     pub system: SystemSample,
     pub processes: Vec<RunningProcess>,
@@ -340,6 +405,8 @@ pub struct LiveSnapshot {
     pub disks: Vec<DiskSample>,
     #[serde(default)]
     pub interfaces: Vec<NetIfSample>,
+    #[serde(default)]
+    pub gpus: Vec<GpuDeviceSample>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

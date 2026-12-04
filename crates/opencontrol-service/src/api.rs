@@ -19,7 +19,7 @@ use axum::{
 use chrono::Utc;
 use opencontrol_collectors::IconCache;
 use opencontrol_common::{
-    AlertConfig, AppConfig, ControlActionResult, CpuPriority, EventType, HealthStatus,
+    AlertConfig, AppConfig, AppRule, ControlActionResult, CpuPriority, EventType, HealthStatus,
     LiveSnapshot, PerDeviceConfig, SecurityEvent, Severity, SortMetric, TelemetryConfig,
     TimelinePin, WsMessage,
 };
@@ -40,6 +40,7 @@ pub struct AppState {
     pub sentry_configured: bool,
     pub per_device_config: Arc<RwLock<PerDeviceConfig>>,
     pub etw_active: Arc<AtomicBool>,
+    pub active_rules: Arc<RwLock<Vec<AppRule>>>,
     pub shutdown_notify: Arc<Notify>,
     pub auth_token: Arc<String>,
 }
@@ -57,6 +58,7 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/history/network-interfaces",
             get(history_network_interfaces),
         )
+        .route("/api/v1/history/gpus", get(history_gpus))
         .route("/api/v1/binaries", get(list_binaries))
         .route("/api/v1/binaries/{id}", get(get_binary_detail))
         .route("/api/v1/binaries/{id}/icon", get(get_binary_icon))
@@ -296,6 +298,38 @@ async fn history_network_interfaces(
     let storage = state.storage.clone();
     let samples = tokio::task::spawn_blocking(move || {
         storage.query_net_if_history(from_ms, to_ms, if_id.as_deref(), max_points)
+    })
+    .await
+    .map_err(internal_err)?
+    .map_err(internal_err)?;
+
+    Ok(Json(samples))
+}
+
+#[derive(Debug, Deserialize)]
+struct GpuHistoryParams {
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    gpu_id: Option<String>,
+    max_points: Option<usize>,
+}
+
+async fn history_gpus(
+    State(state): State<AppState>,
+    Query(q): Query<GpuHistoryParams>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let now = Utc::now().timestamp_millis();
+    let to_ms = q.to_ms.unwrap_or(now);
+    let from_ms = q.from_ms.unwrap_or(to_ms - 3_600_000);
+    let max_points = q.max_points.unwrap_or(600).clamp(10, 5000);
+    let gpu_id = q
+        .gpu_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let storage = state.storage.clone();
+    let samples = tokio::task::spawn_blocking(move || {
+        storage.query_gpu_history(from_ms, to_ms, gpu_id.as_deref(), max_points)
     })
     .await
     .map_err(internal_err)?
@@ -576,7 +610,7 @@ async fn control_disable(
     let ws_tx = state.ws_tx.clone();
     let bin = detail.binary;
 
-    let res = tokio::task::spawn_blocking(move || -> opencontrol_storage::Result<ControlActionResult> {
+    let res = tokio::task::spawn_blocking(move || -> opencontrol_storage::Result<(ControlActionResult, Vec<AppRule>)> {
         let mut killed = Vec::new();
         if req.disabled {
             storage.upsert_rule(
@@ -593,6 +627,8 @@ async fn control_disable(
         } else {
             storage.delete_rule_by_path_and_kind(&bin.path, "disable")?;
         }
+
+        let updated_rules = storage.list_rules(true)?;
 
         let msg = if req.disabled {
             if killed.is_empty() {
@@ -625,18 +661,22 @@ async fn control_disable(
             let _ = ws_tx.send(WsMessage::Event(emitted));
         }
 
-        Ok(ControlActionResult {
-            ok: true,
-            message: msg,
-            affected_pids: killed,
-            elevation_required: false,
-        })
+        Ok((
+            ControlActionResult {
+                ok: true,
+                message: msg,
+                affected_pids: killed,
+                elevation_required: false,
+            },
+            updated_rules,
+        ))
     })
     .await
     .map_err(internal_err)?
     .map_err(internal_err)?;
 
-    Ok(Json(res))
+    *state.active_rules.write().await = res.1;
+    Ok(Json(res.0))
 }
 
 #[derive(Debug, Deserialize)]
@@ -660,8 +700,9 @@ async fn control_network(
     let ws_tx = state.ws_tx.clone();
     let bin = detail.binary;
 
-    let res = tokio::task::spawn_blocking(move || -> opencontrol_storage::Result<ControlActionResult> {
+    let res = tokio::task::spawn_blocking(move || -> opencontrol_storage::Result<(ControlActionResult, Option<Vec<AppRule>>)> {
         let result = opencontrol_controls::set_network_block(&bin.path, req.blocked);
+        let mut updated_rules = None;
         if result.ok {
             if req.blocked {
                 storage.upsert_rule(
@@ -674,6 +715,7 @@ async fn control_network(
             } else {
                 storage.delete_rule_by_path_and_kind(&bin.path, "block_network")?;
             }
+            updated_rules = Some(storage.list_rules(true)?);
 
             let ev = SecurityEvent {
                 id: 0,
@@ -692,13 +734,16 @@ async fn control_network(
                 let _ = ws_tx.send(WsMessage::Event(emitted));
             }
         }
-        Ok(result)
+        Ok((result, updated_rules))
     })
     .await
     .map_err(internal_err)?
     .map_err(internal_err)?;
 
-    Ok(Json(res))
+    if let Some(rules) = res.1 {
+        *state.active_rules.write().await = rules;
+    }
+    Ok(Json(res.0))
 }
 
 #[derive(Debug, Deserialize)]
@@ -734,7 +779,7 @@ async fn control_priority(
     let ws_tx = state.ws_tx.clone();
     let bin = detail.binary;
 
-    let res = tokio::task::spawn_blocking(move || -> opencontrol_storage::Result<ControlActionResult> {
+    let res = tokio::task::spawn_blocking(move || -> opencontrol_storage::Result<(ControlActionResult, Vec<AppRule>)> {
         let result = opencontrol_controls::set_pids_priority(&live_pids, priority);
         if priority == CpuPriority::Normal {
             storage.delete_rule_by_path_and_kind(&bin.path, "priority:")?;
@@ -747,6 +792,7 @@ async fn control_priority(
                 true,
             )?;
         }
+        let updated_rules = storage.list_rules(true)?;
 
         let ev = SecurityEvent {
             id: 0,
@@ -765,13 +811,14 @@ async fn control_priority(
             let _ = ws_tx.send(WsMessage::Event(emitted));
         }
 
-        Ok(result)
+        Ok((result, updated_rules))
     })
     .await
     .map_err(internal_err)?
     .map_err(internal_err)?;
 
-    Ok(Json(res))
+    *state.active_rules.write().await = res.1;
+    Ok(Json(res.0))
 }
 
 async fn get_alert_config(State(state): State<AppState>) -> Json<AlertConfig> {
