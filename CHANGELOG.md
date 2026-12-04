@@ -5,6 +5,15 @@ All notable changes to OpenControl will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-04
+
+### Added
+- **Dual-UI Architecture — `OpenControl Lite` (Rust + Slint)**: Ships a standalone ultra-lightweight `opencontrol-lite.exe` alongside the Flutter Full UI (`opencontrol_ui.exe`) and `opencontrol-service.exe`, with both **CPU Software (`0% GPU` Gaming Mode, default)** and **FemtoVG GPU** renderer backends, live 1 Hz / 15 / 30 / 60 fps stepped heat-gradient charts, GPU telemetry strip, top-60 grouped live process table, self resource usage badge (`Self: CPU · RAM · GPU · VRAM`), and automatic background startup of co-located `opencontrol-service.exe`.
+- **1-Click Dual-UI Switching & Shortcuts**: Added **Switch to Lite UI** and **Lite UI hardware acceleration (FemtoVG GPU)** controls in Flutter **Settings → General → Performance & Gaming** (plus a quick-switch title bar button when co-located), an in-app **Full UI** switch and `CPU · 0% GPU` ↔ `GPU · FemtoVG` renderer toggle in `OpenControl Lite`, and `OpenControl Lite` Start Menu / optional Desktop shortcuts in Inno Setup.
+
+### Changed
+- **Packaging & Credits**: Updated `scripts/stage_release.ps1`, `installer/opencontrol.iss` (including `opencontrol-lite.exe` cleanup in `StopRunningOpenControl`), `THIRD_PARTY_NOTICES.md`, and in-app credits for Slint (`GPL-3.0-only`).
+
 ## [0.4.4] - 2026-12-04
 
 ### Changed
