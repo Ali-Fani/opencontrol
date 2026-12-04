@@ -166,6 +166,7 @@ class UpdateService {
   Future<void> downloadAndInstall(
     UpdateInfo info, {
     required ValueChanged<double> onProgress,
+    Future<void> Function()? onBeforeInstall,
   }) async {
     if (info.assetDownloadUrl.isEmpty) {
       throw Exception('Release does not contain a downloadable Windows asset.');
@@ -200,6 +201,12 @@ class UpdateService {
 
     if (Platform.isWindows) {
       if (info.isInstaller) {
+        if (onBeforeInstall != null) {
+          try {
+            await onBeforeInstall().timeout(const Duration(seconds: 3));
+          } catch (_) {}
+          await Future<void>.delayed(const Duration(milliseconds: 500));
+        }
         await Process.start(
           outFile.path,
           const ['/SILENT', '/CLOSEAPPLICATIONS', '/RESTARTAPPLICATIONS'],

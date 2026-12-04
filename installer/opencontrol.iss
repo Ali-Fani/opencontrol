@@ -56,10 +56,34 @@ Filename: "{app}\opencontrol_ui.exe"; Flags: nowait skipifnotsilent
 procedure StopRunningOpenControl();
 var
   ResultCode: Integer;
+  PsCmd: String;
 begin
+  // Ask any running service (including an elevated Admin instance) to exit
+  // cleanly over localhost HTTP first, because non-elevated taskkill cannot
+  // terminate an elevated process (UAC access denied).
+  PsCmd := '-NoProfile -NonInteractive -WindowStyle Hidden -Command "' +
+    '$p = Get-Process -Name ''opencontrol-service'' -ErrorAction SilentlyContinue; ' +
+    'if ($p) { ' +
+      'foreach ($dir in @($env:LOCALAPPDATA, $env:ProgramData)) { ' +
+        'if (-not $dir) { continue }; ' +
+        '$tf = Join-Path $dir ''OpenControl\auth.token''; ' +
+        'if (Test-Path $tf) { ' +
+          '$tok = (Get-Content -Raw -Path $tf).Trim(); ' +
+          'if ($tok) { ' +
+            'try { Invoke-RestMethod -Method Post -Uri ''http://127.0.0.1:47621/api/v1/service/shutdown'' -Headers @{ Authorization = (''Bearer '' + $tok) } -TimeoutSec 3 | Out-Null } catch {} ' +
+          '} ' +
+        '} ' +
+      '}; ' +
+      'for ($i = 0; $i -lt 20; $i++) { ' +
+        'Start-Sleep -Milliseconds 150; ' +
+        'if (-not (Get-Process -Name ''opencontrol-service'' -ErrorAction SilentlyContinue)) { break } ' +
+      '} ' +
+    '}"';
+  Exec('powershell.exe', PsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+
   Exec('taskkill.exe', '/F /IM opencontrol_ui.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/F /IM opencontrol-service.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(350);
+  Sleep(400);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;

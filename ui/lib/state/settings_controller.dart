@@ -570,6 +570,18 @@ class SettingsController extends ChangeNotifier {
     }
   }
 
+  /// Gracefully shuts down the background service (including an elevated Admin
+  /// instance) before launching an installer update so its binary isn't locked.
+  Future<void> shutdownServiceForUpdate() async {
+    try {
+      await _api?.shutdownService();
+    } catch (_) {}
+    for (var i = 0; i < 10; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      if (!await _isServiceListening()) break;
+    }
+  }
+
   Future<bool> restartServiceElevated() async {
     if (!Platform.isWindows || _restartingService) return false;
     _restartingService = true;

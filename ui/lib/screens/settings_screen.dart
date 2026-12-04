@@ -93,6 +93,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         onProgress: (p) {
           if (mounted) setState(() => _downloadProgress = p);
         },
+        onBeforeInstall: widget.settingsController.shutdownServiceForUpdate,
       );
     } catch (e) {
       if (mounted) {
