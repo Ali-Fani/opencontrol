@@ -5,6 +5,21 @@ All notable changes to OpenControl will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-04
+
+### Added
+- **Zero-driver multi-GPU telemetry & pluggable sensor backends**: Added DXGI 1.4 physical adapter discovery, 5-counter PDH GPU engine (`3D`, `Copy`, `VideoDecode`, `VideoEncode`, `Compute`) and adapter/per-process VRAM & shared memory sampling, plus dynamic user-mode vendor backends (`NvmlBackend` for NVIDIA, `AdlBackend` for AMD, `IgclBackend` for Intel) behind a pluggable `GpuSensorBackend` trait with clean `Drop` handle release.
+- **CPU thermal collection**: Wired `ThermalCollector` into `SystemCollector` to populate `temp_cpu_c` alongside GPU edge/hotspot temperatures.
+- **GPU metrics storage & history API**: Added forward-only `metrics.db` `PRAGMA user_version = 4` migration (`gpu_metrics_{1s,10s,1m}` tables, VRAM/power columns on `sys_metrics_*` and `app_metrics_*`), `10s`/`1m` rollups and retention pruning, `GET /api/v1/history/gpus`, and `SortMetric::Gpu` / `SortMetric::GpuVram` app queries.
+- **Rich GPU Monitor UI**: Upgraded the GPU metric card subtitle (`Temp · VRAM`), added multi-GPU selector pills, theme-aware **GPU Telemetry Strip** (VRAM progress bar, shared memory, edge/hotspot temp, power/limit W, core/memory clocks, fan %/RPM, engine breakdown pills), GPU & VRAM process table columns, and a **VRAM** tile in `AppInspectorDrawer`.
+
+### Changed
+- **SQLite & service write-path optimizations**: Added in-memory `BinaryCache` with batched 60s `touch_binaries_batch` and `checkpoint_metadata_wal`, unified single-transaction `insert_tick_metrics`, atomic `StatsCache` for `/api/v1/health` row counts, tuned WAL pragmas (`cache_size=-16384`, `temp_store=MEMORY`), and forward-only `user_version = 5` migration dropping redundant single-column `*_ts` indexes covered by composite primary keys.
+
+### Fixed
+- **GPU tab hover tooltip & app sorting**: Ranked and displayed `avgGpuPct` and `avgGpuVramBytes` on the GPU tab instead of falling back to CPU metrics.
+- **Responsive GPU tab layout**: Scaled chart height and kept the GPU telemetry strip single-row horizontally scrollable at compact/medium heights to prevent `RenderFlex` overflows across all themes.
+
 ## [0.3.2] - 2026-12-02
 
 ### Fixed
