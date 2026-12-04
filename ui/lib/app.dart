@@ -104,6 +104,7 @@ class _OpenControlAppState extends State<OpenControlApp> {
                       children: [
                         CustomTitleBar(
                           monitorController: widget.monitorController,
+                          settingsController: widget.settingsController,
                           onOpenSettings: () => setState(() {
                             _userNavigated = true;
                             _selectedIndex = 4;

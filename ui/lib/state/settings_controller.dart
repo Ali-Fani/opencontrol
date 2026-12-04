@@ -53,6 +53,7 @@ class SettingsController extends ChangeNotifier {
   ChartRefreshMode _chartRefreshMode = ChartRefreshMode.balanced;
   bool _disableHardwareAcceleration = false;
   bool _initialDisableHardwareAcceleration = false;
+  bool _liteHardwareAcceleration = false;
   String? _startupError;
   bool _loaded = false;
   AppThemePreset? _savedThemePreset;
@@ -88,6 +89,7 @@ class SettingsController extends ChangeNotifier {
   bool get disableHardwareAcceleration => _disableHardwareAcceleration;
   bool get hardwareAccelerationRestartRequired =>
       _disableHardwareAcceleration != _initialDisableHardwareAcceleration;
+  bool get liteHardwareAcceleration => _liteHardwareAcceleration;
   String? get startupError => _startupError;
   bool get loaded => _loaded;
   Map<String, String> get deviceAliases => Map.unmodifiable(_deviceAliases);
@@ -153,6 +155,8 @@ class SettingsController extends ChangeNotifier {
           _disableHardwareAcceleration =
               decoded['disable_hardware_acceleration'] as bool? ?? false;
           _initialDisableHardwareAcceleration = _disableHardwareAcceleration;
+          _liteHardwareAcceleration =
+              decoded['lite_hardware_acceleration'] as bool? ?? false;
 
           final refreshName = decoded['chart_refresh_mode'] as String?;
           if (refreshName != null) {
@@ -302,6 +306,43 @@ class SettingsController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> setLiteHardwareAcceleration(bool value) async {
+    if (_liteHardwareAcceleration == value) return;
+    _liteHardwareAcceleration = value;
+    await _saveToDisk();
+    notifyListeners();
+  }
+
+  String? get liteUiExecutablePath {
+    if (!Platform.isWindows) return null;
+    try {
+      final dir = File(Platform.resolvedExecutable).parent.path;
+      final candidate = File('$dir\\opencontrol-lite.exe');
+      if (candidate.existsSync()) {
+        return candidate.path;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  bool get hasLiteUiBinary => liteUiExecutablePath != null;
+
+  Future<bool> launchLiteUi() async {
+    final exePath = liteUiExecutablePath;
+    if (exePath == null) return false;
+    await _saveToDisk();
+    try {
+      await Process.start(
+        exePath,
+        [_liteHardwareAcceleration ? '--gpu' : '--software'],
+        mode: ProcessStartMode.detached,
+      );
+      exit(0);
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<void> restartApp() async {
     await _saveToDisk();
     if (!Platform.isWindows) return;
@@ -337,6 +378,7 @@ class SettingsController extends ChangeNotifier {
         'default_tab_index': _defaultTabIndex,
         'chart_refresh_mode': _chartRefreshMode.name,
         'disable_hardware_acceleration': _disableHardwareAcceleration,
+        'lite_hardware_acceleration': _liteHardwareAcceleration,
         if (_deviceAliases.isNotEmpty) 'device_aliases': _deviceAliases,
         if (_excludedDisks.isNotEmpty)
           'excluded_disks': _excludedDisks.toList(),

@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 
 import '../services/api_client.dart';
 import '../state/monitor_controller.dart';
+import '../state/settings_controller.dart';
 import '../state/theme_controller.dart';
 import 'opencontrol_logo.dart';
 
@@ -11,10 +12,12 @@ class CustomTitleBar extends StatefulWidget {
     super.key,
     required this.monitorController,
     required this.onOpenSettings,
+    this.settingsController,
   });
 
   final MonitorController monitorController;
   final VoidCallback onOpenSettings;
+  final SettingsController? settingsController;
 
   @override
   State<CustomTitleBar> createState() => _CustomTitleBarState();
@@ -280,6 +283,15 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
               ),
             ),
           ),
+          if (widget.settingsController != null &&
+              widget.settingsController!.hasLiteUiBinary)
+            _TitleBarButton(
+              icon: Icons.bolt_rounded,
+              tooltip: 'Switch to Lite / Gaming UI',
+              onPressed: () {
+                widget.settingsController!.launchLiteUi();
+              },
+            ),
           _TitleBarButton(
             icon: Icons.settings_outlined,
             tooltip: 'Settings',

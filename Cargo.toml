@@ -6,6 +6,7 @@ members = [
     "crates/opencontrol-collectors",
     "crates/opencontrol-controls",
     "crates/opencontrol-service",
+    "crates/opencontrol-lite",
 ]
 
 [workspace.package]

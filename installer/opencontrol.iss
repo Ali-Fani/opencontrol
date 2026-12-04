@@ -41,8 +41,10 @@ Source: "..\dist\stage\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 
 [Icons]
 Name: "{group}\OpenControl"; Filename: "{app}\opencontrol_ui.exe"
+Name: "{group}\OpenControl Lite"; Filename: "{app}\opencontrol-lite.exe"
 Name: "{group}\Uninstall OpenControl"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\OpenControl"; Filename: "{app}\opencontrol_ui.exe"; Tasks: desktopicon
+Name: "{autodesktop}\OpenControl Lite"; Filename: "{app}\opencontrol-lite.exe"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "OpenControl"; ValueData: """{app}\opencontrol_ui.exe"" --minimized"; Flags: uninsdeletevalue; Tasks: startup
@@ -82,6 +84,7 @@ begin
   Exec('powershell.exe', PsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
   Exec('taskkill.exe', '/F /IM opencontrol_ui.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/F /IM opencontrol-lite.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/F /IM opencontrol-service.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(400);
 end;

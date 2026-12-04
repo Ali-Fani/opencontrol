@@ -19,6 +19,7 @@ It is built on top of the following open-source libraries, tools, and runtimes:
 | [serde](https://github.com/serde-rs/serde) | Serialization & deserialization framework | MIT OR Apache-2.0 |
 | [serde_json](https://github.com/serde-rs/json) | JSON wire & configuration serialization | MIT OR Apache-2.0 |
 | [sha2](https://github.com/RustCrypto/hashes) | SHA-256 binary hashing | MIT OR Apache-2.0 |
+| [Slint](https://slint.dev/) | Lite / Gaming Desktop UI (`crates/opencontrol-lite`) | GPL-3.0-only |
 | [sysinfo](https://github.com/GuillaumeGomez/sysinfo) | Cross-platform CPU, memory, disk, and process metrics | MIT |
 | [thiserror](https://github.com/dtolnay/thiserror) | Ergonomic error types | MIT OR Apache-2.0 |
 | [tokio](https://github.com/tokio-rs/tokio) | Async runtime | MIT |

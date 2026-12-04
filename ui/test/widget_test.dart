@@ -1079,4 +1079,10 @@ void main() {
     // Verify the spike (dy == 5.0) was preserved
     expect(decimated.any((p) => p.dy == 5.0), isTrue);
   });
+
+  test('SettingsController defaults liteHardwareAcceleration to false', () {
+    final controller = SettingsController();
+    expect(controller.liteHardwareAcceleration, isFalse);
+    expect(controller.hasLiteUiBinary, isFalse);
+  });
 }

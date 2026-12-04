@@ -17,7 +17,7 @@ if (-not $SkipBuild) {
     Push-Location $Root
     try {
         if ($SentryDsn) { $env:OPENCONTROL_SENTRY_DSN = $SentryDsn }
-        cargo build --release -p opencontrol-service
+        cargo build --release -p opencontrol-service -p opencontrol-lite
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
     } finally {
         Pop-Location
@@ -52,6 +52,12 @@ if (-not (Test-Path $ServiceExe)) {
     throw "Service executable not found at $ServiceExe"
 }
 Copy-Item -Path $ServiceExe -Destination $StageDir -Force
+
+$LiteExe = Join-Path $Root "target\release\opencontrol-lite.exe"
+if (-not (Test-Path $LiteExe)) {
+    throw "Lite UI executable not found at $LiteExe"
+}
+Copy-Item -Path $LiteExe -Destination $StageDir -Force
 Copy-Item -Path (Join-Path $Root "LICENSE") -Destination $StageDir -Force
 Copy-Item -Path (Join-Path $Root "THIRD_PARTY_NOTICES.md") -Destination $StageDir -Force
 

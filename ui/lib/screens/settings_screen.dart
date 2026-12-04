@@ -401,6 +401,43 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                   ),
                 ],
+                const Divider(height: 24),
+                _SettingControlRow(
+                  icon: Icons.bolt_rounded,
+                  title: 'Lite / Gaming UI (Slint)',
+                  subtitle: settings.hasLiteUiBinary
+                      ? 'Ultra-lightweight Rust + Slint monitor. Closes Full UI and opens OpenControl Lite.'
+                      : 'Ultra-lightweight Rust + Slint monitor (opencontrol-lite.exe not found next to app binary).',
+                  control: FilledButton.tonalIcon(
+                    onPressed: settings.hasLiteUiBinary
+                        ? () async {
+                            final messenger = ScaffoldMessenger.of(context);
+                            final ok = await settings.launchLiteUi();
+                            if (!ok) {
+                              messenger.showSnackBar(
+                                const SnackBar(
+                                  content: Text(
+                                    'Could not launch opencontrol-lite.exe.',
+                                  ),
+                                ),
+                              );
+                            }
+                          }
+                        : null,
+                    icon: const Icon(Icons.bolt_rounded, size: 16),
+                    label: const Text('Switch to Lite UI'),
+                  ),
+                ),
+                const Divider(height: 24),
+                _SettingSwitchRow(
+                  icon: Icons.memory_rounded,
+                  title: 'Lite UI hardware acceleration (FemtoVG GPU)',
+                  subtitle: settings.liteHardwareAcceleration
+                      ? 'FemtoVG GPU renderer enabled for OpenControl Lite'
+                      : 'CPU Software renderer enabled (0% GPU — recommended for Gaming Mode)',
+                  value: settings.liteHardwareAcceleration,
+                  onChanged: settings.setLiteHardwareAcceleration,
+                ),
               ],
             ),
           ),
@@ -1040,6 +1077,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     ('png', 'Application icon PNG encoding', 'MIT OR Apache-2.0'),
     ('sentry', 'Optional anonymous error reporting', 'Apache-2.0'),
     ('chrono / clap / tracing', 'Timestamps, CLI flags & diagnostics', 'MIT / Apache-2.0'),
+    ('Slint', 'Lite / Gaming Desktop UI (crates/opencontrol-lite)', 'GPL-3.0-only'),
   ];
 
   static const _dartCredits = [

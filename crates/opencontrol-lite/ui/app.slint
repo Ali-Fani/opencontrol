@@ -1,0 +1,535 @@
+﻿import { ListView } from "std-widgets.slint";
+
+export struct ProcessRow {
+    name: string,
+    signer: string,
+    is_signed: bool,
+    cpu_text: string,
+    mem_text: string,
+    disk_text: string,
+    net_text: string,
+    gpu_text: string,
+    vram_text: string,
+    instances: int,
+}
+
+component MetricCard inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <string> subtitle;
+    in property <bool> selected;
+    in property <bool> dark_mode;
+    in property <color> accent: #7C83FF;
+    callback clicked();
+
+    height: 76px;
+    border-radius: 10px;
+    background: selected
+        ? (dark_mode ? #1E2440 : #EEF0FF)
+        : (dark_mode ? #141827 : #FFFFFF);
+    border-width: selected ? 1.5px : 1px;
+    border-color: selected
+        ? accent
+        : (dark_mode ? #242A3D : #E2E6F0);
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 2px;
+
+        Text {
+            text: root.label;
+            font-size: 11px;
+            font-weight: 600;
+            color: root.selected
+                ? root.accent
+                : (root.dark_mode ? #94A3B8 : #64748B);
+            overflow: elide;
+        }
+
+        Text {
+            text: root.value;
+            font-size: 20px;
+            font-weight: 700;
+            color: root.dark_mode ? #F8FAFC : #0F172A;
+            overflow: elide;
+        }
+
+        Text {
+            text: root.subtitle;
+            font-size: 10.5px;
+            color: root.dark_mode ? #8892AA : #64748B;
+            overflow: elide;
+        }
+    }
+}
+
+component InfoChip inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> dark_mode;
+    in property <color> value_color: dark_mode ? #F1F5F9 : #0F172A;
+
+    height: 28px;
+    border-radius: 6px;
+    background: dark_mode ? #1A2033 : #F1F5F9;
+    border-width: 1px;
+    border-color: dark_mode ? #262E47 : #E2E8F0;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 5px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            font-size: 10.5px;
+            color: root.dark_mode ? #94A3B8 : #64748B;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.value;
+            font-size: 11px;
+            font-weight: 700;
+            color: root.value_color;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "OpenControl Lite";
+    preferred-width: 1080px;
+    preferred-height: 700px;
+    min-width: 780px;
+    min-height: 520px;
+
+    in-out property <bool> dark_mode: true;
+    in-out property <int> active_tab: 0;
+    in property <bool> connected: false;
+    in property <bool> can_switch_full_ui: false;
+    in property <string> renderer_label: "CPU · 0% GPU";
+    in property <string> self_stats_text: "Self: —";
+    in property <string> fps_label: "15 fps";
+
+    in property <string> cpu_value: "—";
+    in property <string> cpu_sub: "Waiting for service...";
+    in property <string> mem_value: "—";
+    in property <string> mem_sub: "—";
+    in property <string> disk_value: "—";
+    in property <string> disk_sub: "—";
+    in property <string> net_value: "—";
+    in property <string> net_sub: "—";
+    in property <string> gpu_value: "N/A";
+    in property <string> gpu_sub: "GPU utilization";
+
+    in property <string> chart_title: "CPU Usage (Last 5m)";
+    in property <string> chart_live_readout: "—";
+    in property <string> y_max_label: "100%";
+    in property <string> y_mid_label: "50%";
+    in property <string> y_zero_label: "0%";
+    in property <image> chart_image;
+
+    in property <bool> gpu_strip_visible: false;
+    in property <string> gpu_name: "";
+    in property <string> gpu_vram_text: "";
+    in property <string> gpu_temp_text: "";
+    in property <string> gpu_power_text: "";
+    in property <string> gpu_clocks_text: "";
+    in property <string> gpu_fan_text: "";
+    in property <string> gpu_engines_text: "";
+
+    in property <int> process_count: 0;
+    in property <[ProcessRow]> processes: [];
+
+    callback select_tab(int);
+    callback toggle_theme();
+    callback cycle_fps();
+    callback toggle_renderer();
+    callback switch_to_full_ui();
+
+    property <color> bg: dark_mode ? #0B0E17 : #F4F6FA;
+    property <color> card_bg: dark_mode ? #141827 : #FFFFFF;
+    property <color> border_col: dark_mode ? #242A3D : #E2E6F0;
+    property <color> text_main: dark_mode ? #F8FAFC : #0F172A;
+    property <color> text_muted: dark_mode ? #94A3B8 : #64748B;
+    property <color> accent: #7C83FF;
+
+    background: bg;
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+
+        // Top Header
+        HorizontalLayout {
+            height: 34px;
+            spacing: 10px;
+
+            Text {
+                text: "OpenControl";
+                font-size: 16px;
+                font-weight: 700;
+                color: text_main;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                height: 22px;
+                border-radius: 11px;
+                background: connected
+                    ? (dark_mode ? #10B98126 : #10B9811A)
+                    : (dark_mode ? #F59E0B26 : #F59E0B1A);
+                border-width: 1px;
+                border-color: connected ? #10B98166 : #F59E0B66;
+
+                HorizontalLayout {
+                    padding-left: 9px;
+                    padding-right: 9px;
+                    spacing: 5px;
+                    Text {
+                        text: connected ? "● Live 1Hz" : "○ Connecting...";
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: connected ? #10B981 : #F59E0B;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 24px;
+                border-radius: 12px;
+                background: dark_mode ? #7C83FF22 : #7C83FF18;
+                border-width: 1px;
+                border-color: #7C83FF55;
+
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toggle_renderer(); }
+                }
+
+                HorizontalLayout {
+                    padding-left: 9px;
+                    padding-right: 9px;
+                    Text {
+                        text: renderer_label;
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: accent;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 22px;
+                border-radius: 11px;
+                background: dark_mode ? #1A2033 : #E2E8F0;
+                border-width: 1px;
+                border-color: border_col;
+
+                HorizontalLayout {
+                    padding-left: 9px;
+                    padding-right: 9px;
+                    Text {
+                        text: self_stats_text;
+                        font-size: 10.5px;
+                        font-weight: 600;
+                        color: text_muted;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Rectangle { horizontal-stretch: 1; }
+
+            Rectangle {
+                height: 28px;
+                border-radius: 7px;
+                background: card_bg;
+                border-width: 1px;
+                border-color: border_col;
+
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.cycle_fps(); }
+                }
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    Text {
+                        text: "Chart: " + fps_label;
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: accent;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            if can_switch_full_ui : Rectangle {
+                height: 28px;
+                border-radius: 7px;
+                background: dark_mode ? #1E2440 : #EEF0FF;
+                border-width: 1px;
+                border-color: #7C83FF66;
+
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.switch_to_full_ui(); }
+                }
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    Text {
+                        text: "Full UI";
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: accent;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 28px;
+                border-radius: 7px;
+                background: card_bg;
+                border-width: 1px;
+                border-color: border_col;
+
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toggle_theme(); }
+                }
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    Text {
+                        text: dark_mode ? "☀ Daylight Clean" : "☾ Midnight Indigo";
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: text_main;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        // 5 Metric Selector Cards
+        HorizontalLayout {
+            spacing: 10px;
+            MetricCard {
+                horizontal-stretch: 1;
+                label: "CPU";
+                value: cpu_value;
+                subtitle: cpu_sub;
+                selected: active_tab == 0;
+                dark_mode: dark_mode;
+                accent: accent;
+                clicked => { root.select_tab(0); }
+            }
+            MetricCard {
+                horizontal-stretch: 1;
+                label: "MEMORY";
+                value: mem_value;
+                subtitle: mem_sub;
+                selected: active_tab == 1;
+                dark_mode: dark_mode;
+                accent: accent;
+                clicked => { root.select_tab(1); }
+            }
+            MetricCard {
+                horizontal-stretch: 1;
+                label: "DISK I/O";
+                value: disk_value;
+                subtitle: disk_sub;
+                selected: active_tab == 2;
+                dark_mode: dark_mode;
+                accent: accent;
+                clicked => { root.select_tab(2); }
+            }
+            MetricCard {
+                horizontal-stretch: 1;
+                label: "NETWORK";
+                value: net_value;
+                subtitle: net_sub;
+                selected: active_tab == 3;
+                dark_mode: dark_mode;
+                accent: accent;
+                clicked => { root.select_tab(3); }
+            }
+            MetricCard {
+                horizontal-stretch: 1;
+                label: "GPU";
+                value: gpu_value;
+                subtitle: gpu_sub;
+                selected: active_tab == 4;
+                dark_mode: dark_mode;
+                accent: accent;
+                clicked => { root.select_tab(4); }
+            }
+        }
+
+        // Chart Card
+        Rectangle {
+            border-radius: 10px;
+            background: card_bg;
+            border-width: 1px;
+            border-color: border_col;
+
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    Text {
+                        text: chart_title;
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: text_main;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Text {
+                        text: chart_live_readout;
+                        font-size: 13px;
+                        font-weight: 700;
+                        color: accent;
+                        vertical-alignment: center;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    height: 170px;
+
+                    Image {
+                        horizontal-stretch: 1;
+                        source: chart_image;
+                        image-fit: fill;
+                    }
+
+                    VerticalLayout {
+                        width: 56px;
+                        alignment: space-between;
+                        Text { text: y_max_label; font-size: 10px; color: text_muted; }
+                        Text { text: y_mid_label; font-size: 10px; color: text_muted; }
+                        Text { text: y_zero_label; font-size: 10px; color: text_muted; }
+                    }
+                }
+
+                if active_tab == 4 && gpu_strip_visible : HorizontalLayout {
+                    spacing: 6px;
+                    if gpu_name != "" : InfoChip { label: "GPU"; value: gpu_name; dark_mode: dark_mode; }
+                    if gpu_vram_text != "" : InfoChip { label: "VRAM"; value: gpu_vram_text; dark_mode: dark_mode; }
+                    if gpu_temp_text != "" : InfoChip { label: "Temp"; value: gpu_temp_text; dark_mode: dark_mode; }
+                    if gpu_power_text != "" : InfoChip { label: "Power"; value: gpu_power_text; dark_mode: dark_mode; }
+                    if gpu_clocks_text != "" : InfoChip { label: "Clocks"; value: gpu_clocks_text; dark_mode: dark_mode; }
+                    if gpu_fan_text != "" : InfoChip { label: "Fan"; value: gpu_fan_text; dark_mode: dark_mode; }
+                    if gpu_engines_text != "" : InfoChip { label: "Engines"; value: gpu_engines_text; dark_mode: dark_mode; }
+                }
+            }
+        }
+
+        // Live Processes Table Card
+        Rectangle {
+            vertical-stretch: 1;
+            border-radius: 10px;
+            background: card_bg;
+            border-width: 1px;
+            border-color: border_col;
+
+            VerticalLayout {
+                padding: 12px;
+                spacing: 6px;
+
+                HorizontalLayout {
+                    Text {
+                        text: "Live Applications (" + process_count + " processes)";
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: text_main;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Text {
+                        text: "Top 60 grouped by binary";
+                        font-size: 11px;
+                        color: text_muted;
+                    }
+                }
+
+                // Table Header
+                HorizontalLayout {
+                    height: 24px;
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 8px;
+
+                    Text { horizontal-stretch: 3; text: "Application"; font-size: 11px; font-weight: 600; color: text_muted; vertical-alignment: center; }
+                    Text { width: 64px; text: "CPU"; font-size: 11px; font-weight: 600; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
+                    Text { width: 78px; text: "Memory"; font-size: 11px; font-weight: 600; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
+                    Text { width: 82px; text: "Disk"; font-size: 11px; font-weight: 600; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
+                    Text { width: 82px; text: "Network"; font-size: 11px; font-weight: 600; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
+                    Text { width: 62px; text: "GPU"; font-size: 11px; font-weight: 600; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
+                    Text { width: 74px; text: "VRAM"; font-size: 11px; font-weight: 600; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
+                    Text { width: 34px; text: "#"; font-size: 11px; font-weight: 600; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
+                }
+
+                Rectangle { height: 1px; background: border_col; }
+
+                ListView {
+                    vertical-stretch: 1;
+                    for row in processes : Rectangle {
+                        height: 30px;
+                        border-radius: 6px;
+                        background: transparent;
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 8px;
+
+                            HorizontalLayout {
+                                horizontal-stretch: 3;
+                                spacing: 6px;
+
+                                Text {
+                                    text: row.name;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    color: text_main;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: row.signer;
+                                    font-size: 10px;
+                                    color: row.is_signed ? #10B981 : #F59E0B;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                            Text { width: 64px; text: row.cpu_text; font-size: 11.5px; color: text_main; horizontal-alignment: right; vertical-alignment: center; }
+                            Text { width: 78px; text: row.mem_text; font-size: 11.5px; color: text_main; horizontal-alignment: right; vertical-alignment: center; }
+                            Text { width: 82px; text: row.disk_text; font-size: 11.5px; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
+                            Text { width: 82px; text: row.net_text; font-size: 11.5px; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
+                            Text { width: 62px; text: row.gpu_text; font-size: 11.5px; color: text_main; horizontal-alignment: right; vertical-alignment: center; }
+                            Text { width: 74px; text: row.vram_text; font-size: 11.5px; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
+                            Text { width: 34px; text: row.instances; font-size: 11px; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

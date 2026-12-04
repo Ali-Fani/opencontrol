@@ -10,6 +10,7 @@ crates/
   opencontrol-collectors/src/{system.rs, gpu.rs, signature.rs, icon.rs, watchers.rs}
   opencontrol-controls/src/lib.rs
   opencontrol-service/src/{main.rs, api.rs}
+  opencontrol-lite/src/{main.rs, client.rs, chart.rs, settings.rs} + ui/app.slint
 ui/
   lib/{main.dart, app.dart}
   lib/models/models.dart
@@ -29,8 +30,8 @@ scripts/stage_release.ps1
 - **Maintain rollups & pruning.** When adding new metric columns to `sys_metrics_1s` or `app_metrics_1s`, update the `10s` and `1m` rollup queries, aggregation structs, and pruning logic in the same change.
 - **Test every storage change.** Add or update integration tests in `crates/opencontrol-storage` covering migrations, inserts, and queries.
 
-## 2. Backend ↔ Frontend Wire Contract (`opencontrol-common` ↔ `ui/lib/models/`)
-- Keep Rust structs in `crates/opencontrol-common` (`#[serde(rename_all = "snake_case")]` / explicit field names), HTTP/WS handlers in `crates/opencontrol-service`, and Dart models/client in `ui/lib/models/models.dart` & `ui/lib/services/api_client.dart` **strictly in sync**.
+## 2. Backend ↔ Frontend Wire Contract (`opencontrol-common` ↔ `ui/lib/models/` & `crates/opencontrol-lite/`)
+- Keep Rust structs in `crates/opencontrol-common` (`#[serde(rename_all = "snake_case")]` / explicit field names), HTTP/WS handlers in `crates/opencontrol-service`, `crates/opencontrol-lite/` (`client.rs`, `main.rs`), and Dart models/client in `ui/lib/models/models.dart` & `ui/lib/services/api_client.dart` **strictly in sync**.
 - Use `#[serde(default)]` on newly added optional fields in Rust and safe null-coalescing (`as Type? ?? default`) in Dart so older persisted JSON files (`alerts.json`, `ui_settings.json`) never fail to parse.
 
 ## 3. Zero-Driver-First & Win32 Safety (`crates/opencontrol-collectors`, `crates/opencontrol-controls`)
@@ -48,9 +49,14 @@ scripts/stage_release.ps1
 - **Prevent `RenderFlex` overflows.** Wrap variable-width labels in `Flexible`/`Expanded` with `maxLines: 1, overflow: TextOverflow.ellipsis`.
 - **100% FOSS.** Never add paywall/Pro badges or gated features.
 
-## 6. Credits, Packaging & Verification Checklist
+## 6. Dual-UI Parity & Anti-Drift (`ui/` ↔ `crates/opencontrol-lite/`)
+- **Same-change sync rule:** Any change that adds or modifies live telemetry metrics, GPU/CPU/Memory/Disk/Network/process fields, HTTP API routes/auth, chart refresh modes, or shared `ui_settings.json` keys MUST update **both** `ui/` (Flutter Full UI) and `crates/opencontrol-lite/` (Slint Lite UI) in the same change. If a feature is intentionally Full-UI-only (e.g., Events, Alerts, Rules, or deep Settings management), state that explicitly.
+- **Non-destructive `ui_settings.json` sharing:** Neither UI may clobber keys owned by the other. `crates/opencontrol-lite` must merge updates into the existing JSON object map, and Flutter's `SettingsController` must preserve all `lite_*` keys with safe null-coalescing defaults.
+- **Dual-UI switching, renderer modes & packaging:** Keep `opencontrol-lite` supporting both CPU Software (`0% GPU` Gaming Mode) and FemtoVG GPU hardware modes, keep 1-click switching (`opencontrol_ui.exe` ↔ `opencontrol-lite.exe`) working, and keep `scripts/stage_release.ps1` and `installer/opencontrol.iss` (shortcuts + `StopRunningOpenControl`) in sync.
+
+## 7. Credits, Packaging & Verification Checklist
 - When adding a new crate or Dart package, update `THIRD_PARTY_NOTICES.md` and the credits list in `ui/lib/screens/settings_screen.dart`.
 - Before finishing any task, run and verify:
-  - `cargo test --workspace`
+  - `cargo test --workspace` (covers all backend crates and `opencontrol-lite`)
   - `flutter analyze --no-fatal-infos` (in `ui/`)
   - `flutter test` (in `ui/`)
