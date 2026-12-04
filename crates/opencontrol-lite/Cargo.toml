@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 chrono = { workspace = true }
 opencontrol-common = { path = "../opencontrol-common" }
+png = { workspace = true }
 serde_json = { workspace = true }
 slint = { version = "~1.15", default-features = false, features = [
     "compat-1-2",
@@ -15,6 +16,7 @@ slint = { version = "~1.15", default-features = false, features = [
     "renderer-software",
     "renderer-femtovg",
 ] }
+windows = { workspace = true }
 
 [build-dependencies]
 slint-build = "~1.15"

@@ -1,9 +1,13 @@
-﻿import { ListView } from "std-widgets.slint";
+﻿import { LineEdit, ListView } from "std-widgets.slint";
 
 export struct ProcessRow {
+    binary_id: int,
     name: string,
+    path: string,
     signer: string,
     is_signed: bool,
+    has_icon: bool,
+    icon: image,
     cpu_text: string,
     mem_text: string,
     disk_text: string,
@@ -11,6 +15,110 @@ export struct ProcessRow {
     gpu_text: string,
     vram_text: string,
     instances: int,
+    is_disabled: bool,
+    is_net_blocked: bool,
+}
+
+export struct BinaryRow {
+    binary_id: int,
+    name: string,
+    path: string,
+    signer: string,
+    is_signed: bool,
+    has_icon: bool,
+    icon: image,
+    last_seen: string,
+    is_disabled: bool,
+    is_net_blocked: bool,
+}
+
+export struct EventRow {
+    time_text: string,
+    severity: string,
+    event_type: string,
+    summary: string,
+}
+
+export struct RuleRow {
+    binary_id: int,
+    name: string,
+    path: string,
+    action: string,
+}
+
+export struct AlertModeRow {
+    key: string,
+    label: string,
+    mode: string,
+}
+
+component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected;
+    in property <color> accent;
+    in property <color> text_col;
+    callback clicked();
+
+    height: 34px;
+    border-radius: 7px;
+    background: selected ? accent.transparentize(0.84) : transparent;
+    border-width: selected ? 1px : 0px;
+    border-color: accent.transparentize(0.65);
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Text {
+            text: root.label;
+            font-size: 12.5px;
+            font-weight: root.selected ? 700 : 500;
+            color: root.selected ? root.accent : root.text_col;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component PillButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <color> card_bg;
+    in property <color> border_col;
+    in property <color> text_main;
+    in property <color> accent: #7C83FF;
+    in property <color> custom_color: transparent;
+    callback clicked();
+
+    height: 26px;
+    border-radius: 6px;
+    background: active ? accent.transparentize(0.84) : card_bg;
+    border-width: 1px;
+    border-color: active ? accent : border_col;
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
+        Text {
+            text: root.label;
+            font-size: 11px;
+            font-weight: 600;
+            color: root.custom_color != transparent
+                ? root.custom_color
+                : (root.active ? root.accent : root.text_main);
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+    }
 }
 
 component MetricCard inherits Rectangle {
@@ -18,19 +126,18 @@ component MetricCard inherits Rectangle {
     in property <string> value;
     in property <string> subtitle;
     in property <bool> selected;
-    in property <bool> dark_mode;
+    in property <color> card_bg;
+    in property <color> border_col;
+    in property <color> text_main;
+    in property <color> text_muted;
     in property <color> accent: #7C83FF;
     callback clicked();
 
-    height: 76px;
+    height: 74px;
     border-radius: 10px;
-    background: selected
-        ? (dark_mode ? #1E2440 : #EEF0FF)
-        : (dark_mode ? #141827 : #FFFFFF);
+    background: selected ? accent.transparentize(0.86) : card_bg;
     border-width: selected ? 1.5px : 1px;
-    border-color: selected
-        ? accent
-        : (dark_mode ? #242A3D : #E2E6F0);
+    border-color: selected ? accent : border_col;
 
     TouchArea {
         mouse-cursor: pointer;
@@ -43,26 +150,24 @@ component MetricCard inherits Rectangle {
 
         Text {
             text: root.label;
-            font-size: 11px;
+            font-size: 10.5px;
             font-weight: 600;
-            color: root.selected
-                ? root.accent
-                : (root.dark_mode ? #94A3B8 : #64748B);
+            color: root.selected ? root.accent : root.text_muted;
             overflow: elide;
         }
 
         Text {
             text: root.value;
-            font-size: 20px;
+            font-size: 19px;
             font-weight: 700;
-            color: root.dark_mode ? #F8FAFC : #0F172A;
+            color: root.text_main;
             overflow: elide;
         }
 
         Text {
             text: root.subtitle;
-            font-size: 10.5px;
-            color: root.dark_mode ? #8892AA : #64748B;
+            font-size: 10px;
+            color: root.text_muted;
             overflow: elide;
         }
     }
@@ -71,14 +176,16 @@ component MetricCard inherits Rectangle {
 component InfoChip inherits Rectangle {
     in property <string> label;
     in property <string> value;
-    in property <bool> dark_mode;
-    in property <color> value_color: dark_mode ? #F1F5F9 : #0F172A;
+    in property <color> chip_bg;
+    in property <color> border_col;
+    in property <color> text_main;
+    in property <color> text_muted;
 
-    height: 28px;
+    height: 26px;
     border-radius: 6px;
-    background: dark_mode ? #1A2033 : #F1F5F9;
+    background: chip_bg;
     border-width: 1px;
-    border-color: dark_mode ? #262E47 : #E2E8F0;
+    border-color: border_col;
 
     HorizontalLayout {
         padding-left: 8px;
@@ -86,37 +193,43 @@ component InfoChip inherits Rectangle {
         spacing: 5px;
         alignment: center;
 
-        Text {
-            text: root.label;
-            font-size: 10.5px;
-            color: root.dark_mode ? #94A3B8 : #64748B;
-            vertical-alignment: center;
-        }
-        Text {
-            text: root.value;
-            font-size: 11px;
-            font-weight: 700;
-            color: root.value_color;
-            vertical-alignment: center;
-        }
+        Text { text: root.label; font-size: 10.5px; color: root.text_muted; vertical-alignment: center; }
+        Text { text: root.value; font-size: 11px; font-weight: 700; color: root.text_main; vertical-alignment: center; overflow: elide; }
     }
 }
 
 export component AppWindow inherits Window {
     title: "OpenControl Lite";
-    preferred-width: 1080px;
-    preferred-height: 700px;
-    min-width: 780px;
-    min-height: 520px;
+    preferred-width: 1200px;
+    preferred-height: 780px;
+    min-width: 880px;
+    min-height: 600px;
 
-    in-out property <bool> dark_mode: true;
-    in-out property <int> active_tab: 0;
+    // Dynamic Theme Palette
+    in property <bool> dark_mode: true;
+    in property <int> theme_idx: 0;
+    in property <int> accent_idx: 0;
+    in property <color> bg: #0B0E17;
+    in property <color> rail_bg: #090B12;
+    in property <color> card_bg: #121624;
+    in property <color> border_col: #22293D;
+    in property <color> text_main: #F8FAFC;
+    in property <color> text_muted: #94A3B8;
+    in property <color> chip_bg: #1A2033;
+    in property <color> accent: #7C83FF;
+
+    in-out property <int> active_screen: 0; // 0=Monitor, 1=Apps, 2=Events, 3=Alerts, 4=Settings
+    in-out property <int> active_tab: 0;    // 0=CPU, 1=Mem, 2=Disk, 3=Net, 4=GPU
+    in-out property <int> range_idx: 0;     // 0=1m, 1=5m, 2=30m, 3=6h, 4=24h
+
     in property <bool> connected: false;
     in property <bool> can_switch_full_ui: false;
     in property <string> renderer_label: "CPU · 0% GPU";
     in property <string> self_stats_text: "Self: —";
     in property <string> fps_label: "15 fps";
+    in property <string> toast_text: "";
 
+    // Monitor metrics
     in property <string> cpu_value: "—";
     in property <string> cpu_sub: "Waiting for service...";
     in property <string> mem_value: "—";
@@ -128,14 +241,25 @@ export component AppWindow inherits Window {
     in property <string> gpu_value: "N/A";
     in property <string> gpu_sub: "GPU utilization";
 
-    in property <string> chart_title: "CPU Usage (Last 5m)";
+    in property <string> chart_title: "CPU Usage (Last 1m)";
     in property <string> chart_live_readout: "—";
+    in property <string> chart_hover_text: "";
+    in property <bool> inspecting_moment: false;
+    in property <string> inspected_time_text: "";
     in property <string> y_max_label: "100%";
     in property <string> y_mid_label: "50%";
     in property <string> y_zero_label: "0%";
     in property <image> chart_image;
 
+    // Per-device selectors
+    in property <[string]> disk_devices: [];
+    in property <string> selected_disk: "";
+    in property <[string]> net_devices: [];
+    in property <string> selected_net_if: "";
+
     in property <bool> gpu_strip_visible: false;
+    in property <int> gpu_count: 0;
+    in property <int> selected_gpu_idx: 0;
     in property <string> gpu_name: "";
     in property <string> gpu_vram_text: "";
     in property <string> gpu_temp_text: "";
@@ -147,305 +271,103 @@ export component AppWindow inherits Window {
     in property <int> process_count: 0;
     in property <[ProcessRow]> processes: [];
 
+    // Apps screen
+    in property <[BinaryRow]> binaries: [];
+    in property <int> binary_count: 0;
+
+    // Events screen
+    in-out property <int> event_severity_filter: 0;
+    in property <[EventRow]> events: [];
+
+    // Alerts & Rules screen
+    in-out property <bool> alerts_enabled: true;
+    in-out property <bool> alerts_dnd: false;
+    in-out property <bool> alerts_native_toasts: false;
+    in property <[AlertModeRow]> alert_modes: [];
+    in property <[RuleRow]> rules: [];
+
+    // Settings screen
+    in-out property <bool> per_device_metrics: false;
+    in-out property <bool> close_to_tray: true;
+    in-out property <bool> launch_at_startup: false;
+    in property <string> service_version: "—";
+    in property <string> service_uptime: "—";
+    in property <string> service_rows: "—";
+    in property <string> service_data_dir: "";
+
+    // App Inspector drawer
+    in-out property <bool> inspector_open: false;
+    in property <int> inspector_binary_id: 0;
+    in property <string> inspector_name: "";
+    in property <string> inspector_path: "";
+    in property <string> inspector_signer: "";
+    in property <bool> inspector_is_signed: false;
+    in property <bool> inspector_is_disabled: false;
+    in property <bool> inspector_is_net_blocked: false;
+    in property <string> inspector_live_stats: "";
+    in property <string> inspector_company: "";
+    in property <string> inspector_version: "";
+    in property <string> inspector_file_size: "";
+    in property <string> inspector_sha256: "";
+    in property <[EventRow]> inspector_events: [];
+
+    // Navigation & Global callbacks
+    callback select_screen(int);
     callback select_tab(int);
+    callback select_range(int);
+    callback cycle_gpu();
+    callback select_disk(string);
+    callback select_net_if(string);
+    callback chart_hover(float);
+    callback chart_click(float);
+    callback clear_inspect_moment();
     callback toggle_theme();
+    callback select_theme(int);
+    callback select_accent(int);
     callback cycle_fps();
     callback toggle_renderer();
     callback switch_to_full_ui();
+    callback dismiss_toast();
 
-    property <color> bg: dark_mode ? #0B0E17 : #F4F6FA;
-    property <color> card_bg: dark_mode ? #141827 : #FFFFFF;
-    property <color> border_col: dark_mode ? #242A3D : #E2E6F0;
-    property <color> text_main: dark_mode ? #F8FAFC : #0F172A;
-    property <color> text_muted: dark_mode ? #94A3B8 : #64748B;
-    property <color> accent: #7C83FF;
+    // Search & Filters
+    callback monitor_search_changed(string);
+    callback apps_search_changed(string);
+    callback refresh_apps();
+    callback select_event_filter(int);
+    callback refresh_events();
+    callback pin_moment();
+
+    // Alerts & Rules
+    callback toggle_alerts_enabled();
+    callback toggle_alerts_dnd();
+    callback toggle_alerts_native_toasts();
+    callback cycle_alert_mode(string);
+    callback save_alerts();
+    callback remove_rule(int, string);
+
+    // Settings
+    callback toggle_per_device_metrics();
+    callback toggle_close_to_tray();
+    callback toggle_launch_at_startup();
+    callback open_data_folder();
+
+    // Inspector & Process Controls
+    callback open_inspector_process(ProcessRow);
+    callback open_inspector_binary(BinaryRow);
+    callback close_inspector();
+    callback inspector_kill(int);
+    callback inspector_priority(int, string);
+    callback inspector_toggle_network(int, bool);
+    callback inspector_toggle_disable(int, bool);
+    callback open_path_folder(string);
 
     background: bg;
 
-    VerticalLayout {
-        padding: 14px;
-        spacing: 10px;
-
-        // Top Header
-        HorizontalLayout {
-            height: 34px;
-            spacing: 10px;
-
-            Text {
-                text: "OpenControl";
-                font-size: 16px;
-                font-weight: 700;
-                color: text_main;
-                vertical-alignment: center;
-            }
-
-            Rectangle {
-                height: 22px;
-                border-radius: 11px;
-                background: connected
-                    ? (dark_mode ? #10B98126 : #10B9811A)
-                    : (dark_mode ? #F59E0B26 : #F59E0B1A);
-                border-width: 1px;
-                border-color: connected ? #10B98166 : #F59E0B66;
-
-                HorizontalLayout {
-                    padding-left: 9px;
-                    padding-right: 9px;
-                    spacing: 5px;
-                    Text {
-                        text: connected ? "● Live 1Hz" : "○ Connecting...";
-                        font-size: 11px;
-                        font-weight: 600;
-                        color: connected ? #10B981 : #F59E0B;
-                        vertical-alignment: center;
-                    }
-                }
-            }
-
-            Rectangle {
-                height: 24px;
-                border-radius: 12px;
-                background: dark_mode ? #7C83FF22 : #7C83FF18;
-                border-width: 1px;
-                border-color: #7C83FF55;
-
-                TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { root.toggle_renderer(); }
-                }
-
-                HorizontalLayout {
-                    padding-left: 9px;
-                    padding-right: 9px;
-                    Text {
-                        text: renderer_label;
-                        font-size: 11px;
-                        font-weight: 600;
-                        color: accent;
-                        vertical-alignment: center;
-                    }
-                }
-            }
-
-            Rectangle {
-                height: 22px;
-                border-radius: 11px;
-                background: dark_mode ? #1A2033 : #E2E8F0;
-                border-width: 1px;
-                border-color: border_col;
-
-                HorizontalLayout {
-                    padding-left: 9px;
-                    padding-right: 9px;
-                    Text {
-                        text: self_stats_text;
-                        font-size: 10.5px;
-                        font-weight: 600;
-                        color: text_muted;
-                        vertical-alignment: center;
-                    }
-                }
-            }
-
-            Rectangle { horizontal-stretch: 1; }
-
-            Rectangle {
-                height: 28px;
-                border-radius: 7px;
-                background: card_bg;
-                border-width: 1px;
-                border-color: border_col;
-
-                TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { root.cycle_fps(); }
-                }
-
-                HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 10px;
-                    Text {
-                        text: "Chart: " + fps_label;
-                        font-size: 11px;
-                        font-weight: 600;
-                        color: accent;
-                        vertical-alignment: center;
-                    }
-                }
-            }
-
-            if can_switch_full_ui : Rectangle {
-                height: 28px;
-                border-radius: 7px;
-                background: dark_mode ? #1E2440 : #EEF0FF;
-                border-width: 1px;
-                border-color: #7C83FF66;
-
-                TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { root.switch_to_full_ui(); }
-                }
-
-                HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 10px;
-                    Text {
-                        text: "Full UI";
-                        font-size: 11px;
-                        font-weight: 600;
-                        color: accent;
-                        vertical-alignment: center;
-                    }
-                }
-            }
-
-            Rectangle {
-                height: 28px;
-                border-radius: 7px;
-                background: card_bg;
-                border-width: 1px;
-                border-color: border_col;
-
-                TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { root.toggle_theme(); }
-                }
-
-                HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 10px;
-                    Text {
-                        text: dark_mode ? "☀ Daylight Clean" : "☾ Midnight Indigo";
-                        font-size: 11px;
-                        font-weight: 600;
-                        color: text_main;
-                        vertical-alignment: center;
-                    }
-                }
-            }
-        }
-
-        // 5 Metric Selector Cards
-        HorizontalLayout {
-            spacing: 10px;
-            MetricCard {
-                horizontal-stretch: 1;
-                label: "CPU";
-                value: cpu_value;
-                subtitle: cpu_sub;
-                selected: active_tab == 0;
-                dark_mode: dark_mode;
-                accent: accent;
-                clicked => { root.select_tab(0); }
-            }
-            MetricCard {
-                horizontal-stretch: 1;
-                label: "MEMORY";
-                value: mem_value;
-                subtitle: mem_sub;
-                selected: active_tab == 1;
-                dark_mode: dark_mode;
-                accent: accent;
-                clicked => { root.select_tab(1); }
-            }
-            MetricCard {
-                horizontal-stretch: 1;
-                label: "DISK I/O";
-                value: disk_value;
-                subtitle: disk_sub;
-                selected: active_tab == 2;
-                dark_mode: dark_mode;
-                accent: accent;
-                clicked => { root.select_tab(2); }
-            }
-            MetricCard {
-                horizontal-stretch: 1;
-                label: "NETWORK";
-                value: net_value;
-                subtitle: net_sub;
-                selected: active_tab == 3;
-                dark_mode: dark_mode;
-                accent: accent;
-                clicked => { root.select_tab(3); }
-            }
-            MetricCard {
-                horizontal-stretch: 1;
-                label: "GPU";
-                value: gpu_value;
-                subtitle: gpu_sub;
-                selected: active_tab == 4;
-                dark_mode: dark_mode;
-                accent: accent;
-                clicked => { root.select_tab(4); }
-            }
-        }
-
-        // Chart Card
+    HorizontalLayout {
+        // Left Navigation Rail
         Rectangle {
-            border-radius: 10px;
-            background: card_bg;
-            border-width: 1px;
-            border-color: border_col;
-
-            VerticalLayout {
-                padding: 12px;
-                spacing: 8px;
-
-                HorizontalLayout {
-                    Text {
-                        text: chart_title;
-                        font-size: 13px;
-                        font-weight: 600;
-                        color: text_main;
-                        vertical-alignment: center;
-                    }
-                    Rectangle { horizontal-stretch: 1; }
-                    Text {
-                        text: chart_live_readout;
-                        font-size: 13px;
-                        font-weight: 700;
-                        color: accent;
-                        vertical-alignment: center;
-                    }
-                }
-
-                HorizontalLayout {
-                    spacing: 8px;
-                    height: 170px;
-
-                    Image {
-                        horizontal-stretch: 1;
-                        source: chart_image;
-                        image-fit: fill;
-                    }
-
-                    VerticalLayout {
-                        width: 56px;
-                        alignment: space-between;
-                        Text { text: y_max_label; font-size: 10px; color: text_muted; }
-                        Text { text: y_mid_label; font-size: 10px; color: text_muted; }
-                        Text { text: y_zero_label; font-size: 10px; color: text_muted; }
-                    }
-                }
-
-                if active_tab == 4 && gpu_strip_visible : HorizontalLayout {
-                    spacing: 6px;
-                    if gpu_name != "" : InfoChip { label: "GPU"; value: gpu_name; dark_mode: dark_mode; }
-                    if gpu_vram_text != "" : InfoChip { label: "VRAM"; value: gpu_vram_text; dark_mode: dark_mode; }
-                    if gpu_temp_text != "" : InfoChip { label: "Temp"; value: gpu_temp_text; dark_mode: dark_mode; }
-                    if gpu_power_text != "" : InfoChip { label: "Power"; value: gpu_power_text; dark_mode: dark_mode; }
-                    if gpu_clocks_text != "" : InfoChip { label: "Clocks"; value: gpu_clocks_text; dark_mode: dark_mode; }
-                    if gpu_fan_text != "" : InfoChip { label: "Fan"; value: gpu_fan_text; dark_mode: dark_mode; }
-                    if gpu_engines_text != "" : InfoChip { label: "Engines"; value: gpu_engines_text; dark_mode: dark_mode; }
-                }
-            }
-        }
-
-        // Live Processes Table Card
-        Rectangle {
-            vertical-stretch: 1;
-            border-radius: 10px;
-            background: card_bg;
+            width: 156px;
+            background: rail_bg;
             border-width: 1px;
             border-color: border_col;
 
@@ -454,78 +376,938 @@ export component AppWindow inherits Window {
                 spacing: 6px;
 
                 HorizontalLayout {
+                    spacing: 6px;
+                    height: 28px;
                     Text {
-                        text: "Live Applications (" + process_count + " processes)";
-                        font-size: 13px;
-                        font-weight: 600;
+                        text: "OpenControl";
+                        font-size: 14px;
+                        font-weight: 700;
                         color: text_main;
+                        vertical-alignment: center;
                     }
-                    Rectangle { horizontal-stretch: 1; }
-                    Text {
-                        text: "Top 60 grouped by binary";
-                        font-size: 11px;
-                        color: text_muted;
+                    Rectangle {
+                        height: 18px;
+                        border-radius: 4px;
+                        background: accent.transparentize(0.84);
+                        HorizontalLayout {
+                            padding-left: 5px;
+                            padding-right: 5px;
+                            Text {
+                                text: "LITE";
+                                font-size: 9px;
+                                font-weight: 700;
+                                color: accent;
+                                vertical-alignment: center;
+                            }
+                        }
                     }
                 }
 
-                // Table Header
-                HorizontalLayout {
+                Rectangle { height: 6px; }
+
+                NavItem { label: "Monitor"; selected: active_screen == 0; accent: accent; text_col: text_muted; clicked => { root.select_screen(0); } }
+                NavItem { label: "Apps"; selected: active_screen == 1; accent: accent; text_col: text_muted; clicked => { root.select_screen(1); } }
+                NavItem { label: "Events"; selected: active_screen == 2; accent: accent; text_col: text_muted; clicked => { root.select_screen(2); } }
+                NavItem { label: "Alerts & Rules"; selected: active_screen == 3; accent: accent; text_col: text_muted; clicked => { root.select_screen(3); } }
+                NavItem { label: "Settings"; selected: active_screen == 4; accent: accent; text_col: text_muted; clicked => { root.select_screen(4); } }
+
+                Rectangle { vertical-stretch: 1; }
+
+                Rectangle {
                     height: 24px;
-                    padding-left: 8px;
+                    border-radius: 12px;
+                    background: connected ? #10B98124 : #F59E0B24;
+                    border-width: 1px;
+                    border-color: connected ? #10B98166 : #F59E0B66;
+
+                    HorizontalLayout {
+                        padding-left: 9px;
+                        padding-right: 9px;
+                        Text {
+                            text: connected ? "● Live 1Hz" : "○ Connecting...";
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: connected ? #10B981 : #F59E0B;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                if can_switch_full_ui : PillButton {
+                    label: "Switch to Full UI";
+                    active: true;
+                    card_bg: card_bg;
+                    border_col: border_col;
+                    text_main: text_main;
+                    accent: accent;
+                    clicked => { root.switch_to_full_ui(); }
+                }
+            }
+        }
+
+        // Main Content Column
+        VerticalLayout {
+            horizontal-stretch: 1;
+            padding: 12px;
+            spacing: 10px;
+
+            // Top Utility Bar
+            HorizontalLayout {
+                height: 30px;
+                spacing: 8px;
+
+                Text {
+                    text: active_screen == 0 ? "System Monitor"
+                        : active_screen == 1 ? "Tracked Applications"
+                        : active_screen == 2 ? "Security & Process Events"
+                        : active_screen == 3 ? "Alerts & App Rules"
+                        : "Settings";
+                    font-size: 15px;
+                    font-weight: 700;
+                    color: text_main;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    height: 22px;
+                    border-radius: 11px;
+                    background: chip_bg;
+                    border-width: 1px;
+                    border-color: border_col;
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        Text {
+                            text: self_stats_text;
+                            font-size: 10.5px;
+                            font-weight: 600;
+                            color: text_muted;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                PillButton {
+                    label: renderer_label;
+                    active: true;
+                    card_bg: card_bg;
+                    border_col: border_col;
+                    text_main: text_main;
+                    accent: accent;
+                    clicked => { root.toggle_renderer(); }
+                }
+
+                PillButton {
+                    label: "Chart: " + fps_label;
+                    card_bg: card_bg;
+                    border_col: border_col;
+                    text_main: text_main;
+                    accent: accent;
+                    clicked => { root.cycle_fps(); }
+                }
+
+                PillButton {
+                    label: dark_mode ? "☀ Daylight" : "☾ Dark";
+                    card_bg: card_bg;
+                    border_col: border_col;
+                    text_main: text_main;
+                    accent: accent;
+                    clicked => { root.toggle_theme(); }
+                }
+            }
+
+            // Toast Banner
+            if toast_text != "" : Rectangle {
+                height: 30px;
+                border-radius: 7px;
+                background: chip_bg;
+                border-width: 1px;
+                border-color: accent;
+
+                HorizontalLayout {
+                    padding-left: 10px;
                     padding-right: 8px;
                     spacing: 8px;
-
-                    Text { horizontal-stretch: 3; text: "Application"; font-size: 11px; font-weight: 600; color: text_muted; vertical-alignment: center; }
-                    Text { width: 64px; text: "CPU"; font-size: 11px; font-weight: 600; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
-                    Text { width: 78px; text: "Memory"; font-size: 11px; font-weight: 600; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
-                    Text { width: 82px; text: "Disk"; font-size: 11px; font-weight: 600; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
-                    Text { width: 82px; text: "Network"; font-size: 11px; font-weight: 600; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
-                    Text { width: 62px; text: "GPU"; font-size: 11px; font-weight: 600; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
-                    Text { width: 74px; text: "VRAM"; font-size: 11px; font-weight: 600; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
-                    Text { width: 34px; text: "#"; font-size: 11px; font-weight: 600; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: toast_text;
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        color: text_main;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    PillButton {
+                        label: "Dismiss";
+                        card_bg: card_bg;
+                        border_col: border_col;
+                        text_main: text_main;
+                        accent: accent;
+                        clicked => { root.dismiss_toast(); }
+                    }
                 }
+            }
 
-                Rectangle { height: 1px; background: border_col; }
+            // Screen Body + Optional Right Inspector
+            HorizontalLayout {
+                vertical-stretch: 1;
+                spacing: 10px;
 
-                ListView {
-                    vertical-stretch: 1;
-                    for row in processes : Rectangle {
-                        height: 30px;
-                        border-radius: 6px;
-                        background: transparent;
+                // SCREEN 0: MONITOR
+                if active_screen == 0 : VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 10px;
 
-                        HorizontalLayout {
-                            padding-left: 8px;
-                            padding-right: 8px;
-                            spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        MetricCard { horizontal-stretch: 1; label: "CPU"; value: cpu_value; subtitle: cpu_sub; selected: active_tab == 0; card_bg: card_bg; border_col: border_col; text_main: text_main; text_muted: text_muted; accent: accent; clicked => { root.select_tab(0); } }
+                        MetricCard { horizontal-stretch: 1; label: "MEMORY"; value: mem_value; subtitle: mem_sub; selected: active_tab == 1; card_bg: card_bg; border_col: border_col; text_main: text_main; text_muted: text_muted; accent: accent; clicked => { root.select_tab(1); } }
+                        MetricCard { horizontal-stretch: 1; label: "DISK I/O"; value: disk_value; subtitle: disk_sub; selected: active_tab == 2; card_bg: card_bg; border_col: border_col; text_main: text_main; text_muted: text_muted; accent: accent; clicked => { root.select_tab(2); } }
+                        MetricCard { horizontal-stretch: 1; label: "NETWORK"; value: net_value; subtitle: net_sub; selected: active_tab == 3; card_bg: card_bg; border_col: border_col; text_main: text_main; text_muted: text_muted; accent: accent; clicked => { root.select_tab(3); } }
+                        MetricCard { horizontal-stretch: 1; label: "GPU"; value: gpu_value; subtitle: gpu_sub; selected: active_tab == 4; card_bg: card_bg; border_col: border_col; text_main: text_main; text_muted: text_muted; accent: accent; clicked => { root.select_tab(4); } }
+                    }
+
+                    // Chart Card
+                    Rectangle {
+                        border-radius: 10px;
+                        background: card_bg;
+                        border-width: 1px;
+                        border-color: border_col;
+
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 6px;
 
                             HorizontalLayout {
-                                horizontal-stretch: 3;
                                 spacing: 6px;
-
                                 Text {
-                                    text: row.name;
-                                    font-size: 12px;
+                                    text: chart_title;
+                                    font-size: 12.5px;
                                     font-weight: 600;
                                     color: text_main;
                                     vertical-alignment: center;
-                                    overflow: elide;
                                 }
-                                Text {
-                                    text: row.signer;
-                                    font-size: 10px;
-                                    color: row.is_signed ? #10B981 : #F59E0B;
+                                if chart_hover_text != "" : Text {
+                                    text: "· " + chart_hover_text;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: accent;
                                     vertical-alignment: center;
-                                    overflow: elide;
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                if inspecting_moment : PillButton {
+                                    label: "Inspecting " + inspected_time_text + " · Back to Live";
+                                    active: true;
+                                    card_bg: card_bg;
+                                    border_col: border_col;
+                                    text_main: text_main;
+                                    accent: #F59E0B;
+                                    clicked => { root.clear_inspect_moment(); }
+                                }
+                                PillButton { label: "1m"; active: range_idx == 0; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.select_range(0); } }
+                                PillButton { label: "5m"; active: range_idx == 1; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.select_range(1); } }
+                                PillButton { label: "30m"; active: range_idx == 2; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.select_range(2); } }
+                                PillButton { label: "6h"; active: range_idx == 3; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.select_range(3); } }
+                                PillButton { label: "24h"; active: range_idx == 4; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.select_range(4); } }
+                                Text {
+                                    text: chart_live_readout;
+                                    font-size: 13px;
+                                    font-weight: 700;
+                                    color: accent;
+                                    vertical-alignment: center;
                                 }
                             }
-                            Text { width: 64px; text: row.cpu_text; font-size: 11.5px; color: text_main; horizontal-alignment: right; vertical-alignment: center; }
-                            Text { width: 78px; text: row.mem_text; font-size: 11.5px; color: text_main; horizontal-alignment: right; vertical-alignment: center; }
-                            Text { width: 82px; text: row.disk_text; font-size: 11.5px; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
-                            Text { width: 82px; text: row.net_text; font-size: 11.5px; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
-                            Text { width: 62px; text: row.gpu_text; font-size: 11.5px; color: text_main; horizontal-alignment: right; vertical-alignment: center; }
-                            Text { width: 74px; text: row.vram_text; font-size: 11.5px; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
-                            Text { width: 34px; text: row.instances; font-size: 11px; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                height: 150px;
+
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    Image {
+                                        width: 100%;
+                                        height: 100%;
+                                        source: chart_image;
+                                        image-fit: fill;
+                                    }
+                                    chart_ta := TouchArea {
+                                        mouse-cursor: crosshair;
+                                        moved => {
+                                            if (self.width > 1px) {
+                                                root.chart_hover(self.mouse-x / self.width);
+                                            }
+                                        }
+                                        clicked => {
+                                            if (self.width > 1px) {
+                                                root.chart_click(self.mouse-x / self.width);
+                                            }
+                                        }
+                                        changed has-hover => {
+                                            if (!self.has-hover) {
+                                                root.chart_hover(-1.0);
+                                            }
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    width: 56px;
+                                    alignment: space-between;
+                                    Text { text: y_max_label; font-size: 10px; color: text_muted; }
+                                    Text { text: y_mid_label; font-size: 10px; color: text_muted; }
+                                    Text { text: y_zero_label; font-size: 10px; color: text_muted; }
+                                }
+                            }
+
+                            // Per-Disk selector strip
+                            if active_tab == 2 && disk_devices.length > 0 : HorizontalLayout {
+                                spacing: 6px;
+                                PillButton {
+                                    label: "All Disks";
+                                    active: selected_disk == "";
+                                    card_bg: card_bg;
+                                    border_col: border_col;
+                                    text_main: text_main;
+                                    accent: accent;
+                                    clicked => { root.select_disk(""); }
+                                }
+                                for d in disk_devices : PillButton {
+                                    label: d;
+                                    active: selected_disk == d;
+                                    card_bg: card_bg;
+                                    border_col: border_col;
+                                    text_main: text_main;
+                                    accent: accent;
+                                    clicked => { root.select_disk(d); }
+                                }
+                            }
+
+                            // Per-NIC selector strip
+                            if active_tab == 3 && net_devices.length > 0 : HorizontalLayout {
+                                spacing: 6px;
+                                PillButton {
+                                    label: "All Adapters";
+                                    active: selected_net_if == "";
+                                    card_bg: card_bg;
+                                    border_col: border_col;
+                                    text_main: text_main;
+                                    accent: accent;
+                                    clicked => { root.select_net_if(""); }
+                                }
+                                for n in net_devices : PillButton {
+                                    label: n;
+                                    active: selected_net_if == n;
+                                    card_bg: card_bg;
+                                    border_col: border_col;
+                                    text_main: text_main;
+                                    accent: accent;
+                                    clicked => { root.select_net_if(n); }
+                                }
+                            }
+
+                            // GPU Telemetry Strip
+                            if active_tab == 4 && gpu_strip_visible : HorizontalLayout {
+                                spacing: 6px;
+                                if gpu_count > 1 : PillButton {
+                                    label: "GPU " + (selected_gpu_idx + 1) + "/" + gpu_count;
+                                    active: true;
+                                    card_bg: card_bg;
+                                    border_col: border_col;
+                                    text_main: text_main;
+                                    accent: accent;
+                                    clicked => { root.cycle_gpu(); }
+                                }
+                                if gpu_name != "" : InfoChip { label: "GPU"; value: gpu_name; chip_bg: chip_bg; border_col: border_col; text_main: text_main; text_muted: text_muted; }
+                                if gpu_vram_text != "" : InfoChip { label: "VRAM"; value: gpu_vram_text; chip_bg: chip_bg; border_col: border_col; text_main: text_main; text_muted: text_muted; }
+                                if gpu_temp_text != "" : InfoChip { label: "Temp"; value: gpu_temp_text; chip_bg: chip_bg; border_col: border_col; text_main: text_main; text_muted: text_muted; }
+                                if gpu_power_text != "" : InfoChip { label: "Power"; value: gpu_power_text; chip_bg: chip_bg; border_col: border_col; text_main: text_main; text_muted: text_muted; }
+                                if gpu_clocks_text != "" : InfoChip { label: "Clocks"; value: gpu_clocks_text; chip_bg: chip_bg; border_col: border_col; text_main: text_main; text_muted: text_muted; }
+                                if gpu_fan_text != "" : InfoChip { label: "Fan"; value: gpu_fan_text; chip_bg: chip_bg; border_col: border_col; text_main: text_main; text_muted: text_muted; }
+                                if gpu_engines_text != "" : InfoChip { label: "Engines"; value: gpu_engines_text; chip_bg: chip_bg; border_col: border_col; text_main: text_main; text_muted: text_muted; }
+                            }
+                        }
+                    }
+
+                    // Live / Inspected Applications Table Card
+                    Rectangle {
+                        vertical-stretch: 1;
+                        border-radius: 10px;
+                        background: card_bg;
+                        border-width: 1px;
+                        border-color: border_col;
+
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 6px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: inspecting_moment
+                                        ? ("Top Applications at " + inspected_time_text)
+                                        : ("Live Applications (" + process_count + " processes)");
+                                    font-size: 12.5px;
+                                    font-weight: 600;
+                                    color: text_main;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                LineEdit {
+                                    width: 210px;
+                                    height: 26px;
+                                    placeholder-text: "Filter processes...";
+                                    font-size: 11.5px;
+                                    edited(txt) => { root.monitor_search_changed(txt); }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                height: 22px;
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                spacing: 8px;
+                                Text { horizontal-stretch: 3; text: "Application (click row to inspect)"; font-size: 10.5px; font-weight: 600; color: text_muted; vertical-alignment: center; }
+                                Text { width: 58px; text: "CPU"; font-size: 10.5px; font-weight: 600; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
+                                Text { width: 72px; text: "Memory"; font-size: 10.5px; font-weight: 600; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
+                                Text { width: 76px; text: "Disk"; font-size: 10.5px; font-weight: 600; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
+                                Text { width: 76px; text: "Network"; font-size: 10.5px; font-weight: 600; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
+                                Text { width: 56px; text: "GPU"; font-size: 10.5px; font-weight: 600; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
+                                Text { width: 68px; text: "VRAM"; font-size: 10.5px; font-weight: 600; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
+                                Text { width: 30px; text: "#"; font-size: 10.5px; font-weight: 600; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
+                            }
+
+                            Rectangle { height: 1px; background: border_col; }
+
+                            ListView {
+                                vertical-stretch: 1;
+                                for row in processes : Rectangle {
+                                    height: 28px;
+                                    border-radius: 5px;
+                                    background: inspector_open && inspector_binary_id == row.binary_id
+                                        ? accent.transparentize(0.86)
+                                        : transparent;
+
+                                    TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.open_inspector_process(row); }
+                                    }
+
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        spacing: 8px;
+
+                                        HorizontalLayout {
+                                            horizontal-stretch: 3;
+                                            spacing: 6px;
+                                            if row.has_icon : Image {
+                                                width: 16px;
+                                                height: 16px;
+                                                source: row.icon;
+                                                image-fit: contain;
+                                            }
+                                            Text {
+                                                text: row.name;
+                                                font-size: 11.5px;
+                                                font-weight: 600;
+                                                color: text_main;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: row.signer;
+                                                font-size: 10px;
+                                                color: row.is_signed ? #10B981 : #F59E0B;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            if row.is_net_blocked : Text {
+                                                text: "[NET BLOCKED]";
+                                                font-size: 9.5px;
+                                                font-weight: 700;
+                                                color: #EF4444;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        Text { width: 58px; text: row.cpu_text; font-size: 11px; color: text_main; horizontal-alignment: right; vertical-alignment: center; }
+                                        Text { width: 72px; text: row.mem_text; font-size: 11px; color: text_main; horizontal-alignment: right; vertical-alignment: center; }
+                                        Text { width: 76px; text: row.disk_text; font-size: 11px; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
+                                        Text { width: 76px; text: row.net_text; font-size: 11px; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
+                                        Text { width: 56px; text: row.gpu_text; font-size: 11px; color: text_main; horizontal-alignment: right; vertical-alignment: center; }
+                                        Text { width: 68px; text: row.vram_text; font-size: 11px; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
+                                        Text { width: 30px; text: row.instances; font-size: 10.5px; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // SCREEN 1: APPS
+                if active_screen == 1 : Rectangle {
+                    horizontal-stretch: 1;
+                    border-radius: 10px;
+                    background: card_bg;
+                    border-width: 1px;
+                    border-color: border_col;
+
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: "Tracked Binaries (" + binary_count + ")";
+                                font-size: 13px;
+                                font-weight: 600;
+                                color: text_main;
+                                vertical-alignment: center;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            LineEdit {
+                                width: 220px;
+                                height: 26px;
+                                placeholder-text: "Search apps or paths...";
+                                font-size: 11.5px;
+                                edited(txt) => { root.apps_search_changed(txt); }
+                            }
+                            PillButton {
+                                label: "Refresh";
+                                card_bg: card_bg;
+                                border_col: border_col;
+                                text_main: text_main;
+                                accent: accent;
+                                clicked => { root.refresh_apps(); }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            height: 22px;
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 8px;
+                            Text { horizontal-stretch: 2; text: "Application"; font-size: 10.5px; font-weight: 600; color: text_muted; vertical-alignment: center; }
+                            Text { horizontal-stretch: 3; text: "Executable Path"; font-size: 10.5px; font-weight: 600; color: text_muted; vertical-alignment: center; }
+                            Text { width: 130px; text: "Signer"; font-size: 10.5px; font-weight: 600; color: text_muted; vertical-alignment: center; }
+                            Text { width: 120px; text: "Last Seen"; font-size: 10.5px; font-weight: 600; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
+                        }
+
+                        Rectangle { height: 1px; background: border_col; }
+
+                        ListView {
+                            vertical-stretch: 1;
+                            for b in binaries : Rectangle {
+                                height: 30px;
+                                border-radius: 5px;
+                                background: inspector_open && inspector_binary_id == b.binary_id
+                                    ? accent.transparentize(0.86)
+                                    : transparent;
+
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.open_inspector_binary(b); }
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    spacing: 8px;
+                                    HorizontalLayout {
+                                        horizontal-stretch: 2;
+                                        spacing: 6px;
+                                        if b.has_icon : Image {
+                                            width: 16px;
+                                            height: 16px;
+                                            source: b.icon;
+                                            image-fit: contain;
+                                        }
+                                        Text { text: b.name; font-size: 11.5px; font-weight: 600; color: text_main; vertical-alignment: center; overflow: elide; }
+                                    }
+                                    Text { horizontal-stretch: 3; text: b.path; font-size: 11px; color: text_muted; vertical-alignment: center; overflow: elide; }
+                                    Text { width: 130px; text: b.signer; font-size: 10.5px; color: b.is_signed ? #10B981 : #F59E0B; vertical-alignment: center; overflow: elide; }
+                                    Text { width: 120px; text: b.last_seen; font-size: 10.5px; color: text_muted; horizontal-alignment: right; vertical-alignment: center; }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // SCREEN 2: EVENTS
+                if active_screen == 2 : Rectangle {
+                    horizontal-stretch: 1;
+                    border-radius: 10px;
+                    background: card_bg;
+                    border-width: 1px;
+                    border-color: border_col;
+
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            PillButton { label: "All"; active: event_severity_filter == 0; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.select_event_filter(0); } }
+                            PillButton { label: "Info"; active: event_severity_filter == 1; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.select_event_filter(1); } }
+                            PillButton { label: "Notice"; active: event_severity_filter == 2; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.select_event_filter(2); } }
+                            PillButton { label: "Warning"; active: event_severity_filter == 3; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.select_event_filter(3); } }
+                            PillButton { label: "Critical"; active: event_severity_filter == 4; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.select_event_filter(4); } }
+                            Rectangle { horizontal-stretch: 1; }
+                            PillButton { label: "+ Pin Moment"; active: true; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.pin_moment(); } }
+                            PillButton { label: "Refresh"; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.refresh_events(); } }
+                        }
+
+                        HorizontalLayout {
+                            height: 22px;
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 8px;
+                            Text { width: 130px; text: "Time"; font-size: 10.5px; font-weight: 600; color: text_muted; vertical-alignment: center; }
+                            Text { width: 70px; text: "Severity"; font-size: 10.5px; font-weight: 600; color: text_muted; vertical-alignment: center; }
+                            Text { width: 130px; text: "Type"; font-size: 10.5px; font-weight: 600; color: text_muted; vertical-alignment: center; }
+                            Text { horizontal-stretch: 1; text: "Summary"; font-size: 10.5px; font-weight: 600; color: text_muted; vertical-alignment: center; }
+                        }
+
+                        Rectangle { height: 1px; background: border_col; }
+
+                        ListView {
+                            vertical-stretch: 1;
+                            for ev in events : Rectangle {
+                                height: 28px;
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    spacing: 8px;
+                                    Text { width: 130px; text: ev.time_text; font-size: 11px; color: text_muted; vertical-alignment: center; }
+                                    Text {
+                                        width: 70px;
+                                        text: ev.severity;
+                                        font-size: 10.5px;
+                                        font-weight: 700;
+                                        color: ev.severity == "critical" ? #EF4444
+                                            : ev.severity == "warning" ? #F59E0B
+                                            : ev.severity == "notice" ? #38BDF8
+                                            : #10B981;
+                                        vertical-alignment: center;
+                                    }
+                                    Text { width: 130px; text: ev.event_type; font-size: 11px; color: text_main; vertical-alignment: center; overflow: elide; }
+                                    Text { horizontal-stretch: 1; text: ev.summary; font-size: 11px; color: text_main; vertical-alignment: center; overflow: elide; }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // SCREEN 3: ALERTS & RULES
+                if active_screen == 3 : VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 10px;
+
+                    Rectangle {
+                        border-radius: 10px;
+                        background: card_bg;
+                        border-width: 1px;
+                        border-color: border_col;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text { text: "Alert Configuration"; font-size: 13px; font-weight: 600; color: text_main; vertical-alignment: center; }
+                                Rectangle { horizontal-stretch: 1; }
+                                PillButton { label: alerts_enabled ? "Alerts: ON" : "Alerts: OFF"; active: alerts_enabled; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.toggle_alerts_enabled(); } }
+                                PillButton { label: alerts_dnd ? "DND: ON" : "DND: OFF"; active: alerts_dnd; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.toggle_alerts_dnd(); } }
+                                PillButton { label: alerts_native_toasts ? "Win Toasts: ON" : "Win Toasts: OFF"; active: alerts_native_toasts; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.toggle_alerts_native_toasts(); } }
+                                PillButton { label: "Save Alerts"; active: true; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.save_alerts(); } }
+                            }
+
+                            Rectangle { height: 1px; background: border_col; }
+
+                            ListView {
+                                height: 220px;
+                                for m in alert_modes : Rectangle {
+                                    height: 30px;
+                                    HorizontalLayout {
+                                        padding-left: 6px;
+                                        padding-right: 6px;
+                                        Text { horizontal-stretch: 1; text: m.label; font-size: 11.5px; color: text_main; vertical-alignment: center; }
+                                        PillButton {
+                                            label: m.mode == "show_alert" ? "Show Alert"
+                                                : m.mode == "log_only" ? "Log Only"
+                                                : "Disabled";
+                                            active: m.mode == "show_alert";
+                                            card_bg: card_bg;
+                                            border_col: border_col;
+                                            text_main: text_main;
+                                            accent: accent;
+                                            clicked => { root.cycle_alert_mode(m.key); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                        border-radius: 10px;
+                        background: card_bg;
+                        border-width: 1px;
+                        border-color: border_col;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+
+                            Text { text: "Active App Rules (Disable / Firewall Block)"; font-size: 13px; font-weight: 600; color: text_main; }
+                            Rectangle { height: 1px; background: border_col; }
+
+                            ListView {
+                                vertical-stretch: 1;
+                                for r in rules : Rectangle {
+                                    height: 30px;
+                                    HorizontalLayout {
+                                        padding-left: 6px;
+                                        padding-right: 6px;
+                                        spacing: 8px;
+                                        Text { width: 130px; text: r.name; font-size: 11.5px; font-weight: 600; color: text_main; vertical-alignment: center; overflow: elide; }
+                                        Text { width: 100px; text: r.action; font-size: 11px; font-weight: 600; color: #F59E0B; vertical-alignment: center; }
+                                        Text { horizontal-stretch: 1; text: r.path; font-size: 11px; color: text_muted; vertical-alignment: center; overflow: elide; }
+                                        PillButton {
+                                            label: "Remove";
+                                            card_bg: card_bg;
+                                            border_col: border_col;
+                                            text_main: text_main;
+                                            accent: accent;
+                                            custom_color: #EF4444;
+                                            clicked => { root.remove_rule(r.binary_id, r.action); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // SCREEN 4: SETTINGS
+                if active_screen == 4 : VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 10px;
+
+                    // Appearance Card (6 Themes + 6 Accents)
+                    Rectangle {
+                        border-radius: 10px;
+                        background: card_bg;
+                        border-width: 1px;
+                        border-color: border_col;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+                            Text { text: "Appearance (Synced with Full UI)"; font-size: 13px; font-weight: 700; color: text_main; }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                PillButton { horizontal-stretch: 1; label: "Midnight Indigo"; active: theme_idx == 0; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.select_theme(0); } }
+                                PillButton { horizontal-stretch: 1; label: "Obsidian Emerald"; active: theme_idx == 1; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.select_theme(1); } }
+                                PillButton { horizontal-stretch: 1; label: "Nord Frost"; active: theme_idx == 2; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.select_theme(2); } }
+                                PillButton { horizontal-stretch: 1; label: "Catppuccin Mocha"; active: theme_idx == 3; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.select_theme(3); } }
+                                PillButton { horizontal-stretch: 1; label: "Carbon OLED"; active: theme_idx == 4; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.select_theme(4); } }
+                                PillButton { horizontal-stretch: 1; label: "Daylight Clean"; active: theme_idx == 5; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.select_theme(5); } }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text { width: 55px; text: "Accent:"; font-size: 11px; color: text_muted; vertical-alignment: center; }
+                                PillButton { label: "Indigo"; active: accent_idx == 0; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: #7C83FF; clicked => { root.select_accent(0); } }
+                                PillButton { label: "Emerald"; active: accent_idx == 1; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: #10B981; clicked => { root.select_accent(1); } }
+                                PillButton { label: "Cyan"; active: accent_idx == 2; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: #06B6D4; clicked => { root.select_accent(2); } }
+                                PillButton { label: "Violet"; active: accent_idx == 3; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: #A855F7; clicked => { root.select_accent(3); } }
+                                PillButton { label: "Amber"; active: accent_idx == 4; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: #F59E0B; clicked => { root.select_accent(4); } }
+                                PillButton { label: "Rose"; active: accent_idx == 5; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: #F43F5E; clicked => { root.select_accent(5); } }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                        }
+                    }
+
+                    // Performance & Desktop Integration
+                    Rectangle {
+                        border-radius: 10px;
+                        background: card_bg;
+                        border-width: 1px;
+                        border-color: border_col;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+                            Text { text: "Performance, Tray & Startup"; font-size: 13px; font-weight: 700; color: text_main; }
+                            HorizontalLayout {
+                                Text { horizontal-stretch: 1; text: "Lite UI Renderer (CPU 0% GPU Gaming Mode vs FemtoVG GPU)"; font-size: 11.5px; color: text_muted; vertical-alignment: center; }
+                                PillButton { label: renderer_label + " (Switch & Restart)"; active: true; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.toggle_renderer(); } }
+                            }
+                            HorizontalLayout {
+                                Text { horizontal-stretch: 1; text: "Chart Refresh Rate (1 Hz / 15 / 30 / 60 fps)"; font-size: 11.5px; color: text_muted; vertical-alignment: center; }
+                                PillButton { label: fps_label; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.cycle_fps(); } }
+                            }
+                            HorizontalLayout {
+                                Text { horizontal-stretch: 1; text: "Close window to Windows System Tray"; font-size: 11.5px; color: text_muted; vertical-alignment: center; }
+                                PillButton { label: close_to_tray ? "Enabled" : "Disabled"; active: close_to_tray; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.toggle_close_to_tray(); } }
+                            }
+                            HorizontalLayout {
+                                Text { horizontal-stretch: 1; text: "Launch OpenControl Lite automatically at Windows startup"; font-size: 11.5px; color: text_muted; vertical-alignment: center; }
+                                PillButton { label: launch_at_startup ? "Enabled" : "Disabled"; active: launch_at_startup; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.toggle_launch_at_startup(); } }
+                            }
+                        }
+                    }
+
+                    // Telemetry & Service
+                    Rectangle {
+                        border-radius: 10px;
+                        background: card_bg;
+                        border-width: 1px;
+                        border-color: border_col;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+                            Text { text: "Telemetry, Service Health & Dual-UI"; font-size: 13px; font-weight: 700; color: text_main; }
+                            HorizontalLayout {
+                                Text { horizontal-stretch: 1; text: "Per-Device Disk & Network Metrics (Windows PDH + Topology)"; font-size: 11.5px; color: text_muted; vertical-alignment: center; }
+                                PillButton { label: per_device_metrics ? "Enabled" : "Disabled"; active: per_device_metrics; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.toggle_per_device_metrics(); } }
+                            }
+                            Text { text: "Service: " + service_version + " · Uptime: " + service_uptime + " · " + service_rows; font-size: 11px; color: text_main; overflow: elide; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text { horizontal-stretch: 1; text: "Data Dir: " + service_data_dir; font-size: 11px; color: text_muted; vertical-alignment: center; overflow: elide; }
+                                PillButton { label: "Open Data Folder"; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.open_data_folder(); } }
+                                if can_switch_full_ui : PillButton { label: "Switch to Full UI"; active: true; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.switch_to_full_ui(); } }
+                            }
+                        }
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+                }
+
+                // RIGHT COLLAPSIBLE APP INSPECTOR
+                if inspector_open : Rectangle {
+                    width: 290px;
+                    border-radius: 10px;
+                    background: card_bg;
+                    border-width: 1px;
+                    border-color: border_col;
+
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 7px;
+
+                        HorizontalLayout {
+                            Text {
+                                horizontal-stretch: 1;
+                                text: inspector_name;
+                                font-size: 13.5px;
+                                font-weight: 700;
+                                color: text_main;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            PillButton { label: "×"; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.close_inspector(); } }
+                        }
+
+                        Text {
+                            text: inspector_signer;
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: inspector_is_signed ? #10B981 : #F59E0B;
+                            overflow: elide;
+                        }
+
+                        Text { text: inspector_path; font-size: 10.5px; color: text_muted; wrap: word-wrap; }
+
+                        if inspector_live_stats != "" : Text {
+                            text: inspector_live_stats;
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: accent;
+                            wrap: word-wrap;
+                        }
+
+                        // Binary Detail Metadata
+                        if inspector_company != "" : Text { text: "Publisher: " + inspector_company; font-size: 10.5px; color: text_main; overflow: elide; }
+                        if inspector_version != "" || inspector_file_size != "" : Text {
+                            text: "Version: " + inspector_version + "   ·   Size: " + inspector_file_size;
+                            font-size: 10.5px;
+                            color: text_muted;
+                            overflow: elide;
+                        }
+                        if inspector_sha256 != "" : Text {
+                            text: "SHA-256: " + inspector_sha256;
+                            font-size: 9.5px;
+                            color: text_muted;
+                            overflow: elide;
+                        }
+
+                        Rectangle { height: 1px; background: border_col; }
+
+                        Text { text: "Process Controls"; font-size: 11.5px; font-weight: 700; color: text_main; }
+
+                        PillButton {
+                            label: "Kill Running Process(es)";
+                            card_bg: card_bg;
+                            border_col: border_col;
+                            text_main: text_main;
+                            accent: accent;
+                            custom_color: #EF4444;
+                            clicked => { root.inspector_kill(inspector_binary_id); }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            PillButton { horizontal-stretch: 1; label: "Low"; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.inspector_priority(inspector_binary_id, "low"); } }
+                            PillButton { horizontal-stretch: 1; label: "Normal"; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.inspector_priority(inspector_binary_id, "normal"); } }
+                            PillButton { horizontal-stretch: 1; label: "High"; card_bg: card_bg; border_col: border_col; text_main: text_main; accent: accent; clicked => { root.inspector_priority(inspector_binary_id, "high"); } }
+                        }
+
+                        PillButton {
+                            label: inspector_is_net_blocked ? "Unblock Network (Firewall)" : "Block Network (Firewall)";
+                            active: inspector_is_net_blocked;
+                            card_bg: card_bg;
+                            border_col: border_col;
+                            text_main: text_main;
+                            accent: accent;
+                            clicked => { root.inspector_toggle_network(inspector_binary_id, !inspector_is_net_blocked); }
+                        }
+
+                        PillButton {
+                            label: inspector_is_disabled ? "Re-enable Application" : "Disable & Auto-Block";
+                            active: inspector_is_disabled;
+                            card_bg: card_bg;
+                            border_col: border_col;
+                            text_main: text_main;
+                            accent: accent;
+                            clicked => { root.inspector_toggle_disable(inspector_binary_id, !inspector_is_disabled); }
+                        }
+
+                        if inspector_path != "" : PillButton {
+                            label: "Open File Location";
+                            card_bg: card_bg;
+                            border_col: border_col;
+                            text_main: text_main;
+                            accent: accent;
+                            clicked => { root.open_path_folder(inspector_path); }
+                        }
+
+                        Rectangle { height: 1px; background: border_col; }
+                        Text { text: "Recent Binary Events"; font-size: 11px; font-weight: 700; color: text_main; }
+
+                        ListView {
+                            vertical-stretch: 1;
+                            for ev in inspector_events : Rectangle {
+                                height: 24px;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Text { width: 58px; text: ev.time_text; font-size: 9.5px; color: text_muted; vertical-alignment: center; overflow: elide; }
+                                    Text { horizontal-stretch: 1; text: ev.summary; font-size: 10px; color: text_main; vertical-alignment: center; overflow: elide; }
+                                }
+                            }
                         }
                     }
                 }
