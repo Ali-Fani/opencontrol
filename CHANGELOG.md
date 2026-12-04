@@ -5,6 +5,15 @@ All notable changes to OpenControl will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.4] - 2026-12-04
+
+### Changed
+- **Zero-visual-loss chart GPU & CPU rendering optimizations (#10)**:
+  - Replaced `canvas.saveLayer` + `BlendMode.dstIn` in `_SteppedTimelinePainter` with a lightweight 28px surface-color left-edge gradient overlay, eliminating full-chart offscreen GPU framebuffer passes on every repaint.
+  - Added spike-preserving sub-pixel column decimation (`decimateChartPoints`) and raised the Bezier corner threshold (`dx >= 4.0 && |dy| >= 3.0`) to avoid tessellating thousands of invisible sub-pixel curves.
+  - Cached axis `TextPainter`s and chart heat-gradient `Shader`s across frames.
+  - Isolated `MonitorScreen` metric cards and process table with `RepaintBoundary` and paused live process table rebuilds/sorting when the window is minimized or hidden.
+
 ## [0.4.3] - 2026-12-04
 
 ### Added
