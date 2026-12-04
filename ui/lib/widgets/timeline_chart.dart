@@ -562,6 +562,8 @@ class _TimelineChartState extends State<TimelineChart>
                               peakHeatColor: peakHeat,
                               isPercentMetric: isPercentMetric,
                               isDark: isDark,
+                              surfaceColor: theme.cardTheme.color ??
+                                  theme.colorScheme.surface,
                               textColor: theme.colorScheme.onSurfaceVariant,
                               gridColor:
                                   theme.dividerTheme.color ?? Colors.white12,
@@ -1010,6 +1012,52 @@ class _TooltipMetricRow extends StatelessWidget {
   }
 }
 
+/// Compacts dense sub-pixel chart points (`dx < minDx`) while preserving
+/// vertical peaks/spikes (lowest `dy`, since `y = 0` is the top of the plot).
+@visibleForTesting
+List<Offset> decimateChartPoints(
+  List<Offset> points, {
+  double minDx = 1.0,
+}) {
+  if (points.length <= 2 || minDx <= 0) return points;
+  final out = <Offset>[points.first];
+  var bucketStartX = points.first.dx;
+  var minYPoint = points.first;
+  var maxYPoint = points.first;
+  var lastPoint = points.first;
+
+  void flushBucket() {
+    if (minYPoint != out.last && (minYPoint.dy - out.last.dy).abs() > 0.25) {
+      out.add(minYPoint);
+    }
+    if (maxYPoint != out.last &&
+        maxYPoint != minYPoint &&
+        (maxYPoint.dy - out.last.dy).abs() > 0.25) {
+      out.add(maxYPoint);
+    }
+    if (lastPoint != out.last) {
+      out.add(lastPoint);
+    }
+  }
+
+  for (var i = 1; i < points.length; i++) {
+    final p = points[i];
+    if (p.dx - bucketStartX < minDx) {
+      if (p.dy < minYPoint.dy) minYPoint = p;
+      if (p.dy > maxYPoint.dy) maxYPoint = p;
+      lastPoint = p;
+    } else {
+      flushBucket();
+      bucketStartX = p.dx;
+      minYPoint = p;
+      maxYPoint = p;
+      lastPoint = p;
+    }
+  }
+  flushBucket();
+  return out;
+}
+
 class _SteppedTimelinePainter extends CustomPainter {
   _SteppedTimelinePainter({
     required this.samples,
@@ -1025,6 +1073,7 @@ class _SteppedTimelinePainter extends CustomPainter {
     required this.peakHeatColor,
     required this.isPercentMetric,
     required this.isDark,
+    required this.surfaceColor,
     required this.textColor,
     required this.gridColor,
     required this.valueOf,
@@ -1052,6 +1101,7 @@ class _SteppedTimelinePainter extends CustomPainter {
   final Color peakHeatColor;
   final bool isPercentMetric;
   final bool isDark;
+  final Color surfaceColor;
   final Color textColor;
   final Color gridColor;
   final double Function(SystemSample) valueOf;
@@ -1064,6 +1114,42 @@ class _SteppedTimelinePainter extends CustomPainter {
   final double rightPad;
   final double topPad;
   final double bottomPad;
+
+  static final Map<String, TextPainter> _textCache = <String, TextPainter>{};
+  static Rect? _cachedShaderRect;
+  static double? _cachedMidFrac;
+  static double? _cachedPeakFrac;
+  static int? _cachedAccentArgb;
+  static int? _cachedMidArgb;
+  static int? _cachedPeakArgb;
+  static Shader? _cachedFillShader;
+  static Shader? _cachedStrokeShader;
+
+  static TextPainter _cachedText(
+    String text,
+    Color color, {
+    FontWeight fontWeight = FontWeight.w400,
+  }) {
+    final key = '$text|${color.toARGB32()}|${fontWeight.value}';
+    final existing = _textCache[key];
+    if (existing != null) return existing;
+    if (_textCache.length >= 48) {
+      _textCache.clear();
+    }
+    final tp = TextPainter(
+      text: TextSpan(
+        text: text,
+        style: TextStyle(
+          color: color,
+          fontSize: 10,
+          fontWeight: fontWeight,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    _textCache[key] = tp;
+    return tp;
+  }
 
   int _tickStepMs(double spanMs) {
     if (spanMs <= 45 * 1000) return 5 * 1000;
@@ -1093,7 +1179,7 @@ class _SteppedTimelinePainter extends CustomPainter {
       return;
     }
     final r = math.min(3.5, math.min(dx.abs() * 0.35, dy.abs() * 0.45));
-    if (r < 0.6) {
+    if (dx.abs() < 4.0 || dy.abs() < 3.0 || r < 0.6) {
       linePath.lineTo(nextX, prevY);
       linePath.lineTo(nextX, nextY);
       fillPath.lineTo(nextX, prevY);
@@ -1141,17 +1227,11 @@ class _SteppedTimelinePainter extends CustomPainter {
       );
 
       final labelVal = maxY * frac;
-      final tp = TextPainter(
-        text: TextSpan(
-          text: formatY(labelVal),
-          style: TextStyle(
-            color: textColor,
-            fontSize: 10,
-            fontWeight: FontWeight.w500,
-          ),
-        ),
-        textDirection: TextDirection.ltr,
-      )..layout();
+      final tp = _cachedText(
+        formatY(labelVal),
+        textColor,
+        fontWeight: FontWeight.w500,
+      );
       tp.paint(canvas, Offset(rightEdgeX + 8, y - tp.height / 2));
     }
 
@@ -1164,48 +1244,47 @@ class _SteppedTimelinePainter extends CustomPainter {
     final firstTick = ((viewStartMs / tickStep).ceil()) * tickStep;
     for (var ts = firstTick; ts <= viewEndMs; ts += tickStep) {
       final x = xForTs(ts);
-      final tp = TextPainter(
-        text: TextSpan(
-          text: Formatters.timeMs(ts),
-          style: TextStyle(color: textColor, fontSize: 10),
-        ),
-        textDirection: TextDirection.ltr,
-      )..layout();
+      final tp = _cachedText(Formatters.timeMs(ts), textColor);
       tp.paint(canvas, Offset(x - tp.width / 2, bottomY + 6));
     }
     canvas.restore();
 
     if (samples.isEmpty) return;
 
-    // Plot area with soft left-edge fade mask
+    // Plot area with lightweight left-edge surface-fade overlay (no offscreen FBO)
     final plotClip =
         Rect.fromLTRB(leftPad, topPad - 10, rightEdgeX + 10, bottomY + 2);
-    canvas.saveLayer(plotClip, Paint());
+    canvas.save();
     canvas.clipRect(plotClip);
 
-    final linePath = Path();
-    final fillPath = Path();
-
-    final firstX = xForTs(samples.first.tsMs);
-    var prevX = firstX;
-    var prevY = yForVal(valueOf(samples.first));
-    linePath.moveTo(firstX, prevY);
-    fillPath.moveTo(firstX, bottomY);
-    fillPath.lineTo(firstX, prevY);
-
-    var lastX = firstX;
-    for (var i = 1; i < samples.length; i++) {
+    final rawPoints = <Offset>[];
+    for (var i = 0; i < samples.length; i++) {
       final isLast = i == samples.length - 1;
       final rawVal = valueOf(samples[i]);
       final val = (isLast && isLive && animatedLiveVal != null)
           ? animatedLiveVal!
           : rawVal;
-      final x = xForTs(samples[i].tsMs);
-      final y = yForVal(val);
-      _appendRoundedStep(linePath, fillPath, prevX, prevY, x, y);
-      prevX = x;
-      prevY = y;
-      lastX = x;
+      rawPoints.add(Offset(xForTs(samples[i].tsMs), yForVal(val)));
+    }
+    final plotPoints = decimateChartPoints(rawPoints, minDx: 1.0);
+
+    final linePath = Path();
+    final fillPath = Path();
+
+    final firstPoint = plotPoints.first;
+    var prevX = firstPoint.dx;
+    var prevY = firstPoint.dy;
+    linePath.moveTo(prevX, prevY);
+    fillPath.moveTo(prevX, bottomY);
+    fillPath.lineTo(prevX, prevY);
+
+    var lastX = prevX;
+    for (var i = 1; i < plotPoints.length; i++) {
+      final p = plotPoints[i];
+      _appendRoundedStep(linePath, fillPath, prevX, prevY, p.dx, p.dy);
+      prevX = p.dx;
+      prevY = p.dy;
+      lastX = p.dx;
     }
 
     if (isLive && lastX < rightEdgeX) {
@@ -1224,12 +1303,21 @@ class _SteppedTimelinePainter extends CustomPainter {
     final double peakThreshold = isPercentMetric ? 75.0 : maxY * 0.85;
     final double midFrac = (midThreshold / maxY).clamp(0.05, 0.96);
     final double peakFrac = (peakThreshold / maxY).clamp(midFrac + 0.02, 0.99);
-    // Shader runs bottomCenter (0.0) -> topCenter (1.0)
-    final heatStops = <double>[0.0, midFrac, peakFrac, 1.0];
 
-    final fillPaint = Paint()
-      ..isAntiAlias = true
-      ..shader = LinearGradient(
+    if (_cachedShaderRect != plotRect ||
+        _cachedMidFrac != midFrac ||
+        _cachedPeakFrac != peakFrac ||
+        _cachedAccentArgb != accentColor.toARGB32() ||
+        _cachedMidArgb != midHeatColor.toARGB32() ||
+        _cachedPeakArgb != peakHeatColor.toARGB32()) {
+      final heatStops = <double>[0.0, midFrac, peakFrac, 1.0];
+      _cachedShaderRect = plotRect;
+      _cachedMidFrac = midFrac;
+      _cachedPeakFrac = peakFrac;
+      _cachedAccentArgb = accentColor.toARGB32();
+      _cachedMidArgb = midHeatColor.toARGB32();
+      _cachedPeakArgb = peakHeatColor.toARGB32();
+      _cachedFillShader = LinearGradient(
         begin: Alignment.bottomCenter,
         end: Alignment.topCenter,
         stops: heatStops,
@@ -1240,16 +1328,7 @@ class _SteppedTimelinePainter extends CustomPainter {
           Formatters.withOpacityCompat(peakHeatColor, 0.44),
         ],
       ).createShader(plotRect);
-
-    canvas.drawPath(fillPath, fillPaint);
-
-    final strokePaint = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.75
-      ..strokeCap = StrokeCap.round
-      ..strokeJoin = StrokeJoin.round
-      ..isAntiAlias = true
-      ..shader = LinearGradient(
+      _cachedStrokeShader = LinearGradient(
         begin: Alignment.bottomCenter,
         end: Alignment.topCenter,
         stops: heatStops,
@@ -1260,27 +1339,36 @@ class _SteppedTimelinePainter extends CustomPainter {
           peakHeatColor,
         ],
       ).createShader(plotRect);
+    }
+
+    final fillPaint = Paint()
+      ..isAntiAlias = true
+      ..shader = _cachedFillShader;
+    canvas.drawPath(fillPath, fillPaint);
+
+    final strokePaint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.75
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round
+      ..isAntiAlias = true
+      ..shader = _cachedStrokeShader;
     canvas.drawPath(linePath, strokePaint);
 
-    // Soft left-edge fade (dissolves smoothly off the left edge)
+    // Soft left-edge fade overlay matching the card background (zero saveLayer)
     final fadeWidth = math.min(28.0, chartW * 0.08);
+    final fadeRect =
+        Rect.fromLTWH(leftPad, topPad - 10, fadeWidth, chartH + 12);
     final fadePaint = Paint()
-      ..blendMode = BlendMode.dstIn
       ..shader = LinearGradient(
         begin: Alignment.centerLeft,
         end: Alignment.centerRight,
-        colors: const [
-          Color(0x00FFFFFF),
-          Color(0xFFFFFFFF),
-          Color(0xFFFFFFFF),
+        colors: [
+          surfaceColor,
+          surfaceColor.withValues(alpha: 0.0),
         ],
-        stops: [
-          0.0,
-          (fadeWidth / (chartW + 10)).clamp(0.02, 0.15),
-          1.0,
-        ],
-      ).createShader(plotClip);
-    canvas.drawRect(plotClip, fadePaint);
+      ).createShader(fadeRect);
+    canvas.drawRect(fadeRect, fadePaint);
     canvas.restore();
 
     // Live glowing dot at right edge (outside fade mask so it stays crisp)
@@ -1419,7 +1507,8 @@ class _SteppedTimelinePainter extends CustomPainter {
         oldDelegate.hoverX != hoverX ||
         oldDelegate.dragCurrentX != dragCurrentX ||
         oldDelegate.pins != pins ||
-        oldDelegate.isDark != isDark;
+        oldDelegate.isDark != isDark ||
+        oldDelegate.surfaceColor != surfaceColor;
   }
 }
 

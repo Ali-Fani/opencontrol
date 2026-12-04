@@ -31,12 +31,37 @@ class MonitorScreen extends StatefulWidget {
   State<MonitorScreen> createState() => _MonitorScreenState();
 }
 
-class _MonitorScreenState extends State<MonitorScreen> {
+class _MonitorScreenState extends State<MonitorScreen>
+    with WidgetsBindingObserver {
   String _search = '';
   _SortMode _sortMode = _SortMode.activeMetric;
   _AppSortColumn _sortColumn = _AppSortColumn.cpu;
   bool _sortAsc = false;
   SystemSample? _hoveredSample;
+  bool _windowHidden = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final hidden = state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.detached;
+    if (hidden != _windowHidden && mounted) {
+      setState(() => _windowHidden = hidden);
+    }
+  }
 
   String _activeMetricLabel(MonitorTab tab) {
     return switch (tab) {
@@ -323,21 +348,24 @@ class _MonitorScreenState extends State<MonitorScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  _MetricSelectorRow(
-                    latest: sysLatest,
-                    overrideDiskRead: hasSelectedDisk ? selectedDiskRead : null,
-                    overrideDiskWrite:
-                        hasSelectedDisk ? selectedDiskWrite : null,
-                    hasSelectedDisk: hasSelectedDisk,
-                    overrideNetRx: hasSelectedIf ? selectedNetRx : null,
-                    overrideNetTx: hasSelectedIf ? selectedNetTx : null,
-                    hasSelectedIf: hasSelectedIf,
-                    gpuUtilPct: gpuUtilPct,
-                    gpuTempC: gpuTempC,
-                    gpuVramUsedBytes: gpuVramUsed,
-                    gpuVramTotalBytes: gpuVramTotal,
-                    activeTab: ctrl.activeTab,
-                    onSelect: _onMetricTabSelected,
+                  RepaintBoundary(
+                    child: _MetricSelectorRow(
+                      latest: sysLatest,
+                      overrideDiskRead:
+                          hasSelectedDisk ? selectedDiskRead : null,
+                      overrideDiskWrite:
+                          hasSelectedDisk ? selectedDiskWrite : null,
+                      hasSelectedDisk: hasSelectedDisk,
+                      overrideNetRx: hasSelectedIf ? selectedNetRx : null,
+                      overrideNetTx: hasSelectedIf ? selectedNetTx : null,
+                      hasSelectedIf: hasSelectedIf,
+                      gpuUtilPct: gpuUtilPct,
+                      gpuTempC: gpuTempC,
+                      gpuVramUsedBytes: gpuVramUsed,
+                      gpuVramTotalBytes: gpuVramTotal,
+                      activeTab: ctrl.activeTab,
+                      onSelect: _onMetricTabSelected,
+                    ),
                   ),
                   SizedBox(height: gap),
                   Card(
@@ -495,9 +523,12 @@ class _MonitorScreenState extends State<MonitorScreen> {
                   ),
                   SizedBox(height: gap),
                   Expanded(
-                    child: Card(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                    child: RepaintBoundary(
+                      child: Card(
+                        child: _windowHidden
+                            ? const SizedBox.shrink()
+                            : Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
                           Padding(
                             padding: EdgeInsets.symmetric(
@@ -599,6 +630,7 @@ class _MonitorScreenState extends State<MonitorScreen> {
                           ),
                         ],
                       ),
+                    ),
                     ),
                   ),
                 ],

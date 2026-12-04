@@ -1064,4 +1064,19 @@ void main() {
       expect(find.byType(TimelineChart), findsOneWidget);
     }
   });
+
+  test('decimateChartPoints compacts dense points while preserving spikes', () {
+    final points = <Offset>[];
+    for (var i = 0; i < 1200; i++) {
+      // 1,200 points squeezed into 300px (0.25px apart), with a sharp spike at i == 500
+      final x = i * 0.25;
+      final y = i == 500 ? 5.0 : 100.0;
+      points.add(Offset(x, y));
+    }
+
+    final decimated = decimateChartPoints(points, minDx: 1.0);
+    expect(decimated.length, lessThan(450));
+    // Verify the spike (dy == 5.0) was preserved
+    expect(decimated.any((p) => p.dy == 5.0), isTrue);
+  });
 }
