@@ -924,7 +924,9 @@ async fn bind_service_listener(
 
 #[cfg(test)]
 mod tests {
-    use super::{bind_service_listener, scrub_windows_paths, write_auth_token_atomically};
+    use super::{
+        BinaryCache, bind_service_listener, scrub_windows_paths, write_auth_token_atomically,
+    };
 
     #[test]
     fn scrub_windows_paths_redacts_usernames() {
@@ -1008,6 +1010,8 @@ mod tests {
             net_rx_bps: 0,
             net_tx_bps: 0,
             gpu_pct: None,
+            gpu_vram_bytes: None,
+            gpu_shared_bytes: None,
             is_app: false,
             metadata: meta,
         };
