@@ -5,6 +5,11 @@ All notable changes to OpenControl will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-04
+
+### Fixed
+- **Installer & auto-updater `Access is denied` (code 5) when replacing elevated `opencontrol-service.exe`**: Both the Inno Setup installer (`StopRunningOpenControl`) and the in-app updater (`UpdateService.downloadAndInstall`) now send an authenticated `POST /api/v1/service/shutdown` request and wait for `opencontrol-service.exe` to exit cleanly before replacing files, avoiding UAC `taskkill` failures when the service is running as Administrator.
+
 ## [0.4.0] - 2026-12-04
 
 ### Added
