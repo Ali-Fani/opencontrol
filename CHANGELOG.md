@@ -5,6 +5,12 @@ All notable changes to OpenControl will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] - 2026-12-04
+
+### Fixed
+- **History API `TimeoutException` (`OPENCONTROL-2`, `OPENCONTROL-4`)**: Increased `OpenControlApiClient` timeout for `/history/system`, `/history/disks`, `/history/network-interfaces`, `/history/gpus`, and `/history/apps` from 6s to 20s, and added a single automatic retry on transient `TimeoutException` in `MonitorController._fetchHistoryAndPins` and `MonitorController.inspectMoment`.
+- **`401 Unauthorized` retry hardening (`OPENCONTROL-3`)**: Added a 150ms pause before reloading `auth.token` and retrying `401` responses in `_getJson`, `_postJson`, and `_putJson` so mid-restart token rotation completes cleanly.
+
 ## [0.4.1] - 2026-12-04
 
 ### Fixed
