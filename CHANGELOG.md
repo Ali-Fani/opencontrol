@@ -5,6 +5,15 @@ All notable changes to OpenControl will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.3] - 2026-12-04
+
+### Added
+- **Gaming Mode (Disable Hardware Acceleration) & Low-Power GPU Preference (#9)**: Added a **Disable hardware acceleration (Gaming Mode)** toggle in **Settings → General** (with 1-click **Restart OpenControl**) that sets Flutter's `enable-software-rendering` switch in `main.cpp` for `0%` UI GPU usage and `~0 MB` VRAM, and defaults hardware-accelerated launches to `GpuPreference::LowPowerPreference` on dual-GPU systems.
+- **Configurable Chart Refresh Rate (#7)**: Added **Chart refresh rate** selector (`1 Hz Gaming / Power Saver`, `15 fps Balanced` default, `30 fps Smooth`, `Native 60+ fps`) in **Settings → General**, persisted to `ui_settings.json`.
+
+### Changed
+- **`TimelineChart` GPU & CPU optimizations (#7)**: Added adaptive frame pacing with `< 0.5px` horizontal pixel-threshold skipping, automatic `WidgetsBindingObserver` ticker pause when minimized/hidden, and `RepaintBoundary` decoupling of `_MiniScrubberPainter` and range timestamps from the live animation ticker.
+
 ## [0.4.2] - 2026-12-04
 
 ### Fixed
