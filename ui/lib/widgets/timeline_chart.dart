@@ -6,6 +6,7 @@ import 'package:flutter/scheduler.dart';
 
 import '../models/models.dart';
 import '../state/monitor_controller.dart';
+import '../state/settings_controller.dart';
 import '../state/theme_controller.dart';
 import '../utils/formatters.dart';
 import 'app_icon.dart';
@@ -33,6 +34,7 @@ class TimelineChart extends StatefulWidget {
     this.onSampleHovered,
     this.loadHoverApps,
     this.height = 240,
+    this.refreshMode = ChartRefreshMode.balanced,
   });
 
   final List<SystemSample> samples;
@@ -55,17 +57,23 @@ class TimelineChart extends StatefulWidget {
   final void Function(SystemSample? sample)? onSampleHovered;
   final Future<List<AppAggregate>> Function(int tsMs)? loadHoverApps;
   final double height;
+  final ChartRefreshMode refreshMode;
 
   @override
   State<TimelineChart> createState() => _TimelineChartState();
 }
 
 class _TimelineChartState extends State<TimelineChart>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   final ValueNotifier<Offset?> _hoverPos = ValueNotifier<Offset?>(null);
   final ValueNotifier<double> _liveTick = ValueNotifier<double>(0.0);
   final ValueNotifier<int> _hoverAppsTick = ValueNotifier<int>(0);
   late final Ticker _ticker;
+
+  bool _appHidden = false;
+  double _lastEmitElapsedMs = -1000.0;
+  double _lastEmitWindowEndMs = 0.0;
+  double _lastChartWidth = 600.0;
 
   Timer? _hoverFetchDebounce;
   int? _hoverRequestedBucket;
@@ -94,17 +102,45 @@ class _TimelineChartState extends State<TimelineChart>
   static const double _topPad = 16;
   static const double _bottomPad = 24;
 
+  bool get _shouldRunTicker =>
+      widget.isLive &&
+      !_appHidden &&
+      widget.refreshMode != ChartRefreshMode.powerSaver;
+
+  void _syncTickerState() {
+    if (_shouldRunTicker && !_ticker.isActive) {
+      _baseWallMs = DateTime.now().millisecondsSinceEpoch.toDouble();
+      _lastElapsedMs = 0.0;
+      _lastEmitElapsedMs = -1000.0;
+      _syncClockOffset(snap: true);
+      _ticker.start();
+    } else if (!_shouldRunTicker && _ticker.isActive) {
+      _ticker.stop();
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _syncClockOffset(snap: true);
     if (widget.samples.isNotEmpty) {
       _animatedLiveVal = _valueFor(widget.samples.last);
       _hasAnimatedLiveVal = true;
     }
     _ticker = createTicker(_onTick);
-    if (widget.isLive) {
-      _ticker.start();
+    _syncTickerState();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final hidden = state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.detached;
+    if (hidden != _appHidden) {
+      _appHidden = hidden;
+      _syncTickerState();
     }
   }
 
@@ -148,8 +184,9 @@ class _TimelineChartState extends State<TimelineChart>
       _animatedMaxY += (targetMax - _animatedMaxY) * alphaY;
     }
 
+    var targetVal = _animatedLiveVal;
     if (widget.samples.isNotEmpty) {
-      final targetVal = _valueFor(widget.samples.last);
+      targetVal = _valueFor(widget.samples.last);
       if (!_hasAnimatedLiveVal) {
         _animatedLiveVal = targetVal;
         _hasAnimatedLiveVal = true;
@@ -160,6 +197,25 @@ class _TimelineChartState extends State<TimelineChart>
       }
     }
 
+    final targetFps = widget.refreshMode.targetFps;
+    final minIntervalMs = targetFps > 0 ? (1000.0 / targetFps) : 0.0;
+    final sinceEmitMs = elapsedMs - _lastEmitElapsedMs;
+    if (minIntervalMs > 0.0 && sinceEmitMs < minIntervalMs) {
+      return;
+    }
+
+    final spanMs = math.max(5000.0, wEnd - wStart);
+    final pixelShift =
+        ((_currentLiveEndMs - _lastEmitWindowEndMs).abs() / spanMs) *
+            _lastChartWidth;
+    final ySettled = (_animatedMaxY - targetMax).abs() < 0.05;
+    final valSettled = (_animatedLiveVal - targetVal).abs() < 0.05;
+    if (pixelShift < 0.5 && ySettled && valSettled && sinceEmitMs < 950.0) {
+      return;
+    }
+
+    _lastEmitElapsedMs = elapsedMs;
+    _lastEmitWindowEndMs = _currentLiveEndMs;
     _liveTick.value = _currentLiveEndMs;
   }
 
@@ -171,11 +227,21 @@ class _TimelineChartState extends State<TimelineChart>
     final oldRefTs = oldWidget.liveReferenceTsMs ??
         (oldWidget.samples.isNotEmpty ? oldWidget.samples.last.tsMs : null);
     if (newRefTs != null && newRefTs != oldRefTs) {
-      _syncClockOffset();
+      _syncClockOffset(
+          snap: widget.refreshMode == ChartRefreshMode.powerSaver);
+      _lastEmitElapsedMs = -1000.0;
     }
     if (widget.activeTab != oldWidget.activeTab) {
       _hoverRequestedBucket = null;
       _hoverApps = const [];
+      final (wStart, wEnd) = _liveWindow;
+      _animatedMaxY = _computeMaxY(_visibleSamplesFor(wStart, wEnd));
+      if (widget.samples.isNotEmpty) {
+        _animatedLiveVal = _valueFor(widget.samples.last);
+        _hasAnimatedLiveVal = true;
+      }
+    }
+    if (widget.refreshMode == ChartRefreshMode.powerSaver && widget.isLive) {
       final (wStart, wEnd) = _liveWindow;
       _animatedMaxY = _computeMaxY(_visibleSamplesFor(wStart, wEnd));
       if (widget.samples.isNotEmpty) {
@@ -190,18 +256,12 @@ class _TimelineChartState extends State<TimelineChart>
       _hoverApps = const [];
       _loadingHoverApps = false;
     }
-    if (widget.isLive && !_ticker.isActive) {
-      _baseWallMs = DateTime.now().millisecondsSinceEpoch.toDouble();
-      _lastElapsedMs = 0.0;
-      _syncClockOffset(snap: true);
-      _ticker.start();
-    } else if (!widget.isLive && _ticker.isActive) {
-      _ticker.stop();
-    }
+    _syncTickerState();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _hoverFetchDebounce?.cancel();
     _ticker.dispose();
     _hoverPos.dispose();
@@ -343,32 +403,34 @@ class _TimelineChartState extends State<TimelineChart>
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
+    final ocColors = theme.extension<OpenControlColors>();
+    final midHeat = ocColors?.chartMidHeat ?? const Color(0xFFF59E0B);
+    final peakHeat = ocColors?.chartPeakHeat ?? const Color(0xFFF43F5E);
+    final isPercentMetric = widget.activeTab == MonitorTab.cpu ||
+        widget.activeTab == MonitorTab.memory ||
+        widget.activeTab == MonitorTab.gpu;
+    final (scrubberViewStart, scrubberViewEnd) = _liveWindow;
+    final (rangeStart, rangeEnd) = _liveRange;
 
-    return ListenableBuilder(
-      listenable: Listenable.merge([_liveTick, _hoverPos, _hoverAppsTick]),
-      builder: (context, _) {
-        final (viewStart, viewEnd) = _liveWindow;
-        final (rangeStart, rangeEnd) = _liveRange;
-        final visible = _visibleSamplesFor(viewStart, viewEnd);
-        final maxY = widget.isLive ? _animatedMaxY : _computeMaxY(visible);
-        final hoverOffset = _hoverPos.value;
-        final ocColors = theme.extension<OpenControlColors>();
-        final midHeat = ocColors?.chartMidHeat ?? const Color(0xFFF59E0B);
-        final peakHeat = ocColors?.chartPeakHeat ?? const Color(0xFFF43F5E);
-        final isPercentMetric = widget.activeTab == MonitorTab.cpu ||
-            widget.activeTab == MonitorTab.memory ||
-            widget.activeTab == MonitorTab.gpu;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        ListenableBuilder(
+          listenable: Listenable.merge([_liveTick, _hoverPos, _hoverAppsTick]),
+          builder: (context, _) {
+            final (viewStart, viewEnd) = _liveWindow;
+            final visible = _visibleSamplesFor(viewStart, viewEnd);
+            final maxY = widget.isLive ? _animatedMaxY : _computeMaxY(visible);
+            final hoverOffset = _hoverPos.value;
 
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            SizedBox(
+            return SizedBox(
               height: widget.height,
               child: LayoutBuilder(
                 builder: (context, constraints) {
                   final width = constraints.maxWidth;
                   final chartWidth =
                       math.max(1.0, width - _leftPad - _rightPad);
+                  _lastChartWidth = chartWidth;
                   final hoveredSample = hoverOffset != null
                       ? _nearestSample(
                           hoverOffset.dx,
@@ -538,109 +600,111 @@ class _TimelineChartState extends State<TimelineChart>
                   );
                 },
               ),
+            );
+          },
+        ),
+        const SizedBox(height: 6),
+        // Mini-timeline overview & scrubber bar (decoupled from _liveTick)
+        Row(
+          children: [
+            Text(
+              Formatters.timeMs(rangeStart.round()),
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+                fontSize: 10,
+              ),
             ),
-            const SizedBox(height: 6),
-            // Mini-timeline overview & scrubber bar with start/end timestamps
-            Row(
-              children: [
-                Text(
-                  Formatters.timeMs(rangeStart.round()),
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                    fontSize: 10,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: SizedBox(
-                    height: 32,
-                    child: LayoutBuilder(
-                      builder: (context, constraints) {
-                        final width = constraints.maxWidth;
-                        final rStart = rangeStart.round();
-                        final rEnd = rangeEnd.round();
-                        final vStart = viewStart.round();
-                        final vEnd = viewEnd.round();
-                        final rangeSpan = math.max(1, rEnd - rStart);
-                        return GestureDetector(
-                          onHorizontalDragStart: (details) {
-                            _scrubberDragStartX = details.localPosition.dx;
-                            _scrubberOrigFromMs = vStart;
-                            _scrubberOrigToMs = vEnd;
-                          },
-                          onHorizontalDragUpdate: (details) {
-                            if (_scrubberDragStartX == null ||
-                                _scrubberOrigFromMs == null ||
-                                _scrubberOrigToMs == null) {
-                              return;
-                            }
-                            final dx =
-                                details.localPosition.dx - _scrubberDragStartX!;
-                            final deltaMs =
-                                (dx / math.max(1.0, width) * rangeSpan).round();
-                            final span =
-                                _scrubberOrigToMs! - _scrubberOrigFromMs!;
-                            var newFrom = _scrubberOrigFromMs! + deltaMs;
-                            var newTo = newFrom + span;
-                            if (newFrom < rStart) {
-                              newFrom = rStart;
-                              newTo = newFrom + span;
-                            }
-                            if (newTo > rEnd) {
-                              newTo = rEnd;
-                              newFrom = newTo - span;
-                            }
-                            widget.onViewportChanged?.call(newFrom, newTo);
-                          },
-                          onTapDown: (details) {
-                            final t = (details.localPosition.dx /
-                                    math.max(1.0, width))
-                                .clamp(0.0, 1.0);
-                            final centerTs = rStart + (t * rangeSpan).round();
-                            final halfSpan = ((vEnd - vStart) / 2).round();
-                            var newFrom = centerTs - halfSpan;
-                            var newTo = centerTs + halfSpan;
-                            if (newFrom < rStart) {
-                              newFrom = rStart;
-                              newTo = newFrom + halfSpan * 2;
-                            }
-                            if (newTo > rEnd) {
-                              newTo = rEnd;
-                              newFrom = newTo - halfSpan * 2;
-                            }
-                            widget.onViewportChanged?.call(newFrom, newTo);
-                          },
-                          child: CustomPaint(
-                            size: Size(width, 32),
-                            painter: _MiniScrubberPainter(
-                              samples: widget.samples,
-                              rangeStartMs: rangeStart,
-                              rangeEndMs: rangeEnd,
-                              viewStartMs: viewStart,
-                              viewEndMs: viewEnd,
-                              accentColor: widget.accentColor,
-                              isDark: isDark,
-                              valueOf: _valueFor,
-                            ),
-                          ),
-                        );
+            const SizedBox(width: 8),
+            Expanded(
+              child: SizedBox(
+                height: 32,
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final width = constraints.maxWidth;
+                    final rStart = rangeStart.round();
+                    final rEnd = rangeEnd.round();
+                    final vStart = scrubberViewStart.round();
+                    final vEnd = scrubberViewEnd.round();
+                    final rangeSpan = math.max(1, rEnd - rStart);
+                    return GestureDetector(
+                      onHorizontalDragStart: (details) {
+                        _scrubberDragStartX = details.localPosition.dx;
+                        _scrubberOrigFromMs = vStart;
+                        _scrubberOrigToMs = vEnd;
                       },
-                    ),
-                  ),
+                      onHorizontalDragUpdate: (details) {
+                        if (_scrubberDragStartX == null ||
+                            _scrubberOrigFromMs == null ||
+                            _scrubberOrigToMs == null) {
+                          return;
+                        }
+                        final dx =
+                            details.localPosition.dx - _scrubberDragStartX!;
+                        final deltaMs =
+                            (dx / math.max(1.0, width) * rangeSpan).round();
+                        final span =
+                            _scrubberOrigToMs! - _scrubberOrigFromMs!;
+                        var newFrom = _scrubberOrigFromMs! + deltaMs;
+                        var newTo = newFrom + span;
+                        if (newFrom < rStart) {
+                          newFrom = rStart;
+                          newTo = newFrom + span;
+                        }
+                        if (newTo > rEnd) {
+                          newTo = rEnd;
+                          newFrom = newTo - span;
+                        }
+                        widget.onViewportChanged?.call(newFrom, newTo);
+                      },
+                      onTapDown: (details) {
+                        final t = (details.localPosition.dx /
+                                math.max(1.0, width))
+                            .clamp(0.0, 1.0);
+                        final centerTs = rStart + (t * rangeSpan).round();
+                        final halfSpan = ((vEnd - vStart) / 2).round();
+                        var newFrom = centerTs - halfSpan;
+                        var newTo = centerTs + halfSpan;
+                        if (newFrom < rStart) {
+                          newFrom = rStart;
+                          newTo = newFrom + halfSpan * 2;
+                        }
+                        if (newTo > rEnd) {
+                          newTo = rEnd;
+                          newFrom = newTo - halfSpan * 2;
+                        }
+                        widget.onViewportChanged?.call(newFrom, newTo);
+                      },
+                      child: RepaintBoundary(
+                        child: CustomPaint(
+                          size: Size(width, 32),
+                          painter: _MiniScrubberPainter(
+                            samples: widget.samples,
+                            rangeStartMs: rangeStart,
+                            rangeEndMs: rangeEnd,
+                            viewStartMs: scrubberViewStart,
+                            viewEndMs: scrubberViewEnd,
+                            accentColor: widget.accentColor,
+                            isDark: isDark,
+                            valueOf: _valueFor,
+                          ),
+                        ),
+                      ),
+                    );
+                  },
                 ),
-                const SizedBox(width: 8),
-                Text(
-                  Formatters.timeMs(rangeEnd.round()),
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                    fontSize: 10,
-                  ),
-                ),
-              ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              Formatters.timeMs(rangeEnd.round()),
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+                fontSize: 10,
+              ),
             ),
           ],
-        );
-      },
+        ),
+      ],
     );
   }
 }

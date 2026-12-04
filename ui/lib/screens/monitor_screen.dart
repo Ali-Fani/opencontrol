@@ -396,6 +396,9 @@ class _MonitorScreenState extends State<MonitorScreen> {
                             pins: ctrl.pins,
                             accentColor: accent,
                             height: chartHeight,
+                            refreshMode:
+                                widget.settingsController?.chartRefreshMode ??
+                                    ChartRefreshMode.balanced,
                             onRangeSelected: ctrl.setCustomZoomWindow,
                             onViewportChanged: ctrl.setViewportWindow,
                             onMomentTapped: ctrl.inspectMoment,

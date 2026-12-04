@@ -313,6 +313,106 @@ class _SettingsScreenState extends State<SettingsScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
+                  'Performance & Gaming',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Reduce UI GPU and CPU usage while gaming or running on battery.',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 16),
+                _SettingControlRow(
+                  icon: Icons.speed_rounded,
+                  title: 'Chart refresh rate',
+                  subtitle: settings.chartRefreshMode ==
+                          ChartRefreshMode.powerSaver
+                      ? 'Repaints only when 1-second samples arrive (lowest GPU)'
+                      : 'Throttles live chart animation frames (${settings.chartRefreshMode.label})',
+                  control: OcDropdown<ChartRefreshMode>(
+                    icon: Icons.speed_rounded,
+                    label: settings.chartRefreshMode.label,
+                    minMenuWidth: 210,
+                    alignRight: true,
+                    items: [
+                      for (final mode in ChartRefreshMode.values)
+                        OcMenuItem(
+                          value: mode,
+                          label: mode.label,
+                          selected: mode == settings.chartRefreshMode,
+                        ),
+                    ],
+                    onSelected: settings.setChartRefreshMode,
+                  ),
+                ),
+                const Divider(height: 24),
+                _SettingSwitchRow(
+                  icon: Icons.sports_esports_outlined,
+                  title: 'Disable hardware acceleration (Gaming Mode)',
+                  subtitle: settings.disableHardwareAcceleration
+                      ? 'Software rendering enabled (0% GPU, ~0 MB VRAM — restart required if just changed)'
+                      : 'Uses Low-Power integrated GPU by default; enable for 0% UI GPU usage on CPU',
+                  value: settings.disableHardwareAcceleration,
+                  onChanged: settings.setDisableHardwareAcceleration,
+                ),
+                if (settings.hardwareAccelerationRestartRequired) ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      color: accent.withValues(alpha: 0.10),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: accent.withValues(alpha: 0.30),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.restart_alt_rounded,
+                          size: 18,
+                          color: accent,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            'Restart OpenControl to apply hardware acceleration changes.',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        FilledButton.tonalIcon(
+                          onPressed: settings.restartApp,
+                          icon: const Icon(Icons.refresh_rounded, size: 16),
+                          label: const Text('Restart OpenControl'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
                   'Defaults & Safety',
                   style: theme.textTheme.titleMedium?.copyWith(
                     fontWeight: FontWeight.w600,

@@ -12,6 +12,18 @@ import '../services/update_service.dart';
 import 'monitor_controller.dart';
 import 'theme_controller.dart';
 
+enum ChartRefreshMode {
+  powerSaver('1 Hz (Gaming / Power Saver)', 1),
+  balanced('15 fps (Balanced)', 15),
+  smooth('30 fps (Smooth)', 30),
+  native('Native (60+ fps)', 0);
+
+  const ChartRefreshMode(this.label, this.targetFps);
+
+  final String label;
+  final int targetFps;
+}
+
 class SettingsController extends ChangeNotifier {
   static const _windowChannel = MethodChannel('opencontrol/window');
   static const _runKey =
@@ -38,6 +50,9 @@ class SettingsController extends ChangeNotifier {
   MonitorController? _monitorController;
   TimeRangePreset _defaultTimeRange = TimeRangePreset.m5;
   int _defaultTabIndex = 0;
+  ChartRefreshMode _chartRefreshMode = ChartRefreshMode.balanced;
+  bool _disableHardwareAcceleration = false;
+  bool _initialDisableHardwareAcceleration = false;
   String? _startupError;
   bool _loaded = false;
   AppThemePreset? _savedThemePreset;
@@ -69,6 +84,10 @@ class SettingsController extends ChangeNotifier {
   String get updateRepo => _updateRepo;
   TimeRangePreset get defaultTimeRange => _defaultTimeRange;
   int get defaultTabIndex => _defaultTabIndex;
+  ChartRefreshMode get chartRefreshMode => _chartRefreshMode;
+  bool get disableHardwareAcceleration => _disableHardwareAcceleration;
+  bool get hardwareAccelerationRestartRequired =>
+      _disableHardwareAcceleration != _initialDisableHardwareAcceleration;
   String? get startupError => _startupError;
   bool get loaded => _loaded;
   Map<String, String> get deviceAliases => Map.unmodifiable(_deviceAliases);
@@ -131,6 +150,19 @@ class SettingsController extends ChangeNotifier {
           _defaultTabIndex =
               ((decoded['default_tab_index'] as num?)?.toInt() ?? 0)
                   .clamp(0, 3);
+          _disableHardwareAcceleration =
+              decoded['disable_hardware_acceleration'] as bool? ?? false;
+          _initialDisableHardwareAcceleration = _disableHardwareAcceleration;
+
+          final refreshName = decoded['chart_refresh_mode'] as String?;
+          if (refreshName != null) {
+            for (final m in ChartRefreshMode.values) {
+              if (m.name == refreshName) {
+                _chartRefreshMode = m;
+                break;
+              }
+            }
+          }
 
           final rangeName = decoded['default_time_range'] as String?;
           if (rangeName != null) {
@@ -256,6 +288,33 @@ class SettingsController extends ChangeNotifier {
     } catch (_) {}
   }
 
+  Future<void> setChartRefreshMode(ChartRefreshMode mode) async {
+    if (_chartRefreshMode == mode) return;
+    _chartRefreshMode = mode;
+    await _saveToDisk();
+    notifyListeners();
+  }
+
+  Future<void> setDisableHardwareAcceleration(bool value) async {
+    if (_disableHardwareAcceleration == value) return;
+    _disableHardwareAcceleration = value;
+    await _saveToDisk();
+    notifyListeners();
+  }
+
+  Future<void> restartApp() async {
+    await _saveToDisk();
+    if (!Platform.isWindows) return;
+    try {
+      await Process.start(
+        Platform.resolvedExecutable,
+        const [],
+        mode: ProcessStartMode.detached,
+      );
+      exit(0);
+    } catch (_) {}
+  }
+
   Future<bool> _saveToDisk() async {
     try {
       final dir = Directory(defaultDataDir);
@@ -276,6 +335,8 @@ class SettingsController extends ChangeNotifier {
         'update_repo': _updateRepo,
         'default_time_range': _defaultTimeRange.name,
         'default_tab_index': _defaultTabIndex,
+        'chart_refresh_mode': _chartRefreshMode.name,
+        'disable_hardware_acceleration': _disableHardwareAcceleration,
         if (_deviceAliases.isNotEmpty) 'device_aliases': _deviceAliases,
         if (_excludedDisks.isNotEmpty)
           'excluded_disks': _excludedDisks.toList(),

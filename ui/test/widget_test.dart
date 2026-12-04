@@ -12,6 +12,7 @@ import 'package:opencontrol_ui/services/api_client.dart';
 import 'package:opencontrol_ui/services/error_reporting_service.dart';
 import 'package:opencontrol_ui/services/update_service.dart';
 import 'package:opencontrol_ui/state/monitor_controller.dart';
+import 'package:opencontrol_ui/state/settings_controller.dart';
 import 'package:opencontrol_ui/state/theme_controller.dart';
 import 'package:opencontrol_ui/utils/formatters.dart';
 import 'package:opencontrol_ui/widgets/app_inspector_drawer.dart';
@@ -978,5 +979,89 @@ void main() {
     expect(ctrl.lastError, isNull);
     expect(ctrl.historicalApps.length, 1);
     expect(ctrl.historicalApps.first.name, 'app.exe');
+  });
+
+  test('SettingsController exposes ChartRefreshMode and Gaming Mode defaults',
+      () async {
+    final settings = SettingsController();
+    addTearDown(settings.dispose);
+
+    expect(settings.chartRefreshMode, ChartRefreshMode.balanced);
+    expect(settings.disableHardwareAcceleration, isFalse);
+    expect(settings.hardwareAccelerationRestartRequired, isFalse);
+
+    await settings.setChartRefreshMode(ChartRefreshMode.powerSaver);
+    expect(settings.chartRefreshMode, ChartRefreshMode.powerSaver);
+
+    await settings.setDisableHardwareAcceleration(true);
+    expect(settings.disableHardwareAcceleration, isTrue);
+    expect(settings.hardwareAccelerationRestartRequired, isTrue);
+
+    await settings.setDisableHardwareAcceleration(false);
+    expect(settings.hardwareAccelerationRestartRequired, isFalse);
+  });
+
+  testWidgets('TimelineChart renders cleanly in powerSaver and balanced modes',
+      (tester) async {
+    final samples = [
+      SystemSample(
+        tsMs: 1700000000000,
+        cpuPct: 12.0,
+        memUsedBytes: 4000,
+        memTotalBytes: 8000,
+        diskReadBps: 0,
+        diskWriteBps: 0,
+        netRxBps: 0,
+        netTxBps: 0,
+        gpuPct: 8.0,
+        tempCpuC: null,
+        tempGpuC: null,
+        processCount: 10,
+      ),
+      SystemSample(
+        tsMs: 1700000001000,
+        cpuPct: 24.0,
+        memUsedBytes: 4000,
+        memTotalBytes: 8000,
+        diskReadBps: 0,
+        diskWriteBps: 0,
+        netRxBps: 0,
+        netTxBps: 0,
+        gpuPct: 14.0,
+        tempCpuC: null,
+        tempGpuC: null,
+        processCount: 10,
+      ),
+    ];
+
+    for (final mode in [
+      ChartRefreshMode.powerSaver,
+      ChartRefreshMode.balanced,
+    ]) {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 720,
+              height: 300,
+              child: TimelineChart(
+                samples: samples,
+                rangeStartMs: 1700000000000,
+                rangeEndMs: 1700000060000,
+                viewStartMs: 1700000000000,
+                viewEndMs: 1700000060000,
+                isLive: true,
+                activeTab: MonitorTab.cpu,
+                pins: const [],
+                accentColor: Colors.indigo,
+                refreshMode: mode,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.byType(TimelineChart), findsOneWidget);
+    }
   });
 }
