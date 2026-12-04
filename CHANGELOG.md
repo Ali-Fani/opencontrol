@@ -5,6 +5,22 @@ All notable changes to OpenControl will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-04
+
+### Added
+- **`OpenControl Lite` Full Feature Parity (`crates/opencontrol-lite`)**:
+  - Full 5-screen navigation (**Monitor, Apps, Events, Alerts & Rules, Settings**) with a non-blocking background worker thread.
+  - Collapsible **App Inspector & Process Controls** (Kill, CPU Priority, Firewall Block/Unblock, Disable/Re-enable, Open File Location) plus binary metadata (Publisher, Version, File Size, SHA-256) and recent binary events.
+  - Interactive chart hover crosshair + click-to-inspect historical moments (`/api/v1/history/apps`) + timeline pin markers (`/api/v1/pins`) + Time Range selector (`1m`, `5m`, `30m`, `6h`, `24h`).
+  - Per-disk (`/api/v1/history/disks`), per-NIC (`/api/v1/history/network-interfaces`), and multi-GPU selectors.
+  - Lazy-loaded 16×16 app executable icons (`/api/v1/binaries/{id}/icon`) in Monitor and Apps tables.
+  - All 6 theme presets (`Midnight Indigo`, `Obsidian Emerald`, `Nord Frost`, `Catppuccin Mocha`, `Carbon OLED`, `Daylight Clean`) and 6 accent colors synced with `ui_settings.json`.
+  - Native Win32 System Tray (`Shell_NotifyIconW`) with Show / Switch to Full UI / Quit menu, Close-to-Tray (`lite_close_to_tray`), `--minimized`, and Windows Startup (`HKCU\...\Run`) toggle.
+
+### Fixed
+- **Smooth Anti-Aliased Lite Chart**: Eliminated Lite UI chart jitter and lag via monotonic EMA clock scrolling, precomputed row heat-gradient LUTs with integer alpha blending, sub-pixel anti-aliased strokes, smooth Y-axis lerping, and `< 0.4px` pixel-threshold skipping.
+- **CI Storage Test Stability**: Relaxed debug `inc_rollup` storage test budget in `storage_tests.rs` to prevent timing flakes on shared CI runners.
+
 ## [0.5.0] - 2026-12-04
 
 ### Added

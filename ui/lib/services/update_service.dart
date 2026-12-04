@@ -4,7 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
-const String kAppVersion = '0.5.0';
+const String kAppVersion = '0.6.0';
 const String kDefaultGithubRepo = 'Ali-Fani/opencontrol';
 
 class UpdateInfo {
