@@ -20,7 +20,7 @@ use chrono::Utc;
 use opencontrol_collectors::IconCache;
 use opencontrol_common::{
     AlertConfig, AppConfig, AppRule, ControlActionResult, CpuPriority, EventType, HealthStatus,
-    LiveSnapshot, PerDeviceConfig, SecurityEvent, Severity, SortMetric, TelemetryConfig,
+    LiveSnapshot, OpenFilesResponse, PerDeviceConfig, SecurityEvent, Severity, SortMetric, TelemetryConfig,
     TimelinePin, WsMessage,
 };
 use opencontrol_storage::Storage;
@@ -62,6 +62,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/binaries", get(list_binaries))
         .route("/api/v1/binaries/{id}", get(get_binary_detail))
         .route("/api/v1/binaries/{id}/icon", get(get_binary_icon))
+        .route("/api/v1/binaries/{id}/files", get(get_binary_open_files))
+        .route("/api/v1/processes/{pid}/files", get(get_process_open_files))
         .route("/api/v1/events", get(query_events))
         .route("/api/v1/pins", get(list_pins).post(create_pin))
         .route("/api/v1/rules", get(list_rules))
@@ -378,6 +380,69 @@ async fn get_binary_detail(
         Some(d) => Ok(Json(d)),
         None => Err((StatusCode::NOT_FOUND, format!("binary {id} not found"))),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenFilesQuery {
+    limit: Option<usize>,
+}
+
+fn clamp_file_limit(limit: Option<usize>) -> usize {
+    limit
+        .unwrap_or(opencontrol_collectors::DEFAULT_FILE_LIMIT)
+        .clamp(1, 20_000)
+}
+
+async fn run_open_files(
+    pids: Vec<u32>,
+    limit: usize,
+) -> Result<Json<OpenFilesResponse>, (StatusCode, String)> {
+    let resp = tokio::task::spawn_blocking(move || {
+        opencontrol_collectors::snapshot_open_files(&pids, limit)
+    })
+    .await
+    .map_err(internal_err)?;
+    Ok(Json(resp))
+}
+
+/// Open file handles for every running PID of a binary.
+async fn get_binary_open_files(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(q): Query<OpenFilesQuery>,
+) -> Result<Json<OpenFilesResponse>, (StatusCode, String)> {
+    let pids: Vec<u32> = state
+        .latest_snapshot
+        .read()
+        .await
+        .as_ref()
+        .map(|snap| {
+            snap.processes
+                .iter()
+                .filter(|p| p.binary_id == id)
+                .map(|p| p.pid)
+                .collect()
+        })
+        .unwrap_or_default();
+    run_open_files(pids, clamp_file_limit(q.limit)).await
+}
+
+/// Open file handles for a single running PID.
+async fn get_process_open_files(
+    State(state): State<AppState>,
+    Path(pid): Path<u32>,
+    Query(q): Query<OpenFilesQuery>,
+) -> Result<Json<OpenFilesResponse>, (StatusCode, String)> {
+    let known = state
+        .latest_snapshot
+        .read()
+        .await
+        .as_ref()
+        .is_some_and(|snap| snap.processes.iter().any(|p| p.pid == pid));
+    if !known {
+        return Err((StatusCode::NOT_FOUND, format!("pid {pid} is not running")));
+    }
+    run_open_files(vec![pid], clamp_file_limit(q.limit)).await
 }
 
 async fn get_binary_icon(
@@ -945,7 +1010,7 @@ fn internal_err<E: std::fmt::Display>(err: E) -> (StatusCode, String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{TopAppsParams, constant_time_eq, extract_query_token};
+    use super::{TopAppsParams, clamp_file_limit, constant_time_eq, extract_query_token};
 
     #[test]
     fn constant_time_eq_checks_exact_match() {
@@ -953,6 +1018,14 @@ mod tests {
         assert!(!constant_time_eq(b"abc123", b"abc124"));
         assert!(!constant_time_eq(b"abc", b"abcd"));
         assert!(!constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn clamp_file_limit_bounds_values() {
+        assert_eq!(clamp_file_limit(None), opencontrol_collectors::DEFAULT_FILE_LIMIT);
+        assert_eq!(clamp_file_limit(Some(0)), 1);
+        assert_eq!(clamp_file_limit(Some(10)), 10);
+        assert_eq!(clamp_file_limit(Some(usize::MAX)), 20_000);
     }
 
     #[test]

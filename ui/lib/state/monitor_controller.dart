@@ -656,6 +656,13 @@ class MonitorController extends ChangeNotifier {
     }
   }
 
+  /// Open file handles for every running process of a binary (or one [pid]).
+  Future<OpenFilesResponse> fetchOpenFiles(int binaryId, {int? pid}) {
+    return pid != null
+        ? _api.getProcessOpenFiles(pid)
+        : _api.getBinaryOpenFiles(binaryId);
+  }
+
   void openEventsForBinary(int binaryId) {
     _eventsFilterBinaryId = binaryId;
     notifyListeners();

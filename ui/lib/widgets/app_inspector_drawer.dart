@@ -9,6 +9,7 @@ import '../utils/formatters.dart';
 import 'app_action_menu.dart';
 import 'app_icon.dart';
 import 'oc_dropdown.dart';
+import 'process_files_dialog.dart';
 
 class AppInspectorDrawer extends StatelessWidget {
   const AppInspectorDrawer({
@@ -154,6 +155,47 @@ class _DetailBody extends StatefulWidget {
 
 class _DetailBodyState extends State<_DetailBody> {
   bool _showAllInstances = false;
+  OpenFilesResponse? _files;
+  bool _filesLoading = false;
+  String? _filesError;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadFiles();
+  }
+
+  Future<void> _loadFiles() async {
+    setState(() {
+      _filesLoading = true;
+      _filesError = null;
+    });
+    try {
+      final res = await widget.controller.fetchOpenFiles(
+        widget.detail.binary.id,
+      );
+      if (!mounted) return;
+      setState(() {
+        _files = res;
+        _filesLoading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _filesError = '$e';
+        _filesLoading = false;
+      });
+    }
+  }
+
+  void _openFilesDialog() {
+    showProcessFilesDialog(
+      context,
+      controller: widget.controller,
+      binaryId: widget.detail.binary.id,
+      binaryName: widget.detail.binary.name,
+    );
+  }
 
   Future<void> _openInExplorer(String path) async {
     if (path.isEmpty) return;
@@ -300,6 +342,8 @@ class _DetailBodyState extends State<_DetailBody> {
                       if (bin.sha256 != null) {
                         await _openVirusTotal(bin.sha256!);
                       }
+                    case 'files':
+                      _openFilesDialog();
                     case 'events':
                       ctrl.openEventsForBinary(bin.id);
                   }
@@ -331,6 +375,11 @@ class _DetailBodyState extends State<_DetailBody> {
                       icon: Icons.security_outlined,
                       label: 'Check on VirusTotal',
                     ),
+                  const OcMenuItem(
+                    value: 'files',
+                    icon: Icons.folder_copy_outlined,
+                    label: 'View Accessed Files',
+                  ),
                   const OcMenuItem(
                     value: 'events',
                     icon: Icons.fact_check_outlined,
@@ -576,6 +625,91 @@ class _DetailBodyState extends State<_DetailBody> {
                       )
                       .toList(),
                 ),
+        ),
+        const SizedBox(height: 12),
+
+        // Accessed Files Card
+        _SectionCard(
+          title: 'Accessed Files',
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              InkWell(
+                onTap: _filesLoading ? null : _loadFiles,
+                child: Text(
+                  'Refresh',
+                  style: TextStyle(
+                    color: theme.colorScheme.primary,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              InkWell(
+                onTap: _openFilesDialog,
+                child: Text(
+                  'Inspect All...',
+                  style: TextStyle(
+                    color: theme.colorScheme.primary,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          child: Builder(
+            builder: (_) {
+              final muted = theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              );
+              final data = _files;
+              if (_filesLoading && data == null) {
+                return Text('Scanning open files…', style: muted);
+              }
+              if (_filesError != null && data == null) {
+                return Text('Could not read open files', style: muted);
+              }
+              if (data == null) {
+                return Text('No data', style: muted);
+              }
+              final top = filterOpenFiles(data.files).take(5).toList();
+              final total = filterOpenFiles(data.files).length;
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    liveProcs.isEmpty
+                        ? 'Not currently running'
+                        : '$total open file${total == 1 ? '' : 's'}',
+                    style: theme.textTheme.bodySmall,
+                  ),
+                  ...top.map(
+                    (f) => Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(
+                        f.path,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: muted,
+                      ),
+                    ),
+                  ),
+                  if (data.accessDeniedPids.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: Text(
+                        data.isElevated
+                            ? '${data.accessDeniedPids.length} protected process(es) skipped'
+                            : '${data.accessDeniedPids.length} process(es) need Administrator rights',
+                        style: muted,
+                      ),
+                    ),
+                ],
+              );
+            },
+          ),
         ),
         const SizedBox(height: 12),
 

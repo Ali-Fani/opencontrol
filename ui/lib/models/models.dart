@@ -934,3 +934,70 @@ class WsEventMessage extends WsMessage {
   const WsEventMessage(this.event);
   final SecurityEvent event;
 }
+
+/// One file (or directory) a process holds an open handle to.
+class OpenFileEntry {
+  const OpenFileEntry({
+    required this.pid,
+    required this.path,
+    this.isDirectory = false,
+    this.canRead = false,
+    this.canWrite = false,
+    this.canDelete = false,
+    this.handleCount = 1,
+    this.fileSize,
+  });
+
+  final int pid;
+  final String path;
+  final bool isDirectory;
+  final bool canRead;
+  final bool canWrite;
+  final bool canDelete;
+  final int handleCount;
+  final int? fileSize;
+
+  factory OpenFileEntry.fromJson(Map<String, dynamic> json) {
+    return OpenFileEntry(
+      pid: (json['pid'] as num?)?.toInt() ?? 0,
+      path: json['path'] as String? ?? '',
+      isDirectory: json['is_directory'] as bool? ?? false,
+      canRead: json['can_read'] as bool? ?? false,
+      canWrite: json['can_write'] as bool? ?? false,
+      canDelete: json['can_delete'] as bool? ?? false,
+      handleCount: (json['handle_count'] as num?)?.toInt() ?? 1,
+      fileSize: (json['file_size'] as num?)?.toInt(),
+    );
+  }
+}
+
+/// Snapshot of open file handles for one PID or every PID of a binary.
+class OpenFilesResponse {
+  const OpenFilesResponse({
+    this.pidsInspected = 0,
+    this.accessDeniedPids = const [],
+    this.files = const [],
+    this.truncated = false,
+    this.isElevated = false,
+  });
+
+  final int pidsInspected;
+  final List<int> accessDeniedPids;
+  final List<OpenFileEntry> files;
+  final bool truncated;
+  final bool isElevated;
+
+  factory OpenFilesResponse.fromJson(Map<String, dynamic> json) {
+    return OpenFilesResponse(
+      pidsInspected: (json['pids_inspected'] as num?)?.toInt() ?? 0,
+      accessDeniedPids: (json['access_denied_pids'] as List<dynamic>? ?? const [])
+          .map((e) => (e as num).toInt())
+          .toList(),
+      files: (json['files'] as List<dynamic>? ?? const [])
+          .map((e) => OpenFileEntry.fromJson(e as Map<String, dynamic>))
+          .toList(),
+      truncated: json['truncated'] as bool? ?? false,
+      isElevated: json['is_elevated'] as bool? ?? false,
+    );
+  }
+}

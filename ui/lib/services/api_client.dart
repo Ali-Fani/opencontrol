@@ -392,6 +392,30 @@ class OpenControlApiClient {
     return BinaryDetail.fromJson(data);
   }
 
+  Future<OpenFilesResponse> getBinaryOpenFiles(
+    int binaryId, {
+    int limit = 5000,
+  }) async {
+    final data = await _getJson(
+      '/binaries/$binaryId/files',
+      {'limit': '$limit'},
+      const Duration(seconds: 20),
+    ) as Map<String, dynamic>;
+    return OpenFilesResponse.fromJson(data);
+  }
+
+  Future<OpenFilesResponse> getProcessOpenFiles(
+    int pid, {
+    int limit = 5000,
+  }) async {
+    final data = await _getJson(
+      '/processes/$pid/files',
+      {'limit': '$limit'},
+      const Duration(seconds: 20),
+    ) as Map<String, dynamic>;
+    return OpenFilesResponse.fromJson(data);
+  }
+
   Future<List<SecurityEvent>> getEvents({
     int? fromMs,
     int? toMs,

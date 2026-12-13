@@ -520,3 +520,38 @@ pub struct TelemetryConfig {
     #[serde(default)]
     pub enabled: bool,
 }
+
+/// One file (or directory) a process holds an open handle to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenFileEntry {
+    pub pid: u32,
+    pub path: String,
+    #[serde(default)]
+    pub is_directory: bool,
+    #[serde(default)]
+    pub can_read: bool,
+    #[serde(default)]
+    pub can_write: bool,
+    #[serde(default)]
+    pub can_delete: bool,
+    #[serde(default)]
+    pub handle_count: u32,
+    #[serde(default)]
+    pub file_size: Option<u64>,
+}
+
+/// Snapshot of open file handles for one PID or all PIDs of a binary.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenFilesResponse {
+    #[serde(default)]
+    pub pids_inspected: u32,
+    /// PIDs whose handle table could not be opened (protected, or service not elevated).
+    #[serde(default)]
+    pub access_denied_pids: Vec<u32>,
+    #[serde(default)]
+    pub files: Vec<OpenFileEntry>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub is_elevated: bool,
+}
