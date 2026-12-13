@@ -52,6 +52,13 @@ List<OpenFileEntry> filterOpenFiles(
 /// Which slice of the recorded file history the History tab shows.
 enum HistoryScope { now, moment, hour, day, week, all }
 
+/// The history is recorded in event-time buckets this long (matches the service).
+const historyBucketSecs = 10;
+
+/// The service excludes itself from recording, so its history is always empty.
+bool isOpenControlService(String processName) =>
+    processName.toLowerCase() == 'opencontrol-service.exe';
+
 /// How far back the "Now" scope looks. The recorder saves what it captured about once a minute,
 /// so the very latest seconds appear after the next save.
 const historyNowWindowMs = 2 * 60 * 1000;
@@ -249,6 +256,7 @@ class _ProcessFilesDialogState extends State<ProcessFilesDialog> {
                     key: ValueKey('history-${widget.binaryId}'),
                     controller: widget.controller,
                     binaryId: widget.binaryId,
+                    processName: widget.binaryName,
                   ),
                 )
               else if (_tab == 1)
@@ -708,10 +716,12 @@ class _HistoryPane extends StatefulWidget {
     super.key,
     required this.controller,
     required this.binaryId,
+    required this.processName,
   });
 
   final MonitorController controller;
   final int binaryId;
+  final String processName;
 
   @override
   State<_HistoryPane> createState() => _HistoryPaneState();
@@ -927,7 +937,7 @@ class _HistoryPaneState extends State<_HistoryPane> {
         Expanded(child: _buildBody(theme, scheme)),
         const SizedBox(height: 8),
         Text(
-          '${_entries.length} file(s) · recorded in 1-minute steps',
+          '${_entries.length} file(s) · grouped in $historyBucketSecs-second steps',
           style: theme.textTheme.bodySmall?.copyWith(
             color: scheme.onSurfaceVariant,
           ),
@@ -952,7 +962,12 @@ class _HistoryPaneState extends State<_HistoryPane> {
     if (_entries.isEmpty) {
       return Center(
         child: Text(
-          'No recorded file access in this period.',
+          isOpenControlService(widget.processName)
+              ? "OpenControl's own service is never recorded (its database "
+                  'writes would otherwise fill its own history). Pick another '
+                  'app to see its file activity.'
+              : 'No recorded file access in this period.',
+          textAlign: TextAlign.center,
           style: theme.textTheme.bodyMedium?.copyWith(
             color: scheme.onSurfaceVariant,
           ),

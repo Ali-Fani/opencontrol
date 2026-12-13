@@ -353,8 +353,9 @@ void fileHistoryTests() {
 
   Future<void> openDialogHistoryTab(
     WidgetTester tester,
-    MonitorController ctrl,
-  ) async {
+    MonitorController ctrl, {
+    String binaryName = 'app.exe',
+  }) async {
     tester.view.physicalSize = const Size(1200, 900);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(() {
@@ -370,7 +371,7 @@ void fileHistoryTests() {
           body: ProcessFilesDialog(
             controller: ctrl,
             binaryId: 1,
-            binaryName: 'app.exe',
+            binaryName: binaryName,
           ),
         ),
       ),
@@ -471,6 +472,41 @@ void fileHistoryTests() {
     await tester.tap(find.widgetWithText(FilledButton, 'Clear history'));
     await tester.pump(const Duration(milliseconds: 200));
     expect(h.reqs.where((r) => r.method == 'DELETE').length, 1);
+  });
+
+  test('the service is recognised as the app that is never recorded', () {
+    expect(isOpenControlService('opencontrol-service.exe'), isTrue);
+    expect(isOpenControlService('OpenControl-Service.EXE'), isTrue);
+    expect(isOpenControlService('opencontrol_ui.exe'), isFalse);
+    expect(isOpenControlService('chrome.exe'), isFalse);
+  });
+
+  testWidgets('History explains why the service itself has no history', (tester) async {
+    final mock = MockClient((request) async {
+      if (request.url.path.endsWith('/file-history/status')) {
+        return http.Response(
+          jsonEncode({
+            'enabled': true,
+            'active': true,
+            'requires_elevation': false,
+            'retention_days': 7,
+            'row_count': 5,
+          }),
+          200,
+        );
+      }
+      return http.Response(jsonEncode({'entries': []}), 200);
+    });
+    final api = OpenControlApiClient(httpClient: mock);
+    final ctrl = MonitorController(api);
+    addTearDown(() {
+      ctrl.dispose();
+      api.dispose();
+    });
+    await openDialogHistoryTab(tester, ctrl, binaryName: 'opencontrol-service.exe');
+    expect(find.textContaining('never recorded'), findsOneWidget);
+    expect(find.text('No recorded file access in this period.'), findsNothing);
+    expect(find.textContaining('grouped in $historyBucketSecs-second steps'), findsOneWidget);
   });
 
   testWidgets('Retention cannot be changed while a config update is pending', (
