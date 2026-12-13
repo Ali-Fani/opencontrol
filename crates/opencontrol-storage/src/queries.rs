@@ -68,27 +68,36 @@ fn row_to_system_sample(row: &Row<'_>) -> rusqlite::Result<SystemSample> {
     })
 }
 
+/// App CPU/GPU percent is stored as integer hundredths of a percent (see migration v6).
+fn to_centi(v: f32) -> i64 {
+    if v.is_finite() {
+        (f64::from(v) * 100.0).round() as i64
+    } else {
+        0
+    }
+}
+
 fn row_to_app_sample(row: &Row<'_>) -> rusqlite::Result<AppMetricSample> {
-    let cpu_pct: f64 = row.get(2)?;
+    let cpu_centi: i64 = row.get(2)?;
     let mem_bytes: i64 = row.get(3)?;
     let disk_read: i64 = row.get(4)?;
     let disk_write: i64 = row.get(5)?;
     let net_rx: i64 = row.get(6)?;
     let net_tx: i64 = row.get(7)?;
-    let gpu_pct: Option<f64> = row.get(8)?;
+    let gpu_centi: Option<i64> = row.get(8)?;
     let instance_count: i64 = row.get(9)?;
     let gpu_vram_bytes: Option<i64> = row.get(10)?;
 
     Ok(AppMetricSample {
         ts_ms: row.get(0)?,
         binary_id: row.get(1)?,
-        cpu_pct: cpu_pct as f32,
+        cpu_pct: cpu_centi as f32 / 100.0,
         mem_bytes: mem_bytes.max(0) as u64,
         disk_read_bps: disk_read.max(0) as u64,
         disk_write_bps: disk_write.max(0) as u64,
         net_rx_bps: net_rx.max(0) as u64,
         net_tx_bps: net_tx.max(0) as u64,
-        gpu_pct: gpu_pct.map(|v| v as f32),
+        gpu_pct: gpu_centi.map(|v| v as f32 / 100.0),
         gpu_vram_bytes: gpu_vram_bytes.map(|v| v.max(0) as u64),
         instance_count: instance_count.clamp(0, u32::MAX as i64) as u32,
     })
@@ -446,6 +455,104 @@ struct RawAppAggregate {
     max_instance_count: u32,
 }
 
+/// Running totals for one app. Hot-table rows (summed in SQL) and rows decoded from compressed
+/// chunks merge into the same totals, so a window gives the same answer no matter where each
+/// sample currently lives.
+#[derive(Default)]
+struct AppPartial {
+    rows: i128,
+    cpu_sum: i128,
+    cpu_max: i64,
+    mem_sum: i128,
+    mem_max: i64,
+    disk_read: i128,
+    disk_write: i128,
+    net_rx: i128,
+    net_tx: i128,
+    gpu_rows: i128,
+    gpu_sum: i128,
+    gpu_max: i64,
+    vram_rows: i128,
+    vram_sum: i128,
+    vram_max: i64,
+    inst_max: i64,
+}
+
+impl AppPartial {
+    fn add_archived(&mut self, r: &crate::archive::ArchivedRow) {
+        self.rows += 1;
+        self.cpu_sum += i128::from(r.cpu_centi_pct);
+        self.cpu_max = self.cpu_max.max(r.cpu_centi_pct);
+        self.mem_sum += i128::from(r.mem_bytes);
+        self.mem_max = self.mem_max.max(r.mem_bytes);
+        self.disk_read += i128::from(r.disk_read_bps);
+        self.disk_write += i128::from(r.disk_write_bps);
+        self.net_rx += i128::from(r.net_rx_bps);
+        self.net_tx += i128::from(r.net_tx_bps);
+        if let Some(g) = r.gpu_centi_pct {
+            self.gpu_rows += 1;
+            self.gpu_sum += i128::from(g);
+            self.gpu_max = self.gpu_max.max(g);
+        }
+        if let Some(v) = r.gpu_vram_bytes {
+            self.vram_rows += 1;
+            self.vram_sum += i128::from(v);
+            self.vram_max = self.vram_max.max(v);
+        }
+        self.inst_max = self.inst_max.max(r.instance_count);
+    }
+
+    /// Adds one pre-aggregated row of the hot-table query in [`query_app_aggregates`].
+    fn add_sql_row(&mut self, row: &Row<'_>) -> rusqlite::Result<()> {
+        self.rows += i128::from(row.get::<_, i64>(1)?);
+        self.cpu_sum += i128::from(row.get::<_, i64>(2)?);
+        self.cpu_max = self.cpu_max.max(row.get(3)?);
+        self.mem_sum += i128::from(row.get::<_, i64>(4)?);
+        self.mem_max = self.mem_max.max(row.get(5)?);
+        self.disk_read += i128::from(row.get::<_, i64>(6)?);
+        self.disk_write += i128::from(row.get::<_, i64>(7)?);
+        self.net_rx += i128::from(row.get::<_, i64>(8)?);
+        self.net_tx += i128::from(row.get::<_, i64>(9)?);
+        self.gpu_rows += i128::from(row.get::<_, i64>(10)?);
+        self.gpu_sum += i128::from(row.get::<_, i64>(11)?);
+        self.gpu_max = self.gpu_max.max(row.get(12)?);
+        self.vram_rows += i128::from(row.get::<_, i64>(13)?);
+        self.vram_sum += i128::from(row.get::<_, i64>(14)?);
+        self.vram_max = self.vram_max.max(row.get(15)?);
+        self.inst_max = self.inst_max.max(row.get(16)?);
+        Ok(())
+    }
+
+    fn finish(&self, binary_id: i64, interval_secs: i64) -> RawAppAggregate {
+        let rows = self.rows.max(1);
+        let per_sec = |sum: i128| (sum * i128::from(interval_secs)).clamp(0, i128::from(u64::MAX)) as u64;
+        RawAppAggregate {
+            binary_id,
+            avg_cpu_pct: (self.cpu_sum as f64 / rows as f64 / 100.0) as f32,
+            max_cpu_pct: (self.cpu_max as f64 / 100.0) as f32,
+            avg_mem_bytes: (self.mem_sum / rows).max(0) as u64,
+            max_mem_bytes: self.mem_max.max(0) as u64,
+            total_disk_read_bytes: per_sec(self.disk_read),
+            total_disk_write_bytes: per_sec(self.disk_write),
+            total_net_rx_bytes: per_sec(self.net_rx),
+            total_net_tx_bytes: per_sec(self.net_tx),
+            avg_gpu_pct: if self.gpu_rows > 0 {
+                (self.gpu_sum as f64 / self.gpu_rows as f64 / 100.0) as f32
+            } else {
+                0.0
+            },
+            max_gpu_pct: (self.gpu_max as f64 / 100.0) as f32,
+            avg_gpu_vram_bytes: if self.vram_rows > 0 {
+                (self.vram_sum / self.vram_rows).max(0) as u64
+            } else {
+                0
+            },
+            max_gpu_vram_bytes: self.vram_max.max(0) as u64,
+            max_instance_count: self.inst_max.clamp(0, i64::from(u32::MAX)) as u32,
+        }
+    }
+}
+
 fn query_app_aggregates(
     conn: &Connection,
     table: &str,
@@ -455,77 +562,61 @@ fn query_app_aggregates(
     sort_by: SortMetric,
     limit: usize,
 ) -> Result<Vec<RawAppAggregate>> {
-    let order_expr = match sort_by {
-        SortMetric::Cpu => "avg_cpu DESC",
-        SortMetric::Mem => "avg_mem DESC",
-        SortMetric::Disk => "(total_disk_read + total_disk_write) DESC",
-        SortMetric::Net => "(total_net_rx + total_net_tx) DESC",
-        SortMetric::Gpu => "avg_gpu_pct DESC, avg_gpu_vram_bytes DESC, binary_id ASC",
-        SortMetric::GpuVram => "avg_gpu_vram_bytes DESC, avg_gpu_pct DESC, binary_id ASC",
-    };
+    let mut partials: HashMap<i64, AppPartial> = HashMap::new();
 
+    // Hot rows: one SQL pass of per-app sums/maxima (a few hundred groups at most).
     let sql = format!(
         "SELECT binary_id,
-                AVG(cpu_pct) AS avg_cpu,
-                MAX(cpu_pct) AS max_cpu,
-                CAST(AVG(mem_bytes) AS INTEGER) AS avg_mem,
-                MAX(mem_bytes) AS max_mem,
-                COALESCE(SUM(disk_read_bps), 0) * ?3 AS total_disk_read,
-                COALESCE(SUM(disk_write_bps), 0) * ?3 AS total_disk_write,
-                COALESCE(SUM(net_rx_bps), 0) * ?3 AS total_net_rx,
-                COALESCE(SUM(net_tx_bps), 0) * ?3 AS total_net_tx,
-                COALESCE(AVG(gpu_pct), 0.0) AS avg_gpu_pct,
-                COALESCE(MAX(gpu_pct), 0.0) AS max_gpu_pct,
-                COALESCE(CAST(AVG(gpu_vram_bytes) AS INTEGER), 0) AS avg_gpu_vram_bytes,
-                COALESCE(MAX(gpu_vram_bytes), 0) AS max_gpu_vram_bytes,
-                MAX(instance_count) AS max_inst
+                COUNT(*),
+                COALESCE(SUM(cpu_centi_pct), 0), COALESCE(MAX(cpu_centi_pct), 0),
+                COALESCE(SUM(mem_bytes), 0), COALESCE(MAX(mem_bytes), 0),
+                COALESCE(SUM(disk_read_bps), 0), COALESCE(SUM(disk_write_bps), 0),
+                COALESCE(SUM(net_rx_bps), 0), COALESCE(SUM(net_tx_bps), 0),
+                COUNT(gpu_centi_pct), COALESCE(SUM(gpu_centi_pct), 0), COALESCE(MAX(gpu_centi_pct), 0),
+                COUNT(gpu_vram_bytes), COALESCE(SUM(gpu_vram_bytes), 0), COALESCE(MAX(gpu_vram_bytes), 0),
+                COALESCE(MAX(instance_count), 0)
          FROM {table}
          WHERE ts_ms >= ?1 AND ts_ms <= ?2
-         GROUP BY binary_id
-         ORDER BY {order_expr}
-         LIMIT ?4"
+         GROUP BY binary_id"
     );
-
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(
-        params![from_ms, to_ms, interval_secs, limit as i64],
-        |row| {
-            let avg_cpu: f64 = row.get(1)?;
-            let max_cpu: f64 = row.get(2)?;
-            let avg_mem: i64 = row.get(3)?;
-            let max_mem: i64 = row.get(4)?;
-            let disk_r: i64 = row.get(5)?;
-            let disk_w: i64 = row.get(6)?;
-            let net_r: i64 = row.get(7)?;
-            let net_t: i64 = row.get(8)?;
-            let avg_gpu: f64 = row.get(9)?;
-            let max_gpu: f64 = row.get(10)?;
-            let avg_gpu_vram: i64 = row.get(11)?;
-            let max_gpu_vram: i64 = row.get(12)?;
-            let max_inst: i64 = row.get(13)?;
-            Ok(RawAppAggregate {
-                binary_id: row.get(0)?,
-                avg_cpu_pct: avg_cpu as f32,
-                max_cpu_pct: max_cpu as f32,
-                avg_mem_bytes: avg_mem.max(0) as u64,
-                max_mem_bytes: max_mem.max(0) as u64,
-                total_disk_read_bytes: disk_r.max(0) as u64,
-                total_disk_write_bytes: disk_w.max(0) as u64,
-                total_net_rx_bytes: net_r.max(0) as u64,
-                total_net_tx_bytes: net_t.max(0) as u64,
-                avg_gpu_pct: avg_gpu as f32,
-                max_gpu_pct: max_gpu as f32,
-                avg_gpu_vram_bytes: avg_gpu_vram.max(0) as u64,
-                max_gpu_vram_bytes: max_gpu_vram.max(0) as u64,
-                max_instance_count: max_inst.clamp(0, u32::MAX as i64) as u32,
-            })
-        },
-    )?;
-
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
+    {
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(params![from_ms, to_ms])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            partials.entry(id).or_default().add_sql_row(row)?;
+        }
     }
+
+    // Older rows that were moved into compressed chunks.
+    crate::archive::for_each_archived_row(conn, interval_secs, from_ms, to_ms, |r| {
+        partials.entry(r.binary_id).or_default().add_archived(r);
+    })?;
+
+    let mut out: Vec<RawAppAggregate> = partials
+        .iter()
+        .map(|(id, p)| p.finish(*id, interval_secs))
+        .collect();
+    out.sort_by(|a, b| {
+        let ord = match sort_by {
+            SortMetric::Cpu => b.avg_cpu_pct.total_cmp(&a.avg_cpu_pct),
+            SortMetric::Mem => b.avg_mem_bytes.cmp(&a.avg_mem_bytes),
+            SortMetric::Disk => (b.total_disk_read_bytes + b.total_disk_write_bytes)
+                .cmp(&(a.total_disk_read_bytes + a.total_disk_write_bytes)),
+            SortMetric::Net => (b.total_net_rx_bytes + b.total_net_tx_bytes)
+                .cmp(&(a.total_net_rx_bytes + a.total_net_tx_bytes)),
+            SortMetric::Gpu => b
+                .avg_gpu_pct
+                .total_cmp(&a.avg_gpu_pct)
+                .then(b.avg_gpu_vram_bytes.cmp(&a.avg_gpu_vram_bytes)),
+            SortMetric::GpuVram => b
+                .avg_gpu_vram_bytes
+                .cmp(&a.avg_gpu_vram_bytes)
+                .then(b.avg_gpu_pct.total_cmp(&a.avg_gpu_pct)),
+        };
+        ord.then(a.binary_id.cmp(&b.binary_id))
+    });
+    out.truncate(limit);
     Ok(out)
 }
 
@@ -669,22 +760,22 @@ impl Storage {
         {
             let mut stmt = tx.prepare_cached(
                 "INSERT OR REPLACE INTO app_metrics_1s (
-                    ts_ms, binary_id, cpu_pct, mem_bytes,
+                    ts_ms, binary_id, cpu_centi_pct, mem_bytes,
                     disk_read_bps, disk_write_bps, net_rx_bps, net_tx_bps,
-                    gpu_pct, instance_count, gpu_vram_bytes
+                    gpu_centi_pct, instance_count, gpu_vram_bytes
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )?;
             for s in samples {
                 stmt.execute(params![
                     s.ts_ms,
                     s.binary_id,
-                    s.cpu_pct as f64,
+                    to_centi(s.cpu_pct),
                     s.mem_bytes as i64,
                     s.disk_read_bps as i64,
                     s.disk_write_bps as i64,
                     s.net_rx_bps as i64,
                     s.net_tx_bps as i64,
-                    s.gpu_pct.map(|v| v as f64),
+                    s.gpu_pct.map(to_centi),
                     s.instance_count as i64,
                     s.gpu_vram_bytes.map(|v| v as i64),
                 ])?;
@@ -903,22 +994,22 @@ impl Storage {
         if !apps.is_empty() {
             let mut stmt = tx.prepare_cached(
                 "INSERT OR REPLACE INTO app_metrics_1s (
-                    ts_ms, binary_id, cpu_pct, mem_bytes,
+                    ts_ms, binary_id, cpu_centi_pct, mem_bytes,
                     disk_read_bps, disk_write_bps, net_rx_bps, net_tx_bps,
-                    gpu_pct, instance_count, gpu_vram_bytes
+                    gpu_centi_pct, instance_count, gpu_vram_bytes
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )?;
             for s in apps {
                 stmt.execute(params![
                     s.ts_ms,
                     s.binary_id,
-                    s.cpu_pct as f64,
+                    to_centi(s.cpu_pct),
                     s.mem_bytes as i64,
                     s.disk_read_bps as i64,
                     s.disk_write_bps as i64,
                     s.net_rx_bps as i64,
                     s.net_tx_bps as i64,
-                    s.gpu_pct.map(|v| v as f64),
+                    s.gpu_pct.map(to_centi),
                     s.instance_count as i64,
                     s.gpu_vram_bytes.map(|v| v as i64),
                 ])?;
@@ -1600,9 +1691,9 @@ impl Storage {
         let mut recent_metrics = {
             let conn = self.lock_metrics()?;
             let mut stmt = conn.prepare(
-                "SELECT ts_ms, binary_id, cpu_pct, mem_bytes,
+                "SELECT ts_ms, binary_id, cpu_centi_pct, mem_bytes,
                         disk_read_bps, disk_write_bps, net_rx_bps, net_tx_bps,
-                        gpu_pct, instance_count, gpu_vram_bytes
+                        gpu_centi_pct, instance_count, gpu_vram_bytes
                  FROM app_metrics_1s
                  WHERE binary_id = ?1
                  ORDER BY ts_ms DESC
@@ -1804,19 +1895,19 @@ impl Storage {
             // Rollup 1s -> 10s (app)
             tx.execute(
                 "INSERT OR REPLACE INTO app_metrics_10s (
-                    ts_ms, binary_id, cpu_pct, mem_bytes,
+                    ts_ms, binary_id, cpu_centi_pct, mem_bytes,
                     disk_read_bps, disk_write_bps, net_rx_bps, net_tx_bps,
-                    gpu_pct, instance_count, gpu_vram_bytes
+                    gpu_centi_pct, instance_count, gpu_vram_bytes
                 )
                 SELECT (ts_ms / 10000) * 10000 AS bucket_ts,
                        binary_id,
-                       AVG(cpu_pct),
+                       CAST(ROUND(AVG(cpu_centi_pct)) AS INTEGER),
                        CAST(AVG(mem_bytes) AS INTEGER),
                        CAST(AVG(disk_read_bps) AS INTEGER),
                        CAST(AVG(disk_write_bps) AS INTEGER),
                        CAST(AVG(net_rx_bps) AS INTEGER),
                        CAST(AVG(net_tx_bps) AS INTEGER),
-                       AVG(gpu_pct),
+                       CAST(ROUND(AVG(gpu_centi_pct)) AS INTEGER),
                        MAX(instance_count),
                        CAST(AVG(gpu_vram_bytes) AS INTEGER)
                 FROM app_metrics_1s
@@ -1857,19 +1948,19 @@ impl Storage {
             // Rollup 10s -> 1m (app)
             tx.execute(
                 "INSERT OR REPLACE INTO app_metrics_1m (
-                    ts_ms, binary_id, cpu_pct, mem_bytes,
+                    ts_ms, binary_id, cpu_centi_pct, mem_bytes,
                     disk_read_bps, disk_write_bps, net_rx_bps, net_tx_bps,
-                    gpu_pct, instance_count, gpu_vram_bytes
+                    gpu_centi_pct, instance_count, gpu_vram_bytes
                 )
                 SELECT (ts_ms / 60000) * 60000 AS bucket_ts,
                        binary_id,
-                       AVG(cpu_pct),
+                       CAST(ROUND(AVG(cpu_centi_pct)) AS INTEGER),
                        CAST(AVG(mem_bytes) AS INTEGER),
                        CAST(AVG(disk_read_bps) AS INTEGER),
                        CAST(AVG(disk_write_bps) AS INTEGER),
                        CAST(AVG(net_rx_bps) AS INTEGER),
                        CAST(AVG(net_tx_bps) AS INTEGER),
-                       AVG(gpu_pct),
+                       CAST(ROUND(AVG(gpu_centi_pct)) AS INTEGER),
                        MAX(instance_count),
                        CAST(AVG(gpu_vram_bytes) AS INTEGER)
                 FROM app_metrics_10s
@@ -2100,6 +2191,19 @@ impl Storage {
                 "DELETE FROM app_metrics_1s WHERE ts_ms < ?1",
                 params![cutoff_1s],
             )? as i64;
+            // Compressed chunks expire with their tier; count the 1s rows that leave with them.
+            let archived_1s_removed: i64 = tx.query_row(
+                "SELECT COALESCE(SUM(row_count), 0) FROM app_metrics_archive
+                 WHERE tier = 1 AND chunk_end_ms <= ?1",
+                params![cutoff_1s],
+                |r| r.get(0),
+            )?;
+            for (tier, cutoff) in [(1_i64, cutoff_1s), (10, cutoff_10s), (60, cutoff_1m)] {
+                tx.execute(
+                    "DELETE FROM app_metrics_archive WHERE tier = ?1 AND chunk_end_ms <= ?2",
+                    params![tier, cutoff],
+                )?;
+            }
             tx.execute(
                 "DELETE FROM disk_metrics_1s WHERE ts_ms < ?1",
                 params![cutoff_1s_aligned],
@@ -2179,7 +2283,7 @@ impl Storage {
 
             tx.commit()?;
             self.stats.sub_sys_1s(deleted_sys_1s);
-            self.stats.sub_app_1s(deleted_app_1s);
+            self.stats.sub_app_1s(deleted_app_1s + archived_1s_removed);
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         }
 

@@ -603,3 +603,109 @@ pub struct FileTraceStartRequest {
     #[serde(default)]
     pub binary_id: Option<i64>,
 }
+
+// ---------------------------------------------------------------------------------------------
+// Persisted file access history (opt-in, recorded from kernel ETW `FileIo`)
+// ---------------------------------------------------------------------------------------------
+
+pub const FILE_OP_CREATE: u8 = 1;
+pub const FILE_OP_READ: u8 = 2;
+pub const FILE_OP_WRITE: u8 = 4;
+pub const FILE_OP_DELETE: u8 = 8;
+pub const FILE_OP_RENAME: u8 = 16;
+
+/// Converts a `FILE_OP_*` bit mask to the wire names (`create`, `read`, `write`, `delete`, `rename`).
+pub fn file_ops_to_strings(mask: u8) -> Vec<String> {
+    [
+        (FILE_OP_CREATE, "create"),
+        (FILE_OP_READ, "read"),
+        (FILE_OP_WRITE, "write"),
+        (FILE_OP_DELETE, "delete"),
+        (FILE_OP_RENAME, "rename"),
+    ]
+    .into_iter()
+    .filter(|(bit, _)| mask & bit != 0)
+    .map(|(_, name)| name.to_string())
+    .collect()
+}
+
+fn default_file_history_retention_days() -> i64 {
+    7
+}
+
+/// User setting for background file access recording. **Off by default** (privacy-sensitive).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileHistoryConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_file_history_retention_days")]
+    pub retention_days: i64,
+}
+
+impl Default for FileHistoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            retention_days: default_file_history_retention_days(),
+        }
+    }
+}
+
+/// Recorder state plus its setting, returned by `GET /api/v1/file-history/status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileHistoryStatus {
+    #[serde(default)]
+    pub enabled: bool,
+    /// `true` while the background ETW recorder is actually running.
+    #[serde(default)]
+    pub active: bool,
+    /// `true` when recording is enabled but the service is not elevated.
+    #[serde(default)]
+    pub requires_elevation: bool,
+    #[serde(default)]
+    pub retention_days: i64,
+    #[serde(default)]
+    pub row_count: i64,
+}
+
+/// One flushed aggregate (one process on one path during one flush window) as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileAccessRecord {
+    pub ts_ms: i64,
+    pub pid: u32,
+    pub binary_id: Option<i64>,
+    pub process_name: String,
+    pub path: String,
+    pub ops_mask: u8,
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    pub event_count: u64,
+}
+
+/// File access of one app on one path, aggregated over a queried time window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileHistoryEntry {
+    #[serde(default)]
+    pub binary_id: Option<i64>,
+    #[serde(default)]
+    pub process_name: String,
+    pub path: String,
+    #[serde(default)]
+    pub ops: Vec<String>,
+    #[serde(default)]
+    pub read_bytes: u64,
+    #[serde(default)]
+    pub write_bytes: u64,
+    #[serde(default)]
+    pub event_count: u64,
+    #[serde(default)]
+    pub first_seen_ms: i64,
+    #[serde(default)]
+    pub last_seen_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileHistoryResponse {
+    #[serde(default)]
+    pub entries: Vec<FileHistoryEntry>,
+}

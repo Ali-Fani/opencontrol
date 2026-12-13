@@ -550,7 +550,7 @@ fn test_metrics_db_forward_migration_from_v0_preserves_data_and_wal() {
     let user_version: i64 = conn
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .expect("query user_version");
-    assert_eq!(user_version, 5);
+    assert_eq!(user_version, 7);
 
     let journal_mode: String = conn
         .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
@@ -1418,7 +1418,7 @@ fn test_metrics_db_forward_migration_v3_to_v4_preserves_data_and_wal() {
     let user_version: i64 = conn
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .expect("query user_version");
-    assert_eq!(user_version, 5);
+    assert_eq!(user_version, 7);
 
     let journal_mode: String = conn
         .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
@@ -1929,7 +1929,7 @@ fn test_migration_v5_drops_redundant_ts_indexes() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .expect("user_version");
-    assert_eq!(ver, 5);
+    assert_eq!(ver, 7);
 
     let redundant_count: i64 = conn
         .query_row(
@@ -1948,4 +1948,641 @@ fn test_migration_v5_drops_redundant_ts_indexes() {
         )
         .expect("secondary index");
     assert_eq!(secondary_exists, 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// File access history
+// ---------------------------------------------------------------------------------------------
+
+fn file_rec(
+    ts_ms: i64,
+    binary_id: Option<i64>,
+    name: &str,
+    path: &str,
+    ops_mask: u8,
+    read_bytes: u64,
+    write_bytes: u64,
+) -> opencontrol_common::models::FileAccessRecord {
+    opencontrol_common::models::FileAccessRecord {
+        ts_ms,
+        pid: 1234,
+        binary_id,
+        process_name: name.to_string(),
+        path: path.to_string(),
+        ops_mask,
+        read_bytes,
+        write_bytes,
+        event_count: 3,
+    }
+}
+
+#[test]
+fn test_file_history_insert_aggregate_and_filter() {
+    let dir = TempDirGuard::new("filehist_query");
+    let storage = Storage::open(&make_config(&dir)).expect("open storage");
+
+    let batch = vec![
+        // Same app + path in two flush windows: ops are OR-ed, bytes summed.
+        file_rec(1_000, Some(7), "app.exe", r"C:\data\a.txt", 2, 100, 0),
+        file_rec(61_000, Some(7), "app.exe", r"C:\data\a.txt", 4, 0, 50),
+        file_rec(61_000, Some(7), "app.exe", r"C:\data\100%_done.txt", 1, 0, 0),
+        file_rec(2_000, Some(9), "other.exe", r"C:\data\a.txt", 2, 5, 0),
+        file_rec(3_000, None, "ghost.exe", r"D:\x\y.bin", 8, 0, 0),
+    ];
+    assert_eq!(storage.insert_file_access_batch(&batch).unwrap(), 5);
+    assert_eq!(storage.insert_file_access_batch(&[]).unwrap(), 0);
+    assert_eq!(storage.file_history_row_count().unwrap(), 5);
+
+    let all = storage.query_file_history(None, 0, 100_000, None, 100).unwrap();
+    assert_eq!(all.len(), 4, "grouped per app+path");
+
+    let a = storage
+        .query_file_history(Some(7), 0, 100_000, Some("a.txt"), 100)
+        .unwrap();
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].ops, vec!["read".to_string(), "write".to_string()]);
+    assert_eq!((a[0].read_bytes, a[0].write_bytes, a[0].event_count), (100, 50, 6));
+    assert_eq!((a[0].first_seen_ms, a[0].last_seen_ms), (1_000, 61_000));
+
+    // Time window excludes the later flush.
+    let early = storage.query_file_history(Some(7), 0, 5_000, None, 100).unwrap();
+    assert_eq!(early.len(), 1);
+    assert_eq!(early[0].ops, vec!["read".to_string()]);
+
+    // `%` and `_` in the search text are literal, not wildcards.
+    let pct = storage
+        .query_file_history(None, 0, 100_000, Some("100%_done"), 100)
+        .unwrap();
+    assert_eq!(pct.len(), 1);
+    assert!(storage.query_file_history(None, 0, 100_000, Some("%"), 100).unwrap().len() == 1);
+
+    // Newest first, limit respected, case-insensitive substring.
+    assert_eq!(all[0].last_seen_ms, 61_000);
+    assert_eq!(storage.query_file_history(None, 0, 100_000, None, 2).unwrap().len(), 2);
+    assert_eq!(
+        storage.query_file_history(None, 0, 100_000, Some("A.TXT"), 100).unwrap().len(),
+        2
+    );
+}
+
+#[test]
+fn test_file_history_prune_and_clear() {
+    let dir = TempDirGuard::new("filehist_prune");
+    let storage = Storage::open(&make_config(&dir)).expect("open storage");
+    storage
+        .insert_file_access_batch(&[
+            file_rec(1_000, Some(1), "a.exe", r"C:\old.txt", 2, 1, 0),
+            file_rec(9_000, Some(1), "a.exe", r"C:\new.txt", 2, 1, 0),
+        ])
+        .unwrap();
+
+    assert_eq!(storage.prune_file_history(5_000).unwrap(), 1);
+    let left = storage.query_file_history(None, 0, 100_000, None, 10).unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].path, r"C:\new.txt");
+
+    assert_eq!(storage.clear_file_history().unwrap(), 1);
+    assert_eq!(storage.file_history_row_count().unwrap(), 0);
+}
+
+#[test]
+fn test_events_db_migration_adds_file_history_without_losing_events() {
+    let dir = TempDirGuard::new("filehist_migrate");
+    // A pre-existing events.db from before this feature: security_events only, user_version 0.
+    {
+        let conn = Connection::open(dir.path().join("events.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE security_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL,
+                event_type TEXT NOT NULL, binary_id INTEGER, pid INTEGER, parent_pid INTEGER,
+                severity TEXT NOT NULL, summary TEXT NOT NULL, details_json TEXT NOT NULL);
+             INSERT INTO security_events (ts_ms, event_type, severity, summary, details_json)
+                VALUES (42, 'process_start', 'info', 'legacy row', '{}');",
+        )
+        .unwrap();
+    }
+
+    for _ in 0..2 {
+        // Second iteration proves the migration is idempotent on an already-migrated db.
+        let storage = Storage::open(&make_config(&dir)).expect("open migrates");
+        assert_eq!(storage.file_history_row_count().unwrap(), 0);
+        let (_, _, _, events) = storage.get_stats().unwrap();
+        assert_eq!(events, 1, "legacy security event preserved");
+    }
+
+    let conn = Connection::open(dir.path().join("events.db")).unwrap();
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
+    assert_eq!(version, 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compact app metrics layout (migration v6)
+// ---------------------------------------------------------------------------------------------
+
+/// Seeds a pre-v6 `metrics.db`: rowid tables with REAL cpu/gpu percent, as older builds wrote.
+fn seed_pre_v6_metrics_db(path: &std::path::Path) {
+    let conn = Connection::open(path).expect("create pre-v6 metrics db");
+    let mut sql = String::new();
+    for t in ["app_metrics_1s", "app_metrics_10s", "app_metrics_1m"] {
+        sql.push_str(&format!(
+            "CREATE TABLE {t} (
+                ts_ms INTEGER NOT NULL, binary_id INTEGER NOT NULL, cpu_pct REAL NOT NULL,
+                mem_bytes INTEGER NOT NULL, disk_read_bps INTEGER NOT NULL,
+                disk_write_bps INTEGER NOT NULL, net_rx_bps INTEGER NOT NULL,
+                net_tx_bps INTEGER NOT NULL, gpu_pct REAL, instance_count INTEGER NOT NULL,
+                gpu_vram_bytes INTEGER, PRIMARY KEY (ts_ms, binary_id));
+             CREATE INDEX idx_{t}_bin_ts ON {t}(binary_id, ts_ms);"
+        ));
+    }
+    sql.push_str(
+        "INSERT INTO app_metrics_1s VALUES (1000, 7, 12.3456, 500, 1, 2, 3, 4, NULL, 2, NULL);
+         INSERT INTO app_metrics_1s VALUES (2000, 7, 0.0004045548266731203, 600, 0, 0, 0, 0, 33.333, 1, 4096);
+         INSERT INTO app_metrics_10s VALUES (10000, 7, 5.5, 700, 0, 0, 0, 0, NULL, 1, NULL);
+         INSERT INTO app_metrics_1m VALUES (60000, 8, 99.999, 800, 0, 0, 0, 0, 100.0, 3, 1);
+         PRAGMA user_version = 5;",
+    );
+    conn.execute_batch(&sql).expect("seed pre-v6 tables");
+}
+
+fn is_without_rowid(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT wr FROM pragma_table_list WHERE name = ?1",
+        [table],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|v| v == 1)
+    .unwrap_or(false)
+}
+
+#[test]
+fn test_v6_migration_converts_app_tables_and_preserves_data() {
+    let dir = TempDirGuard::new("mig_v6");
+    let path = dir.path().join("metrics.db");
+    seed_pre_v6_metrics_db(&path);
+
+    let storage = Storage::open(&make_config(&dir)).expect("migrate to v6");
+    drop(storage);
+
+    let conn = Connection::open(&path).unwrap();
+    let ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
+    assert_eq!(ver, 7);
+
+    for t in ["app_metrics_1s", "app_metrics_10s", "app_metrics_1m"] {
+        assert!(is_without_rowid(&conn, t), "{t} should be WITHOUT ROWID");
+        let has_old: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM pragma_table_info('{t}') WHERE name IN ('cpu_pct','gpu_pct')"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_old, 0, "{t} keeps no REAL percent columns");
+    }
+
+    // Values: rounded to hundredths, NULL preserved, other columns untouched.
+    let (cpu, gpu, mem, rx): (i64, Option<i64>, i64, i64) = conn
+        .query_row(
+            "SELECT cpu_centi_pct, gpu_centi_pct, mem_bytes, net_rx_bps FROM app_metrics_1s WHERE ts_ms = 1000",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!((cpu, gpu, mem, rx), (1235, None, 500, 3));
+    let (cpu, gpu, vram): (i64, Option<i64>, Option<i64>) = conn
+        .query_row(
+            "SELECT cpu_centi_pct, gpu_centi_pct, gpu_vram_bytes FROM app_metrics_1s WHERE ts_ms = 2000",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((cpu, gpu, vram), (0, Some(3333), Some(4096)));
+    let n_10s: i64 = conn.query_row("SELECT COUNT(*) FROM app_metrics_10s", [], |r| r.get(0)).unwrap();
+    let cpu_1m: i64 = conn
+        .query_row("SELECT cpu_centi_pct FROM app_metrics_1m WHERE binary_id = 8", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!((n_10s, cpu_1m), (1, 10000));
+
+    // Only the 1s table keeps the per-app index (it serves the "latest samples of one app" query).
+    let idx = |name: &str| -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name = ?1",
+            [name],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(idx("idx_app_metrics_1s_bin_ts"), 1);
+    assert_eq!(idx("idx_app_metrics_10s_bin_ts"), 0);
+    assert_eq!(idx("idx_app_metrics_1m_bin_ts"), 0);
+}
+
+#[test]
+fn test_v6_migration_is_idempotent_and_recovers_from_interrupted_run() {
+    let dir = TempDirGuard::new("mig_v6_resume");
+    let path = dir.path().join("metrics.db");
+    seed_pre_v6_metrics_db(&path);
+    {
+        // A crash after creating the temp table but before swapping it in.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE app_metrics_1s_v6 (junk INTEGER);").unwrap();
+    }
+    for _ in 0..3 {
+        let storage = Storage::open(&make_config(&dir)).expect("open + migrate");
+        let (_, app_rows, _, _) = storage.get_stats().unwrap();
+        assert_eq!(app_rows, 2, "no row lost or duplicated across reopen");
+    }
+    let conn = Connection::open(&path).unwrap();
+    let leftovers: i64 = conn
+        .query_row("SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%_v6'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(leftovers, 0);
+}
+
+#[test]
+fn test_fresh_database_uses_compact_app_layout() {
+    let dir = TempDirGuard::new("compact_fresh");
+    let storage = Storage::open(&make_config(&dir)).expect("open");
+    drop(storage);
+    let conn = Connection::open(dir.path().join("metrics.db")).unwrap();
+    for t in ["app_metrics_1s", "app_metrics_10s", "app_metrics_1m"] {
+        assert!(is_without_rowid(&conn, t), "{t}");
+    }
+}
+
+#[test]
+fn test_app_percentages_round_trip_through_compact_storage_and_rollups() {
+    let dir = TempDirGuard::new("compact_roundtrip");
+    let storage = Storage::open(&make_config(&dir)).expect("open");
+    let (bin, _) = storage
+        .upsert_binary(r"C:\Apps\x.exe", "x.exe", Some("h"), Some(1), None, None, None, None, true, 1_000)
+        .unwrap();
+
+    let now_ms = 10_000_000_000_i64;
+    let base = now_ms - 2 * 3_600_000; // old enough to be rolled up and past the 1s window
+    let mk = |ts_ms: i64, cpu: f32, gpu: Option<f32>| AppMetricSample {
+        ts_ms,
+        binary_id: bin,
+        cpu_pct: cpu,
+        mem_bytes: 1_000_000,
+        disk_read_bps: 0,
+        disk_write_bps: 0,
+        net_rx_bps: 0,
+        net_tx_bps: 0,
+        gpu_pct: gpu,
+        gpu_vram_bytes: None,
+        instance_count: 1,
+    };
+    // Ten 1s samples in one 10s bucket: cpu 10.00 .. 19.00, gpu 50.55 on half of them.
+    let samples: Vec<_> = (0..10)
+        .map(|i| mk(base + i * 1_000, 10.0 + i as f32, (i % 2 == 0).then_some(50.55)))
+        .collect();
+    storage.insert_app_samples(&samples).unwrap();
+
+    // Reads return hundredths-precision values, not noisy floats.
+    let detail = storage.get_binary_detail(bin).unwrap().expect("detail");
+    assert_eq!(detail.recent_metrics.len(), 10);
+    assert!((detail.recent_metrics[0].cpu_pct - 10.0).abs() < 0.005);
+    assert_eq!(detail.recent_metrics[0].gpu_pct.map(|g| (g * 100.0).round() as i32), Some(5055));
+    assert!(detail.recent_metrics[1].gpu_pct.is_none());
+
+    // Sub-hundredth noise is dropped on the way in (the common idle case).
+    storage.insert_app_samples(&[mk(base + 20_000, 0.0004045, None)]).unwrap();
+    let idle = storage.get_binary_detail(bin).unwrap().unwrap();
+    assert_eq!(idle.recent_metrics.last().unwrap().cpu_pct, 0.0);
+
+    // Aggregation over the raw tier: average of 10..19 is 14.5.
+    let aggs = storage
+        .query_top_apps(base, base + 9_000, SortMetric::Cpu, 5)
+        .unwrap();
+    assert_eq!(aggs.len(), 1);
+    assert!((aggs[0].avg_cpu_pct - 14.5).abs() < 0.01, "avg {}", aggs[0].avg_cpu_pct);
+    assert!((aggs[0].max_cpu_pct - 19.0).abs() < 0.01);
+    assert!((aggs[0].max_gpu_pct - 50.55).abs() < 0.01);
+
+    // Rollup 1s -> 10s keeps integer hundredths and the right average.
+    storage.run_rollup_and_prune(now_ms, &RetentionConfig::default()).unwrap();
+    let conn = Connection::open(dir.path().join("metrics.db")).unwrap();
+    let (cpu, ty): (i64, String) = conn
+        .query_row(
+            "SELECT cpu_centi_pct, typeof(cpu_centi_pct) FROM app_metrics_10s WHERE binary_id = ?1 AND ts_ms = ?2",
+            rusqlite::params![bin, (base / 10_000) * 10_000],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(ty, "integer");
+    assert_eq!(cpu, 1450);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cold storage: compressed per-app chunks (migration v7)
+// ---------------------------------------------------------------------------------------------
+
+const MIN_MS: i64 = 60_000;
+const HOUR_MS: i64 = 3_600_000;
+
+/// 5 apps with varied CPU/memory/disk/GPU (some NULL) sampled every 30 s for `hours` hours from
+/// `base`. Returns the binary ids.
+fn seed_app_history(storage: &Storage, base: i64, hours: i64) -> Vec<i64> {
+    let ids: Vec<i64> = (0..5)
+        .map(|i| {
+            storage
+                .upsert_binary(
+                    &format!(r"C:\Apps\app{i}.exe"),
+                    &format!("app{i}.exe"),
+                    Some(&format!("h{i}")),
+                    Some(100 + i as u64),
+                    None,
+                    None,
+                    None,
+                    None,
+                    true,
+                    base,
+                )
+                .unwrap()
+                .0
+        })
+        .collect();
+    let ticks = hours * HOUR_MS / 30_000;
+    let mut samples = Vec::new();
+    for t in 0..ticks {
+        for (i, id) in ids.iter().enumerate() {
+            let i = i as i64;
+            samples.push(AppMetricSample {
+                ts_ms: base + t * 30_000,
+                binary_id: *id,
+                cpu_pct: ((t * (i + 1)) % 97) as f32 / 3.0,
+                mem_bytes: (100_000_000 + i * 50_000_000 + (t % 13) * 1_000_000) as u64,
+                disk_read_bps: ((t * 7 + i) % 5_000) as u64,
+                disk_write_bps: ((t * 3) % 900) as u64,
+                net_rx_bps: ((t + i) % 40) as u64 * 100,
+                net_tx_bps: (i as u64) * 10,
+                gpu_pct: (i % 2 == 0 && t % 3 != 0).then_some(((t % 50) as f32) / 2.0),
+                gpu_vram_bytes: (i % 2 == 0).then_some((300_000_000 + t * 1024) as u64),
+                instance_count: 1 + (t % 4) as u32,
+            });
+        }
+    }
+    storage.insert_app_samples(&samples).unwrap();
+    ids
+}
+
+fn all_sorts() -> [SortMetric; 6] {
+    [
+        SortMetric::Cpu,
+        SortMetric::Mem,
+        SortMetric::Disk,
+        SortMetric::Net,
+        SortMetric::Gpu,
+        SortMetric::GpuVram,
+    ]
+}
+
+fn snapshot_top_apps(storage: &Storage, windows: &[(i64, i64)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (from, to) in windows {
+        for sort in all_sorts() {
+            let apps = storage.query_top_apps(*from, *to, sort, 100).unwrap();
+            out.push(format!("{from}-{to} {sort:?} {apps:?}"));
+        }
+    }
+    out
+}
+
+fn hot_rows(dir: &TempDirGuard, table: &str) -> i64 {
+    let conn = Connection::open(dir.path().join("metrics.db")).unwrap();
+    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn test_archive_keeps_every_query_result_identical() {
+    let dir = TempDirGuard::new("archive_parity");
+    let storage = Storage::open(&make_config(&dir)).expect("open");
+    let base = 10 * HOUR_MS; // slice-aligned
+    seed_app_history(&storage, base, 3);
+    let now = base + 3 * HOUR_MS;
+    let archive_after = 30 * MIN_MS; // hot boundary at base + 2.5h
+
+    // Windows inside the cold zone, exactly on chunk edges, straddling the hot/cold boundary,
+    // and entirely hot. Each is <= 1h so the 1s tier answers.
+    let windows = [
+        (base + 10 * MIN_MS, base + 15 * MIN_MS),
+        (base + 5 * MIN_MS, base + 10 * MIN_MS),                 // exact chunk edges
+        (base + 5 * MIN_MS + 1, base + 10 * MIN_MS - 1),         // strictly inside one chunk
+        (base + 2 * HOUR_MS + 20 * MIN_MS, base + 2 * HOUR_MS + 40 * MIN_MS), // straddles boundary
+        (base + 2 * HOUR_MS + 40 * MIN_MS, base + 2 * HOUR_MS + 55 * MIN_MS), // hot only
+        (base, base + HOUR_MS),                                   // a full hour of cold data
+    ];
+    let before = snapshot_top_apps(&storage, &windows);
+    assert!(before.iter().all(|s| s.contains("app")), "query returns data");
+
+    let total_before = hot_rows(&dir, "app_metrics_1s");
+    let report = storage.archive_old_app_metrics(now, archive_after, usize::MAX).unwrap();
+    assert!(report.chunks_written > 0 && report.rows_archived > 0);
+    assert!(!report.more_pending);
+    // Everything older than the cutoff left the hot table; the rest stayed.
+    let hot_after = hot_rows(&dir, "app_metrics_1s");
+    assert_eq!(hot_after + report.rows_archived as i64, total_before);
+    let conn = Connection::open(dir.path().join("metrics.db")).unwrap();
+    let oldest_hot: i64 = conn
+        .query_row("SELECT MIN(ts_ms) FROM app_metrics_1s", [], |r| r.get(0))
+        .unwrap();
+    assert!(oldest_hot >= base + 2 * HOUR_MS + 25 * MIN_MS, "hot starts at the last full slice");
+
+    let after = snapshot_top_apps(&storage, &windows);
+    assert_eq!(before, after, "results must not depend on where a sample is stored");
+
+    // Smaller than what it replaced (~26 B/row hot) even for this noisy synthetic data in tiny
+    // 50-row chunks; real, mostly-idle data compresses ~10-27x (see the archive codec tests).
+    let (bytes, rows) = storage.archive_footprint().unwrap();
+    assert_eq!(rows as usize, report.rows_archived);
+    assert!((bytes as usize) * 2 < report.rows_archived * 26, "{bytes} B for {rows} rows");
+}
+
+#[test]
+fn test_archive_is_idempotent_resumable_and_leaves_recent_data_alone() {
+    let dir = TempDirGuard::new("archive_resume");
+    let storage = Storage::open(&make_config(&dir)).expect("open");
+    let base = 10 * HOUR_MS;
+    seed_app_history(&storage, base, 3);
+    let now = base + 3 * HOUR_MS;
+
+    // Budgeted passes make progress and report that more remains.
+    let first = storage.archive_old_app_metrics(now, 30 * MIN_MS, 3).unwrap();
+    assert_eq!(first.chunks_written, 3);
+    assert!(first.more_pending);
+    let mut passes = 1;
+    loop {
+        let r = storage.archive_old_app_metrics(now, 30 * MIN_MS, 3).unwrap();
+        passes += 1;
+        if !r.more_pending {
+            break;
+        }
+        assert!(passes < 100, "must converge");
+    }
+    // A finished archive does nothing more.
+    let again = storage.archive_old_app_metrics(now, 30 * MIN_MS, usize::MAX).unwrap();
+    assert_eq!(again, opencontrol_storage::ArchiveReport::default());
+
+    // Data newer than the cutoff stays hot.
+    let recent: i64 = hot_rows(&dir, "app_metrics_1s");
+    assert!(recent > 0);
+    // A bigger "keep hot" window archives nothing.
+    let none = storage.archive_old_app_metrics(now, 100 * HOUR_MS, usize::MAX).unwrap();
+    assert_eq!(none.chunks_written, 0);
+}
+
+#[test]
+fn test_late_rows_for_an_archived_slice_are_merged() {
+    let dir = TempDirGuard::new("archive_late");
+    let storage = Storage::open(&make_config(&dir)).expect("open");
+    let base = 10 * HOUR_MS;
+    let ids = seed_app_history(&storage, base, 1);
+    let now = base + 4 * HOUR_MS;
+    storage.archive_old_app_metrics(now, 30 * MIN_MS, usize::MAX).unwrap();
+    assert_eq!(hot_rows(&dir, "app_metrics_1s"), 0);
+    let (_, rows_before) = storage.archive_footprint().unwrap();
+
+    // A re-written existing sample (same key) and a brand-new one, both inside archived slices.
+    let mk = |ts_ms: i64, cpu: f32| AppMetricSample {
+        ts_ms,
+        binary_id: ids[0],
+        cpu_pct: cpu,
+        mem_bytes: 1,
+        disk_read_bps: 0,
+        disk_write_bps: 0,
+        net_rx_bps: 0,
+        net_tx_bps: 0,
+        gpu_pct: None,
+        gpu_vram_bytes: None,
+        instance_count: 1,
+    };
+    storage.insert_app_samples(&[mk(base, 55.0), mk(base + 7_000, 11.0)]).unwrap();
+    let r = storage.archive_old_app_metrics(now, 30 * MIN_MS, usize::MAX).unwrap();
+    assert_eq!(r.rows_archived, 2);
+    assert_eq!(hot_rows(&dir, "app_metrics_1s"), 0);
+    let (_, rows_after) = storage.archive_footprint().unwrap();
+    assert_eq!(rows_after, rows_before + 1, "overwrite replaced, new row added");
+
+    // The overwritten value is the one that is read back.
+    let apps = storage.query_top_apps(base, base, SortMetric::Cpu, 10).unwrap();
+    let hit = apps.iter().find(|a| a.binary_id == ids[0]).expect("app present");
+    assert!((hit.avg_cpu_pct - 55.0).abs() < 0.01, "got {}", hit.avg_cpu_pct);
+}
+
+#[test]
+fn test_archive_covers_10s_and_1m_tiers() {
+    let dir = TempDirGuard::new("archive_tiers");
+    let storage = Storage::open(&make_config(&dir)).expect("open");
+    let base = 100 * HOUR_MS;
+    let (bin, _) = storage
+        .upsert_binary(r"C:\Apps\t.exe", "t.exe", Some("h"), Some(1), None, None, None, None, true, base)
+        .unwrap();
+    {
+        let conn = Connection::open(dir.path().join("metrics.db")).unwrap();
+        for i in 0..(20 * HOUR_MS / 10_000) {
+            conn.execute(
+                "INSERT INTO app_metrics_10s VALUES (?1, ?2, ?3, ?4, 0, 0, 0, 0, NULL, 1, NULL)",
+                rusqlite::params![base + i * 10_000, bin, (i % 100) * 10, 1_000 + i],
+            )
+            .unwrap();
+        }
+        for i in 0..(48 * 60) {
+            conn.execute(
+                "INSERT INTO app_metrics_1m VALUES (?1, ?2, ?3, ?4, 5, 5, 0, 0, 250, 2, 77)",
+                rusqlite::params![base + i * MIN_MS, bin, (i % 50) * 20, 2_000 + i],
+            )
+            .unwrap();
+        }
+    }
+    let now = base + 50 * HOUR_MS;
+    // 10s tier is used for spans of 1h..24h, the 1m tier beyond that.
+    let windows = [
+        (base + HOUR_MS, base + 10 * HOUR_MS),
+        (base + 2 * HOUR_MS + 17, base + 19 * HOUR_MS + 99),
+        (base, base + 40 * HOUR_MS),
+        (base + 3 * HOUR_MS, base + 47 * HOUR_MS),
+    ];
+    let before = snapshot_top_apps(&storage, &windows);
+    let r = storage.archive_old_app_metrics(now, HOUR_MS, usize::MAX).unwrap();
+    assert!(r.chunks_written > 0);
+    assert_eq!(hot_rows(&dir, "app_metrics_10s") + hot_rows(&dir, "app_metrics_1m") > 0, true);
+    assert_eq!(before, snapshot_top_apps(&storage, &windows));
+
+    let conn = Connection::open(dir.path().join("metrics.db")).unwrap();
+    let tiers: Vec<i64> = conn
+        .prepare("SELECT DISTINCT tier FROM app_metrics_archive ORDER BY tier")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(tiers, vec![10, 60]);
+}
+
+#[test]
+fn test_retention_prunes_expired_chunks_and_keeps_stats_consistent() {
+    let dir = TempDirGuard::new("archive_prune");
+    let cfg = make_config(&dir);
+    let storage = Storage::open(&cfg).expect("open");
+    let base = 10 * HOUR_MS;
+    seed_app_history(&storage, base, 2); // 2h x 5 apps x 120 ticks/h = 1200 rows
+    let seeded_rows = 1200;
+    let now = base + 3 * HOUR_MS;
+    storage.archive_old_app_metrics(now, 30 * MIN_MS, usize::MAX).unwrap();
+    let (_, archived) = storage.archive_footprint().unwrap();
+    assert!(archived > 0);
+    let (_, app_rows, _, _) = storage.get_stats().unwrap();
+    assert_eq!(app_rows, seeded_rows, "archiving moves rows, it does not lose them");
+
+    // A restart recounts hot + archived rows.
+    drop(storage);
+    let storage = Storage::open(&cfg).expect("reopen");
+    assert_eq!(storage.get_stats().unwrap().1, seeded_rows);
+
+    // Far in the future everything is past the 24h raw-1s retention: chunks expire too.
+    let retention = RetentionConfig::default();
+    storage.run_rollup_and_prune(base + 100 * HOUR_MS, &retention).unwrap();
+    let (bytes, rows) = storage.archive_footprint().unwrap();
+    assert_eq!((bytes, rows), (0, 0));
+    assert_eq!(storage.get_stats().unwrap().1, 0);
+}
+
+#[test]
+fn test_incremental_auto_vacuum_returns_freed_pages() {
+    let dir = TempDirGuard::new("archive_vacuum");
+    let storage = Storage::open(&make_config(&dir)).expect("open");
+    let base = 10 * HOUR_MS;
+    seed_app_history(&storage, base, 3);
+    storage
+        .archive_old_app_metrics(base + 4 * HOUR_MS, 30 * MIN_MS, usize::MAX)
+        .unwrap();
+    drop(storage);
+    let conn = Connection::open(dir.path().join("metrics.db")).unwrap();
+    let mode: i64 = conn.query_row("PRAGMA auto_vacuum;", [], |r| r.get(0)).unwrap();
+    assert_eq!(mode, 2, "incremental");
+    let free: i64 = conn.query_row("PRAGMA freelist_count;", [], |r| r.get(0)).unwrap();
+    assert_eq!(free, 0, "freed pages were handed back");
+}
+
+#[test]
+fn test_existing_database_is_switched_to_incremental_auto_vacuum() {
+    let dir = TempDirGuard::new("archive_switch_vacuum");
+    {
+        // A database from before this feature: default auto_vacuum (none), version 6.
+        let storage = Storage::open(&make_config(&dir)).expect("open");
+        drop(storage);
+        let conn = Connection::open(dir.path().join("metrics.db")).unwrap();
+        conn.execute_batch("PRAGMA auto_vacuum = NONE; VACUUM; DROP TABLE app_metrics_archive; PRAGMA user_version = 6;")
+            .unwrap();
+        let mode: i64 = conn.query_row("PRAGMA auto_vacuum;", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode, 0);
+    }
+    let _storage = Storage::open(&make_config(&dir)).expect("migrate");
+    let conn = Connection::open(dir.path().join("metrics.db")).unwrap();
+    let mode: i64 = conn.query_row("PRAGMA auto_vacuum;", [], |r| r.get(0)).unwrap();
+    let ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
+    let has_archive: i64 = conn
+        .query_row("SELECT COUNT(*) FROM sqlite_master WHERE name = 'app_metrics_archive'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!((mode, ver, has_archive), (2, 7, 1));
 }

@@ -1,5 +1,8 @@
 pub mod db;
+mod archive;
+mod file_history;
 pub mod queries;
+pub use archive::ArchiveReport;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -22,6 +25,9 @@ pub enum StorageError {
 
     #[error("database mutex poisoned: {0}")]
     LockPoisoned(String),
+
+    #[error("corrupt compressed metrics chunk: {0}")]
+    ArchiveCorrupt(String),
 }
 
 pub type Result<T> = std::result::Result<T, StorageError>;
@@ -45,7 +51,7 @@ impl StatsCache {
         if delta > 0 {
             let _ = self
                 .sys_1s_rows
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                     Some((v - delta).max(0))
                 });
         }
@@ -61,7 +67,7 @@ impl StatsCache {
         if delta > 0 {
             let _ = self
                 .app_1s_rows
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                     Some((v - delta).max(0))
                 });
         }
@@ -79,7 +85,7 @@ impl StatsCache {
         if delta > 0 {
             let _ = self
                 .event_count
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                     Some((v - delta).max(0))
                 });
         }
@@ -119,8 +125,14 @@ impl Storage {
 
         let sys_1s_rows: i64 =
             metrics_conn.query_row("SELECT COUNT(*) FROM sys_metrics_1s", [], |r| r.get(0))?;
-        let app_1s_rows: i64 =
-            metrics_conn.query_row("SELECT COUNT(*) FROM app_metrics_1s", [], |r| r.get(0))?;
+        // 1s app rows still in the hot table plus those already moved into compressed chunks.
+        let app_1s_rows: i64 = metrics_conn
+            .query_row("SELECT COUNT(*) FROM app_metrics_1s", [], |r| r.get::<_, i64>(0))?
+            + metrics_conn.query_row(
+                "SELECT COALESCE(SUM(row_count), 0) FROM app_metrics_archive WHERE tier = 1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?;
         let binary_count: i64 =
             metadata_conn.query_row("SELECT COUNT(*) FROM binaries", [], |r| r.get(0))?;
         let event_count: i64 =

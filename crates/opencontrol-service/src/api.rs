@@ -44,6 +44,8 @@ pub struct AppState {
     pub shutdown_notify: Arc<Notify>,
     pub auth_token: Arc<String>,
     pub file_trace: Arc<opencontrol_collectors::FileTraceManager>,
+    pub file_history_config: Arc<RwLock<opencontrol_common::FileHistoryConfig>>,
+    pub file_history: Arc<opencontrol_collectors::FileHistoryRecorder>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -68,6 +70,12 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/file-trace", get(get_file_trace))
         .route("/api/v1/file-trace/start", post(start_file_trace))
         .route("/api/v1/file-trace/stop", post(stop_file_trace))
+        .route(
+            "/api/v1/file-history",
+            get(query_file_history).delete(clear_file_history),
+        )
+        .route("/api/v1/file-history/status", get(get_file_history_status))
+        .route("/api/v1/file-history/config", axum::routing::put(update_file_history_config))
         .route("/api/v1/events", get(query_events))
         .route("/api/v1/pins", get(list_pins).post(create_pin))
         .route("/api/v1/rules", get(list_rules))
@@ -999,6 +1007,82 @@ async fn test_telemetry(
     }
     sentry::capture_message("OpenControl service test error report", sentry::Level::Error);
     Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+// ---- Persisted file access history (opt-in) ----
+
+async fn file_history_status(state: &AppState) -> Result<opencontrol_common::FileHistoryStatus, (StatusCode, String)> {
+    let cfg = state.file_history_config.read().await.clone();
+    let active = state.file_history.is_active();
+    let storage = state.storage.clone();
+    let row_count = tokio::task::spawn_blocking(move || storage.file_history_row_count())
+        .await
+        .map_err(internal_err)?
+        .map_err(internal_err)?;
+    Ok(opencontrol_common::FileHistoryStatus {
+        enabled: cfg.enabled,
+        active,
+        requires_elevation: cfg.enabled && !active && !opencontrol_collectors::is_process_elevated(),
+        retention_days: cfg.retention_days,
+        row_count,
+    })
+}
+
+async fn get_file_history_status(
+    State(state): State<AppState>,
+) -> Result<Json<opencontrol_common::FileHistoryStatus>, (StatusCode, String)> {
+    Ok(Json(file_history_status(&state).await?))
+}
+
+async fn update_file_history_config(
+    State(state): State<AppState>,
+    Json(mut new_cfg): Json<opencontrol_common::FileHistoryConfig>,
+) -> Result<Json<opencontrol_common::FileHistoryStatus>, (StatusCode, String)> {
+    new_cfg.retention_days = crate::file_history::clamp_retention_days(new_cfg.retention_days);
+    let path = state.config.data_dir.join(crate::file_history::CONFIG_FILE);
+    let serialized = serde_json::to_string_pretty(&new_cfg).map_err(internal_err)?;
+    tokio::task::spawn_blocking(move || std::fs::write(path, serialized))
+        .await
+        .map_err(internal_err)?
+        .map_err(internal_err)?;
+    *state.file_history_config.write().await = new_cfg;
+    Ok(Json(file_history_status(&state).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct FileHistoryParams {
+    binary_id: Option<i64>,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn query_file_history(
+    State(state): State<AppState>,
+    Query(q): Query<FileHistoryParams>,
+) -> Result<Json<opencontrol_common::FileHistoryResponse>, (StatusCode, String)> {
+    let storage = state.storage.clone();
+    let now = Utc::now().timestamp_millis();
+    let to_ms = q.to_ms.unwrap_or(now);
+    let from_ms = q.from_ms.unwrap_or(to_ms - 24 * 60 * 60 * 1000);
+    let limit = q.limit.unwrap_or(500).clamp(1, 5000);
+    let entries = tokio::task::spawn_blocking(move || {
+        storage.query_file_history(q.binary_id, from_ms, to_ms, q.q.as_deref(), limit)
+    })
+    .await
+    .map_err(internal_err)?
+    .map_err(internal_err)?;
+    Ok(Json(opencontrol_common::FileHistoryResponse { entries }))
+}
+
+async fn clear_file_history(State(state): State<AppState>) -> Result<StatusCode, (StatusCode, String)> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || storage.clear_file_history())
+        .await
+        .map_err(internal_err)?
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn get_per_device_config(State(state): State<AppState>) -> Json<PerDeviceConfig> {
