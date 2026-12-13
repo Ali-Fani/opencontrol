@@ -14,6 +14,8 @@ use crate::disk::DiskCollector;
 use crate::etw::{EtwCollector, is_process_elevated};
 use crate::gpu::GpuCollector;
 use crate::network::NetworkTopology;
+use crate::pdh_system::SystemPdh;
+use crate::process_mem::private_working_set_bytes;
 use crate::signature::{AsyncSignatureCache, BinaryMetadata};
 use crate::thermal::ThermalCollector;
 
@@ -111,6 +113,7 @@ pub struct SystemCollector {
     gpu: GpuCollector,
     thermal: ThermalCollector,
     disk: Option<DiskCollector>,
+    pdh: SystemPdh,
     net_topology: Option<NetworkTopology>,
     etw: Option<EtwCollector>,
     etw_failed: bool,
@@ -137,6 +140,7 @@ impl SystemCollector {
             gpu: GpuCollector::new(),
             thermal: ThermalCollector::new(),
             disk: None,
+            pdh: SystemPdh::new(),
             net_topology: None,
             etw: None,
             etw_failed: false,
@@ -171,19 +175,22 @@ impl SystemCollector {
         self.sys.refresh_memory();
         self.sys.refresh_processes(ProcessesToUpdate::All, true);
         self.networks.refresh(true);
-        if collect_per_device {
-            self.net_topology
-                .get_or_insert_with(NetworkTopology::new)
-                .refresh_if_stale();
-        } else {
-            self.net_topology = None;
-        }
+        // Topology is always kept (refreshed every 15s) so system totals can exclude
+        // virtual / tunnel / filter adapters even when per-device metrics are off.
+        self.net_topology
+            .get_or_insert_with(NetworkTopology::new)
+            .refresh_if_stale();
+        let pdh_sample = self.pdh.sample();
         let gpu_sample = self.gpu.sample(ts_ms);
         let thermal_sample = self.thermal.sample();
         let app_pids = visible_window_pids();
 
         let num_cpus = self.sys.cpus().len().max(1) as f32;
-        let cpu_pct = self.sys.global_cpu_usage().clamp(0.0, 100.0);
+        // Prefer Task Manager's `% Processor Utility`; fall back to GetSystemTimes-based usage.
+        let cpu_pct = pdh_sample
+            .cpu_utility_pct
+            .unwrap_or_else(|| self.sys.global_cpu_usage())
+            .clamp(0.0, 100.0);
         let mem_used_bytes = self.sys.used_memory();
         let mem_total_bytes = self.sys.total_memory();
 
@@ -197,7 +204,7 @@ impl SystemCollector {
             let is_filter = meta
                 .map(|m| m.if_kind == "filter")
                 .unwrap_or_else(|| iface.contains("Filter Driver") || iface.contains("Packet Driver"));
-            if !is_filter {
+            if counts_toward_net_total(meta.map(|m| m.if_kind.as_str()), iface) {
                 total_net_rx = total_net_rx.saturating_add(rx);
                 total_net_tx = total_net_tx.saturating_add(tx);
             }
@@ -286,6 +293,7 @@ impl SystemCollector {
 
         for (pid, proc) in raw_procs {
             let disk = proc.disk_usage();
+            let proc_pid = pid.as_u32();
             let proc_read_bps = (disk.read_bytes as f64 / elapsed_secs) as u64;
             let proc_write_bps = (disk.written_bytes as f64 / elapsed_secs) as u64;
             total_disk_read = total_disk_read.saturating_add(proc_read_bps);
@@ -305,7 +313,6 @@ impl SystemCollector {
 
             let name = proc.name().to_string_lossy().into_owned();
             let proc_cpu = (proc.cpu_usage() / num_cpus).clamp(0.0, 100.0);
-            let proc_pid = pid.as_u32();
             let (proc_net_rx, proc_net_tx) = etw_tick
                 .per_pid_total_net
                 .get(&proc_pid)
@@ -320,7 +327,7 @@ impl SystemCollector {
                 user: proc.user_id().map(|u| u.to_string()),
                 start_time_ms: (proc.start_time() as i64).saturating_mul(1000),
                 cpu_pct: proc_cpu,
-                mem_bytes: proc.memory(),
+                mem_bytes: private_working_set_bytes(proc_pid).unwrap_or_else(|| proc.memory()),
                 disk_read_bps: proc_read_bps,
                 disk_write_bps: proc_write_bps,
                 net_rx_bps: proc_net_rx,
@@ -352,8 +359,10 @@ impl SystemCollector {
             cpu_pct,
             mem_used_bytes,
             mem_total_bytes,
-            disk_read_bps: total_disk_read,
-            disk_write_bps: total_disk_write,
+            // Physical disk throughput from PDH (matches Task Manager); the per-process
+            // I/O sum also counts cache/pipe/socket traffic, so it is only a fallback.
+            disk_read_bps: pdh_sample.disk_read_bps.unwrap_or(total_disk_read),
+            disk_write_bps: pdh_sample.disk_write_bps.unwrap_or(total_disk_write),
             net_rx_bps,
             net_tx_bps,
             gpu_pct: gpu_sample.system_gpu_pct,
@@ -383,6 +392,21 @@ impl SystemCollector {
 impl Default for SystemCollector {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Whether an adapter's traffic belongs in the system-wide network total. Only physical NICs
+/// count: virtual/tunnel/WSL/Hyper-V adapters re-carry traffic already counted on the
+/// physical uplink, and NDIS filters mirror their parent. With no topology info we fall back
+/// to name heuristics.
+fn counts_toward_net_total(kind: Option<&str>, iface: &str) -> bool {
+    match kind {
+        Some(k) => k == "physical",
+        None => {
+            !(iface.contains("Filter Driver")
+                || iface.contains("Packet Driver")
+                || iface.to_ascii_lowercase().contains("loopback"))
+        }
     }
 }
 
@@ -468,6 +492,16 @@ mod tests {
         assert_eq!(started2.len(), 1);
         assert_eq!(started2[0].pid, 300);
         assert_eq!(exited2, vec![(100, "a.exe".to_string())]);
+    }
+
+    #[test]
+    fn net_total_counts_only_physical_adapters() {
+        assert!(counts_toward_net_total(Some("physical"), "Ethernet"));
+        assert!(!counts_toward_net_total(Some("virtual"), "vEthernet (WSL)"));
+        assert!(!counts_toward_net_total(Some("filter"), "Ethernet-QoS Packet Scheduler-0000"));
+        assert!(counts_toward_net_total(None, "Ethernet"));
+        assert!(!counts_toward_net_total(None, "Loopback Pseudo-Interface 1"));
+        assert!(!counts_toward_net_total(None, "Ethernet-WFP Native MAC Layer LightWeight Filter Driver-0000"));
     }
 
     #[test]

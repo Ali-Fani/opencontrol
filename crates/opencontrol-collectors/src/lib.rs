@@ -4,6 +4,8 @@ pub mod gpu;
 pub mod gpu_backends;
 pub mod icon;
 pub mod network;
+pub mod pdh_system;
+pub mod process_mem;
 pub mod signature;
 pub mod system;
 pub mod thermal;
