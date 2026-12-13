@@ -10,6 +10,14 @@ pub struct AppConfig {
     pub modules: Vec<MonitorModuleConfig>,
     #[serde(default)]
     pub per_device_metrics: bool,
+    /// Per-app history older than this many minutes is moved into compressed chunks
+    /// (`0` turns compression off). See `opencontrol-storage`'s archive module.
+    #[serde(default = "default_archive_after_minutes")]
+    pub archive_after_minutes: i64,
+}
+
+fn default_archive_after_minutes() -> i64 {
+    120
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +76,7 @@ impl AppConfig {
                 MonitorModuleConfig { kind: "battery".into(), enabled: false, order: 7 },
             ],
             per_device_metrics: false,
+            archive_after_minutes: default_archive_after_minutes(),
         }
     }
 }

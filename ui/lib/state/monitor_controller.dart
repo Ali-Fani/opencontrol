@@ -656,6 +656,55 @@ class MonitorController extends ChangeNotifier {
     }
   }
 
+  /// Open file handles for every running process of a binary (or one [pid]).
+  Future<OpenFilesResponse> fetchOpenFiles(int binaryId, {int? pid}) {
+    return pid != null
+        ? _api.getProcessOpenFiles(pid)
+        : _api.getBinaryOpenFiles(binaryId);
+  }
+
+  /// Starts a live ETW file trace for one [pid] or every process of [binaryId].
+  Future<FileTraceSnapshot> startFileTrace(int binaryId, {int? pid}) {
+    return pid != null
+        ? _api.startFileTrace(pids: [pid])
+        : _api.startFileTrace(binaryId: binaryId);
+  }
+
+  Future<FileTraceSnapshot> pollFileTrace() => _api.getFileTrace();
+
+  // ---- Persisted file access history (opt-in) ----
+
+  Future<FileHistoryStatus> fetchFileHistoryStatus() =>
+      _api.getFileHistoryStatus();
+
+  Future<FileHistoryStatus> setFileHistory({
+    required bool enabled,
+    required int retentionDays,
+  }) =>
+      _api.updateFileHistoryConfig(
+        enabled: enabled,
+        retentionDays: retentionDays,
+      );
+
+  Future<List<FileHistoryEntry>> fetchFileHistory({
+    int? binaryId,
+    int? fromMs,
+    int? toMs,
+    String? query,
+    int? limit,
+  }) =>
+      _api.getFileHistory(
+        binaryId: binaryId,
+        fromMs: fromMs,
+        toMs: toMs,
+        query: query,
+        limit: limit ?? 1000,
+      );
+
+  Future<void> clearFileHistory() => _api.clearFileHistory();
+
+  Future<FileTraceSnapshot> stopFileTrace() => _api.stopFileTrace();
+
   void openEventsForBinary(int binaryId) {
     _eventsFilterBinaryId = binaryId;
     notifyListeners();

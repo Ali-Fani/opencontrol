@@ -60,6 +60,7 @@ enum WorkerCmd {
         if_id: Option<String>,
     },
     FetchBinaryDetail(i64),
+    FetchOpenFiles(i64),
     FetchIcons(Vec<i64>),
     RefreshApps,
     RefreshEvents,
@@ -113,6 +114,7 @@ struct SharedUiState {
     health: Option<HealthStatus>,
     inspected_binary_id: Option<i64>,
     inspected_binary_detail: Option<BinaryDetail>,
+    inspected_open_files: Option<(i64, opencontrol_common::OpenFilesResponse)>,
     icon_store: IconStore,
     icon_requested: HashSet<i64>,
     toast_text: String,
@@ -159,6 +161,7 @@ impl Default for SharedUiState {
             health: None,
             inspected_binary_id: None,
             inspected_binary_detail: None,
+            inspected_open_files: None,
             icon_store: IconStore::default(),
             icon_requested: HashSet::new(),
             toast_text: String::new(),
@@ -954,6 +957,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Ok(mut guard) = st.lock() {
                 guard.inspected_binary_id = Some(bin_id);
                 guard.inspected_binary_detail = None;
+                guard.inspected_open_files = None;
             }
             if let Some(win) = ui_weak.upgrade() {
                 win.set_inspector_open(true);
@@ -974,6 +978,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 clear_inspector_detail(&win);
             }
             let _ = tx.send(WorkerCmd::FetchBinaryDetail(bin_id));
+            let _ = tx.send(WorkerCmd::FetchOpenFiles(bin_id));
         });
     }
 
@@ -986,6 +991,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Ok(mut guard) = st.lock() {
                 guard.inspected_binary_id = Some(bin_id);
                 guard.inspected_binary_detail = None;
+                guard.inspected_open_files = None;
             }
             if let Some(win) = ui_weak.upgrade() {
                 win.set_inspector_open(true);
@@ -1000,6 +1006,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 clear_inspector_detail(&win);
             }
             let _ = tx.send(WorkerCmd::FetchBinaryDetail(bin_id));
+            let _ = tx.send(WorkerCmd::FetchOpenFiles(bin_id));
         });
     }
 
@@ -1010,6 +1017,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Ok(mut guard) = st.lock() {
                 guard.inspected_binary_id = None;
                 guard.inspected_binary_detail = None;
+                guard.inspected_open_files = None;
             }
             if let Some(win) = ui_weak.upgrade() {
                 win.set_inspector_open(false);
@@ -1149,6 +1157,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             && guard.inspected_binary_id == Some(bin_id)
                         {
                             guard.inspected_binary_detail = Some(detail);
+                        }
+                    }
+                    WorkerCmd::FetchOpenFiles(bin_id) => {
+                        if let Ok(files) = client.get_binary_open_files(bin_id)
+                            && let Ok(mut guard) = st.lock()
+                            && guard.inspected_binary_id == Some(bin_id)
+                        {
+                            guard.inspected_open_files = Some((bin_id, files));
                         }
                     }
                     WorkerCmd::FetchIcons(ids) => {
@@ -1449,6 +1465,39 @@ fn clear_inspector_detail(ui: &AppWindow) {
     ui.set_inspector_file_size(SharedString::new());
     ui.set_inspector_sha256(SharedString::new());
     ui.set_inspector_events(ModelRc::new(VecModel::from(Vec::<EventRow>::new())));
+    ui.set_inspector_open_files(SharedString::new());
+}
+
+/// Hides Windows system paths and directories, then summarizes the rest for the Lite inspector.
+fn format_open_files_summary(resp: &opencontrol_common::OpenFilesResponse) -> String {
+    let visible: Vec<&opencontrol_common::OpenFileEntry> = resp
+        .files
+        .iter()
+        .filter(|f| {
+            !f.is_directory && !f.path.to_ascii_lowercase().starts_with("c:\\windows\\")
+        })
+        .collect();
+    let mut out = format!(
+        "Open files: {} across {} process(es)",
+        visible.len(),
+        resp.pids_inspected
+    );
+    for f in visible.iter().take(5) {
+        out.push_str("\n");
+        out.push_str(&f.path);
+    }
+    if !resp.access_denied_pids.is_empty() {
+        out.push_str(&format!(
+            "\n{} process(es) {}",
+            resp.access_denied_pids.len(),
+            if resp.is_elevated {
+                "are protected"
+            } else {
+                "need Administrator rights"
+            }
+        ));
+    }
+    out
 }
 
 fn apply_inspector_detail_to_ui(ui: &AppWindow, state: &SharedUiState) {
@@ -1488,6 +1537,11 @@ fn apply_inspector_detail_to_ui(ui: &AppWindow, state: &SharedUiState) {
         })
         .collect();
     ui.set_inspector_events(ModelRc::new(VecModel::from(ev_rows)));
+    if let Some((id, files)) = state.inspected_open_files.as_ref()
+        && state.inspected_binary_id == Some(*id)
+    {
+        ui.set_inspector_open_files(format_open_files_summary(files).into());
+    }
 }
 
 fn apply_all_screens(ui: &AppWindow, state: &mut SharedUiState, cmd_tx: &mpsc::Sender<WorkerCmd>) {
@@ -2311,4 +2365,43 @@ fn fmt_bytes(bytes: u64) -> String {
 
 fn fmt_bps(bps: u64) -> String {
     format!("{}/s", fmt_bytes(bps))
+}
+
+#[cfg(test)]
+mod open_files_summary_tests {
+    use super::format_open_files_summary;
+    use opencontrol_common::{OpenFileEntry, OpenFilesResponse};
+
+    fn entry(path: &str, dir: bool) -> OpenFileEntry {
+        OpenFileEntry {
+            pid: 1,
+            path: path.into(),
+            is_directory: dir,
+            can_read: true,
+            can_write: false,
+            can_delete: false,
+            handle_count: 1,
+            file_size: None,
+        }
+    }
+
+    #[test]
+    fn summary_hides_system_and_directories_and_notes_denied() {
+        let resp = OpenFilesResponse {
+            pids_inspected: 2,
+            access_denied_pids: vec![9],
+            files: vec![
+                entry(r"C:\Users\me\a.txt", false),
+                entry(r"C:\Windows\System32\x.dll", false),
+                entry(r"C:\Users\me", true),
+            ],
+            truncated: false,
+            is_elevated: false,
+        };
+        let s = format_open_files_summary(&resp);
+        assert!(s.starts_with("Open files: 1 across 2 process(es)"));
+        assert!(s.contains(r"C:\Users\me\a.txt"));
+        assert!(!s.contains("System32"));
+        assert!(s.contains("need Administrator rights"));
+    }
 }

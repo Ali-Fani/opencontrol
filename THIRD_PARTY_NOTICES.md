@@ -27,6 +27,7 @@ It is built on top of the following open-source libraries, tools, and runtimes:
 | [tracing](https://github.com/tokio-rs/tracing) | Structured diagnostics & logging | MIT |
 | [tracing-subscriber](https://github.com/tokio-rs/tracing) | Log filtering and formatting | MIT |
 | [windows](https://github.com/microsoft/windows-rs) | Win32 API bindings (PDH, WinVerifyTrust, CryptCAT, Shell, Registry) | MIT OR Apache-2.0 |
+| [zstd](https://github.com/gyscos/zstd-rs) (bindings to [Zstandard](https://facebook.github.io/zstd/)) | Fast compression of older per-app history | MIT (Zstandard: BSD-3-Clause) |
 
 ## Flutter Desktop UI (`ui/`)
 
@@ -35,6 +36,7 @@ It is built on top of the following open-source libraries, tools, and runtimes:
 | [Flutter](https://flutter.dev/) | Cross-platform UI framework & Windows desktop runner | BSD-3-Clause |
 | [http](https://pub.dev/packages/http) | HTTP client for local API & GitHub release checks | BSD-3-Clause |
 | [intl](https://pub.dev/packages/intl) | Date, time, and number formatting | BSD-3-Clause |
+| [material_ui](https://pub.dev/packages/material_ui) | Material Design widget library (replaces the deprecated `flutter/material.dart`) | BSD-3-Clause |
 | [sentry](https://pub.dev/packages/sentry) | Optional anonymous error reporting (opt-in, pure Dart) | MIT |
 | [web_socket_channel](https://pub.dev/packages/web_socket_channel) | Live WebSocket telemetry stream | BSD-3-Clause |
 | [flutter_lints](https://pub.dev/packages/flutter_lints) | Static analysis lint rules | BSD-3-Clause |

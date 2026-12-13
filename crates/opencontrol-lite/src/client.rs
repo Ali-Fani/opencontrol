@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use opencontrol_common::{
-    AlertConfig, AppAggregate, AppRule, BinaryDetail, BinaryInfo, ControlActionResult,
+    AlertConfig, AppAggregate, AppRule, BinaryDetail, BinaryInfo, ControlActionResult, OpenFilesResponse,
     DiskSample, HealthStatus, LiveSnapshot, NetIfSample, PerDeviceConfig, SecurityEvent,
     SystemSample, TimelinePin,
 };
@@ -141,6 +141,12 @@ impl ServiceClient {
         let path = format!("/api/v1/binaries/{id}");
         let body = self.request_json("GET", &path, None)?;
         serde_json::from_str(&body).map_err(|e| format!("decode binary detail: {e}"))
+    }
+
+    pub fn get_binary_open_files(&mut self, id: i64) -> Result<OpenFilesResponse, String> {
+        let path = format!("/api/v1/binaries/{id}/files?limit=2000");
+        let body = self.request_json("GET", &path, None)?;
+        serde_json::from_str(&body).map_err(|e| format!("decode open files: {e}"))
     }
 
     pub fn get_binary_icon_png(&mut self, id: i64) -> Result<Vec<u8>, String> {

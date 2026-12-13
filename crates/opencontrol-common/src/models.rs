@@ -520,3 +520,201 @@ pub struct TelemetryConfig {
     #[serde(default)]
     pub enabled: bool,
 }
+
+/// One file (or directory) a process holds an open handle to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenFileEntry {
+    pub pid: u32,
+    pub path: String,
+    #[serde(default)]
+    pub is_directory: bool,
+    #[serde(default)]
+    pub can_read: bool,
+    #[serde(default)]
+    pub can_write: bool,
+    #[serde(default)]
+    pub can_delete: bool,
+    #[serde(default)]
+    pub handle_count: u32,
+    #[serde(default)]
+    pub file_size: Option<u64>,
+}
+
+/// Snapshot of open file handles for one PID or all PIDs of a binary.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenFilesResponse {
+    #[serde(default)]
+    pub pids_inspected: u32,
+    /// PIDs whose handle table could not be opened (protected, or service not elevated).
+    #[serde(default)]
+    pub access_denied_pids: Vec<u32>,
+    #[serde(default)]
+    pub files: Vec<OpenFileEntry>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub is_elevated: bool,
+}
+
+/// Aggregated live file activity of one process on one path (from kernel ETW `FileIo`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileActivityEntry {
+    pub pid: u32,
+    pub path: String,
+    /// Any of `create`, `read`, `write`, `delete`, `rename`.
+    #[serde(default)]
+    pub ops: Vec<String>,
+    #[serde(default)]
+    pub read_bytes: u64,
+    #[serde(default)]
+    pub write_bytes: u64,
+    #[serde(default)]
+    pub event_count: u64,
+    #[serde(default)]
+    pub last_seen_ms: i64,
+    /// Start of the [`FILE_HISTORY_BUCKET_MS`] bucket the activity happened in (recorder rows
+    /// only; `0` for live-trace rows, which are not bucketed).
+    #[serde(default)]
+    pub bucket_start_ms: i64,
+}
+
+/// File access history is recorded in event-time buckets of this length, so "what was app X
+/// doing at time T" is answered to within one bucket regardless of when rows are flushed.
+/// One second matches the timeline's finest resolution (the per-app samples are 1 s apart).
+pub const FILE_HISTORY_BUCKET_MS: i64 = 1_000;
+
+/// State of the on-demand live file trace plus its captured entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTraceSnapshot {
+    #[serde(default)]
+    pub active: bool,
+    /// `true` when the trace could not start because the service is not elevated.
+    #[serde(default)]
+    pub requires_elevation: bool,
+    #[serde(default)]
+    pub target_pids: Vec<u32>,
+    #[serde(default)]
+    pub started_at_ms: i64,
+    /// Events discarded because the entry cap was reached.
+    #[serde(default)]
+    pub dropped_events: u64,
+    /// Events whose file path could not be resolved (file opened before the trace began).
+    #[serde(default)]
+    pub unresolved_events: u64,
+    #[serde(default)]
+    pub entries: Vec<FileActivityEntry>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FileTraceStartRequest {
+    #[serde(default)]
+    pub pids: Vec<u32>,
+    #[serde(default)]
+    pub binary_id: Option<i64>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Persisted file access history (opt-in, recorded from kernel ETW `FileIo`)
+// ---------------------------------------------------------------------------------------------
+
+pub const FILE_OP_CREATE: u8 = 1;
+pub const FILE_OP_READ: u8 = 2;
+pub const FILE_OP_WRITE: u8 = 4;
+pub const FILE_OP_DELETE: u8 = 8;
+pub const FILE_OP_RENAME: u8 = 16;
+
+/// Converts a `FILE_OP_*` bit mask to the wire names (`create`, `read`, `write`, `delete`, `rename`).
+pub fn file_ops_to_strings(mask: u8) -> Vec<String> {
+    [
+        (FILE_OP_CREATE, "create"),
+        (FILE_OP_READ, "read"),
+        (FILE_OP_WRITE, "write"),
+        (FILE_OP_DELETE, "delete"),
+        (FILE_OP_RENAME, "rename"),
+    ]
+    .into_iter()
+    .filter(|(bit, _)| mask & bit != 0)
+    .map(|(_, name)| name.to_string())
+    .collect()
+}
+
+fn default_file_history_retention_days() -> i64 {
+    7
+}
+
+/// User setting for background file access recording. **Off by default** (privacy-sensitive).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileHistoryConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_file_history_retention_days")]
+    pub retention_days: i64,
+}
+
+impl Default for FileHistoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            retention_days: default_file_history_retention_days(),
+        }
+    }
+}
+
+/// Recorder state plus its setting, returned by `GET /api/v1/file-history/status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileHistoryStatus {
+    #[serde(default)]
+    pub enabled: bool,
+    /// `true` while the background ETW recorder is actually running.
+    #[serde(default)]
+    pub active: bool,
+    /// `true` when recording is enabled but the service is not elevated.
+    #[serde(default)]
+    pub requires_elevation: bool,
+    #[serde(default)]
+    pub retention_days: i64,
+    #[serde(default)]
+    pub row_count: i64,
+}
+
+/// One flushed aggregate (one process on one path during one flush window) as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileAccessRecord {
+    pub ts_ms: i64,
+    pub pid: u32,
+    pub binary_id: Option<i64>,
+    pub process_name: String,
+    pub path: String,
+    pub ops_mask: u8,
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    pub event_count: u64,
+}
+
+/// File access of one app on one path, aggregated over a queried time window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileHistoryEntry {
+    #[serde(default)]
+    pub binary_id: Option<i64>,
+    #[serde(default)]
+    pub process_name: String,
+    pub path: String,
+    #[serde(default)]
+    pub ops: Vec<String>,
+    #[serde(default)]
+    pub read_bytes: u64,
+    #[serde(default)]
+    pub write_bytes: u64,
+    #[serde(default)]
+    pub event_count: u64,
+    #[serde(default)]
+    pub first_seen_ms: i64,
+    #[serde(default)]
+    pub last_seen_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileHistoryResponse {
+    #[serde(default)]
+    pub entries: Vec<FileHistoryEntry>,
+}

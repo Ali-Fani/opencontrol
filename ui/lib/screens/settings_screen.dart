@@ -1,4 +1,4 @@
-﻿import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../models/models.dart';
@@ -9,6 +9,7 @@ import '../state/monitor_controller.dart';
 import '../state/settings_controller.dart';
 import '../state/theme_controller.dart';
 import '../utils/formatters.dart';
+import '../widgets/file_history_card.dart';
 import '../widgets/oc_dropdown.dart';
 import '../widgets/opencontrol_logo.dart';
 
@@ -774,6 +775,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        FileHistoryCard(controller: widget.monitorController),
+        const SizedBox(height: 16),
         Card(
           child: Padding(
             padding: const EdgeInsets.all(18),
@@ -1077,6 +1080,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     ('png', 'Application icon PNG encoding', 'MIT OR Apache-2.0'),
     ('sentry', 'Optional anonymous error reporting', 'Apache-2.0'),
     ('chrono / clap / tracing', 'Timestamps, CLI flags & diagnostics', 'MIT / Apache-2.0'),
+    ('zstd', 'Fast compression of older app history', 'MIT / BSD-3-Clause'),
     ('Slint', 'Lite / Gaming Desktop UI (crates/opencontrol-lite)', 'GPL-3.0-only'),
   ];
 
@@ -1085,6 +1089,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     ('http', 'Local REST client & GitHub release checks', 'BSD-3-Clause'),
     ('web_socket_channel', 'Live WebSocket telemetry stream', 'BSD-3-Clause'),
     ('intl', 'Date, time & number formatting', 'BSD-3-Clause'),
+    ('material_ui', 'Material Design widget library', 'BSD-3-Clause'),
     ('sentry', 'Optional anonymous UI error reporting', 'MIT'),
     ('Inno Setup', 'Custom Windows x64 installer packaging', 'Inno Setup License'),
   ];

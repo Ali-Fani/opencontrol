@@ -72,7 +72,7 @@ struct EtwAccum {
     net_bytes: HashMap<(u32, IpAddr, IpAddr), (u64, u64)>,
 }
 
-fn resolve_pid_from_thread(tid: u32, cache: &mut HashMap<u32, u32>) -> u32 {
+pub(crate) fn resolve_pid_from_thread(tid: u32, cache: &mut HashMap<u32, u32>) -> u32 {
     if tid == 0 || tid == u32::MAX {
         return 0;
     }
@@ -250,6 +250,16 @@ unsafe extern "system" fn event_record_callback(record_ptr: *mut EVENT_RECORD) {
 }
 
 fn build_trace_properties(session_name_w: &[u16]) -> Vec<u8> {
+    build_trace_properties_with_flags(
+        session_name_w,
+        EVENT_TRACE_FLAG_DISK_IO | EVENT_TRACE_FLAG_NETWORK_TCPIP,
+    )
+}
+
+pub(crate) fn build_trace_properties_with_flags(
+    session_name_w: &[u16],
+    enable_flags: windows::Win32::System::Diagnostics::Etw::EVENT_TRACE_FLAG,
+) -> Vec<u8> {
     let props_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
     let name_bytes = session_name_w.len() * 2;
     let total_size = props_size + name_bytes + 64;
@@ -263,7 +273,7 @@ fn build_trace_properties(session_name_w: &[u16]) -> Vec<u8> {
     props.MinimumBuffers = 8;
     props.MaximumBuffers = 64;
     props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE;
-    props.EnableFlags = EVENT_TRACE_FLAG_DISK_IO | EVENT_TRACE_FLAG_NETWORK_TCPIP;
+    props.EnableFlags = enable_flags;
     props.LoggerNameOffset = props_size as u32;
     unsafe {
         std::ptr::copy_nonoverlapping(
@@ -275,7 +285,7 @@ fn build_trace_properties(session_name_w: &[u16]) -> Vec<u8> {
     buf
 }
 
-fn stop_session_by_name(session_name_w: &[u16]) {
+pub(crate) fn stop_session_by_name(session_name_w: &[u16]) {
     let mut props_buf = build_trace_properties(session_name_w);
     let props_ptr = props_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
     unsafe {

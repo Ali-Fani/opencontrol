@@ -1,6 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api;
+mod file_history;
+
+/// Compression never touches data newer than this, however the setting is configured: the
+/// inspector reads the latest raw samples, and the rollups still work on recent rows.
+const MIN_ARCHIVE_AFTER_MINUTES: i64 = 30;
+/// Chunks moved per minute; the first run on a big database catches up over several passes.
+const ARCHIVE_CHUNKS_PER_PASS: usize = 120;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -321,6 +328,7 @@ async fn async_main(
         let storage = storage.clone();
         let binary_cache = binary_cache.clone();
         let retention = config.retention.clone();
+        let archive_after_minutes = config.archive_after_minutes;
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
@@ -337,7 +345,25 @@ async fn async_main(
                         st.touch_binaries_batch(&touches)?;
                     }
                     st.checkpoint_metadata_wal()?;
-                    st.run_rollup_and_prune(now_ms, &ret)
+                    st.run_rollup_and_prune(now_ms, &ret)?;
+
+                    // Move older per-app history into compressed chunks. Bounded per pass so a
+                    // large backlog is worked off over several minutes without stalling sampling.
+                    if archive_after_minutes > 0 {
+                        let after_ms = archive_after_minutes.max(MIN_ARCHIVE_AFTER_MINUTES) * 60_000;
+                        match st.archive_old_app_metrics(now_ms, after_ms, ARCHIVE_CHUNKS_PER_PASS) {
+                            Ok(r) if r.chunks_written > 0 => tracing::info!(
+                                chunks = r.chunks_written,
+                                rows = r.rows_archived,
+                                compressed_kb = r.compressed_bytes / 1024,
+                                more_pending = r.more_pending,
+                                "compressed older app history"
+                            ),
+                            Ok(_) => {}
+                            Err(e) => tracing::warn!(error = %e, "app history compression failed"),
+                        }
+                    }
+                    Ok::<(), opencontrol_storage::StorageError>(())
                 })
                 .await
                 {
@@ -390,6 +416,10 @@ async fn async_main(
         });
     }
 
+    let file_trace = Arc::new(opencontrol_collectors::FileTraceManager::new());
+    let file_history_config = Arc::new(RwLock::new(file_history::load_config(&config.data_dir)));
+    let file_history_recorder = Arc::new(opencontrol_collectors::FileHistoryRecorder::new());
+    let file_history_gate = file_history::new_gate();
     let state = api::AppState {
         storage,
         config: config.clone(),
@@ -405,7 +435,31 @@ async fn async_main(
         active_rules,
         shutdown_notify: shutdown_notify.clone(),
         auth_token,
+        file_trace: file_trace.clone(),
+        file_history_config: file_history_config.clone(),
+        file_history: file_history_recorder.clone(),
+        file_history_gate: file_history_gate.clone(),
     };
+
+    // Opt-in background recorder: persists file access history while enabled.
+    tokio::spawn(file_history::run(
+        file_history_config,
+        file_history_recorder,
+        state.storage.clone(),
+        state.latest_snapshot.clone(),
+        file_history_gate,
+    ));
+
+    // Stop a live file trace that nobody has polled recently (e.g. the UI was closed).
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(10));
+        loop {
+            tick.tick().await;
+            if file_trace.reap_idle(opencontrol_collectors::FILE_TRACE_IDLE_TIMEOUT) {
+                tracing::info!("stopped idle file trace");
+            }
+        }
+    });
 
     let app = api::router(state);
     tracing::info!(addr = %config.bind_addr, "opencontrol-service listening");

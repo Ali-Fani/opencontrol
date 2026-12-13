@@ -1,6 +1,6 @@
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../models/models.dart';
 import '../state/monitor_controller.dart';
@@ -54,9 +54,9 @@ class _MonitorScreenState extends State<MonitorScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Not `inactive`: on Windows that only means the window lost focus.
     final hidden = state == AppLifecycleState.hidden ||
         state == AppLifecycleState.paused ||
-        state == AppLifecycleState.inactive ||
         state == AppLifecycleState.detached;
     if (hidden != _windowHidden && mounted) {
       setState(() => _windowHidden = hidden);

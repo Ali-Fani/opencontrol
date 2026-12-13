@@ -309,6 +309,7 @@ export component AppWindow inherits Window {
     in property <string> inspector_version: "";
     in property <string> inspector_file_size: "";
     in property <string> inspector_sha256: "";
+    in property <string> inspector_open_files: "";
     in property <[EventRow]> inspector_events: [];
 
     // Navigation & Global callbacks
@@ -1237,6 +1238,12 @@ export component AppWindow inherits Window {
                             font-size: 10.5px;
                             color: text_muted;
                             overflow: elide;
+                        }
+                        if inspector_open_files != "" : Text {
+                            text: inspector_open_files;
+                            font-size: 10px;
+                            color: text_muted;
+                            wrap: word-wrap;
                         }
                         if inspector_sha256 != "" : Text {
                             text: "SHA-256: " + inspector_sha256;

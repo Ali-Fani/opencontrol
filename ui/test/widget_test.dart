@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -1004,7 +1004,7 @@ void main() {
   testWidgets('TimelineChart renders cleanly in powerSaver and balanced modes',
       (tester) async {
     final samples = [
-      SystemSample(
+      const SystemSample(
         tsMs: 1700000000000,
         cpuPct: 12.0,
         memUsedBytes: 4000,
@@ -1018,7 +1018,7 @@ void main() {
         tempGpuC: null,
         processCount: 10,
       ),
-      SystemSample(
+      const SystemSample(
         tsMs: 1700000001000,
         cpuPct: 24.0,
         memUsedBytes: 4000,

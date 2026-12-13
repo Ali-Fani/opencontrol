@@ -20,7 +20,7 @@ use chrono::Utc;
 use opencontrol_collectors::IconCache;
 use opencontrol_common::{
     AlertConfig, AppConfig, AppRule, ControlActionResult, CpuPriority, EventType, HealthStatus,
-    LiveSnapshot, PerDeviceConfig, SecurityEvent, Severity, SortMetric, TelemetryConfig,
+    FileTraceSnapshot, FileTraceStartRequest, LiveSnapshot, OpenFilesResponse, PerDeviceConfig, SecurityEvent, Severity, SortMetric, TelemetryConfig,
     TimelinePin, WsMessage,
 };
 use opencontrol_storage::Storage;
@@ -43,6 +43,10 @@ pub struct AppState {
     pub active_rules: Arc<RwLock<Vec<AppRule>>>,
     pub shutdown_notify: Arc<Notify>,
     pub auth_token: Arc<String>,
+    pub file_trace: Arc<opencontrol_collectors::FileTraceManager>,
+    pub file_history_config: Arc<RwLock<opencontrol_common::FileHistoryConfig>>,
+    pub file_history: Arc<opencontrol_collectors::FileHistoryRecorder>,
+    pub file_history_gate: crate::file_history::HistoryGate,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -62,6 +66,17 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/binaries", get(list_binaries))
         .route("/api/v1/binaries/{id}", get(get_binary_detail))
         .route("/api/v1/binaries/{id}/icon", get(get_binary_icon))
+        .route("/api/v1/binaries/{id}/files", get(get_binary_open_files))
+        .route("/api/v1/processes/{pid}/files", get(get_process_open_files))
+        .route("/api/v1/file-trace", get(get_file_trace))
+        .route("/api/v1/file-trace/start", post(start_file_trace))
+        .route("/api/v1/file-trace/stop", post(stop_file_trace))
+        .route(
+            "/api/v1/file-history",
+            get(query_file_history).delete(clear_file_history),
+        )
+        .route("/api/v1/file-history/status", get(get_file_history_status))
+        .route("/api/v1/file-history/config", axum::routing::put(update_file_history_config))
         .route("/api/v1/events", get(query_events))
         .route("/api/v1/pins", get(list_pins).post(create_pin))
         .route("/api/v1/rules", get(list_rules))
@@ -378,6 +393,118 @@ async fn get_binary_detail(
         Some(d) => Ok(Json(d)),
         None => Err((StatusCode::NOT_FOUND, format!("binary {id} not found"))),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenFilesQuery {
+    limit: Option<usize>,
+}
+
+fn clamp_file_limit(limit: Option<usize>) -> usize {
+    limit
+        .unwrap_or(opencontrol_collectors::DEFAULT_FILE_LIMIT)
+        .clamp(1, 20_000)
+}
+
+async fn run_open_files(
+    pids: Vec<u32>,
+    limit: usize,
+) -> Result<Json<OpenFilesResponse>, (StatusCode, String)> {
+    let resp = tokio::task::spawn_blocking(move || {
+        opencontrol_collectors::snapshot_open_files(&pids, limit)
+    })
+    .await
+    .map_err(internal_err)?;
+    Ok(Json(resp))
+}
+
+/// Open file handles for every running PID of a binary.
+async fn get_binary_open_files(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(q): Query<OpenFilesQuery>,
+) -> Result<Json<OpenFilesResponse>, (StatusCode, String)> {
+    let pids: Vec<u32> = state
+        .latest_snapshot
+        .read()
+        .await
+        .as_ref()
+        .map(|snap| {
+            snap.processes
+                .iter()
+                .filter(|p| p.binary_id == id)
+                .map(|p| p.pid)
+                .collect()
+        })
+        .unwrap_or_default();
+    run_open_files(pids, clamp_file_limit(q.limit)).await
+}
+
+/// Open file handles for a single running PID.
+async fn get_process_open_files(
+    State(state): State<AppState>,
+    Path(pid): Path<u32>,
+    Query(q): Query<OpenFilesQuery>,
+) -> Result<Json<OpenFilesResponse>, (StatusCode, String)> {
+    let known = state
+        .latest_snapshot
+        .read()
+        .await
+        .as_ref()
+        .is_some_and(|snap| snap.processes.iter().any(|p| p.pid == pid));
+    if !known {
+        return Err((StatusCode::NOT_FOUND, format!("pid {pid} is not running")));
+    }
+    run_open_files(vec![pid], clamp_file_limit(q.limit)).await
+}
+
+/// Starts (or retargets) the live ETW file trace for `pids` and/or every PID of `binary_id`.
+async fn start_file_trace(
+    State(state): State<AppState>,
+    Json(req): Json<FileTraceStartRequest>,
+) -> Result<Json<FileTraceSnapshot>, (StatusCode, String)> {
+    let mut pids = req.pids;
+    if let Some(bin_id) = req.binary_id
+        && let Some(snap) = state.latest_snapshot.read().await.as_ref()
+    {
+        pids.extend(
+            snap.processes
+                .iter()
+                .filter(|p| p.binary_id == bin_id)
+                .map(|p| p.pid),
+        );
+    }
+    pids.retain(|p| *p > 4);
+    pids.sort_unstable();
+    pids.dedup();
+    if pids.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "no running processes to trace".to_string()));
+    }
+    let manager = state.file_trace.clone();
+    let snap = tokio::task::spawn_blocking(move || manager.start(&pids))
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(snap))
+}
+
+async fn get_file_trace(
+    State(state): State<AppState>,
+) -> Result<Json<FileTraceSnapshot>, (StatusCode, String)> {
+    let manager = state.file_trace.clone();
+    let snap = tokio::task::spawn_blocking(move || manager.snapshot())
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(snap))
+}
+
+async fn stop_file_trace(
+    State(state): State<AppState>,
+) -> Result<Json<FileTraceSnapshot>, (StatusCode, String)> {
+    let manager = state.file_trace.clone();
+    let snap = tokio::task::spawn_blocking(move || manager.stop())
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(snap))
 }
 
 async fn get_binary_icon(
@@ -883,6 +1010,81 @@ async fn test_telemetry(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
+// ---- Persisted file access history (opt-in) ----
+
+async fn file_history_status(state: &AppState) -> Result<opencontrol_common::FileHistoryStatus, (StatusCode, String)> {
+    let cfg = state.file_history_config.read().await.clone();
+    let active = state.file_history.is_active();
+    let storage = state.storage.clone();
+    let row_count = tokio::task::spawn_blocking(move || storage.file_history_row_count())
+        .await
+        .map_err(internal_err)?
+        .map_err(internal_err)?;
+    Ok(opencontrol_common::FileHistoryStatus {
+        enabled: cfg.enabled,
+        active,
+        requires_elevation: cfg.enabled && !active && !opencontrol_collectors::is_process_elevated(),
+        retention_days: cfg.retention_days,
+        row_count,
+    })
+}
+
+async fn get_file_history_status(
+    State(state): State<AppState>,
+) -> Result<Json<opencontrol_common::FileHistoryStatus>, (StatusCode, String)> {
+    Ok(Json(file_history_status(&state).await?))
+}
+
+async fn update_file_history_config(
+    State(state): State<AppState>,
+    Json(mut new_cfg): Json<opencontrol_common::FileHistoryConfig>,
+) -> Result<Json<opencontrol_common::FileHistoryStatus>, (StatusCode, String)> {
+    new_cfg.retention_days = crate::file_history::clamp_retention_days(new_cfg.retention_days);
+    let path = state.config.data_dir.join(crate::file_history::CONFIG_FILE);
+    let serialized = serde_json::to_string_pretty(&new_cfg).map_err(internal_err)?;
+    tokio::task::spawn_blocking(move || std::fs::write(path, serialized))
+        .await
+        .map_err(internal_err)?
+        .map_err(internal_err)?;
+    *state.file_history_config.write().await = new_cfg;
+    Ok(Json(file_history_status(&state).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct FileHistoryParams {
+    binary_id: Option<i64>,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn query_file_history(
+    State(state): State<AppState>,
+    Query(q): Query<FileHistoryParams>,
+) -> Result<Json<opencontrol_common::FileHistoryResponse>, (StatusCode, String)> {
+    let storage = state.storage.clone();
+    let now = Utc::now().timestamp_millis();
+    let to_ms = q.to_ms.unwrap_or(now);
+    let from_ms = q.from_ms.unwrap_or(to_ms - 24 * 60 * 60 * 1000);
+    let from_ms = crate::file_history::history_query_from(from_ms);
+    let limit = q.limit.unwrap_or(500).clamp(1, 5000);
+    let entries = tokio::task::spawn_blocking(move || {
+        storage.query_file_history(q.binary_id, from_ms, to_ms, q.q.as_deref(), limit)
+    })
+    .await
+    .map_err(internal_err)?
+    .map_err(internal_err)?;
+    Ok(Json(opencontrol_common::FileHistoryResponse { entries }))
+}
+
+async fn clear_file_history(State(state): State<AppState>) -> Result<StatusCode, (StatusCode, String)> {
+    crate::file_history::clear_all(&state.file_history_gate, &state.file_history, &state.storage)
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn get_per_device_config(State(state): State<AppState>) -> Json<PerDeviceConfig> {
     let guard = state.per_device_config.read().await;
     Json(guard.clone())
@@ -945,7 +1147,7 @@ fn internal_err<E: std::fmt::Display>(err: E) -> (StatusCode, String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{TopAppsParams, constant_time_eq, extract_query_token};
+    use super::{TopAppsParams, clamp_file_limit, constant_time_eq, extract_query_token};
 
     #[test]
     fn constant_time_eq_checks_exact_match() {
@@ -953,6 +1155,14 @@ mod tests {
         assert!(!constant_time_eq(b"abc123", b"abc124"));
         assert!(!constant_time_eq(b"abc", b"abcd"));
         assert!(!constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn clamp_file_limit_bounds_values() {
+        assert_eq!(clamp_file_limit(None), opencontrol_collectors::DEFAULT_FILE_LIMIT);
+        assert_eq!(clamp_file_limit(Some(0)), 1);
+        assert_eq!(clamp_file_limit(Some(10)), 10);
+        assert_eq!(clamp_file_limit(Some(usize::MAX)), 20_000);
     }
 
     #[test]

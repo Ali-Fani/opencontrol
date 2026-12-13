@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/scheduler.dart';
 
 import '../models/models.dart';
@@ -134,9 +134,9 @@ class _TimelineChartState extends State<TimelineChart>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Not `inactive`: on Windows that only means the window lost focus.
     final hidden = state == AppLifecycleState.hidden ||
         state == AppLifecycleState.paused ||
-        state == AppLifecycleState.inactive ||
         state == AppLifecycleState.detached;
     if (hidden != _appHidden) {
       _appHidden = hidden;

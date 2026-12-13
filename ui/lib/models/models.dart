@@ -934,3 +934,214 @@ class WsEventMessage extends WsMessage {
   const WsEventMessage(this.event);
   final SecurityEvent event;
 }
+
+/// One file (or directory) a process holds an open handle to.
+class OpenFileEntry {
+  const OpenFileEntry({
+    required this.pid,
+    required this.path,
+    this.isDirectory = false,
+    this.canRead = false,
+    this.canWrite = false,
+    this.canDelete = false,
+    this.handleCount = 1,
+    this.fileSize,
+  });
+
+  final int pid;
+  final String path;
+  final bool isDirectory;
+  final bool canRead;
+  final bool canWrite;
+  final bool canDelete;
+  final int handleCount;
+  final int? fileSize;
+
+  factory OpenFileEntry.fromJson(Map<String, dynamic> json) {
+    return OpenFileEntry(
+      pid: (json['pid'] as num?)?.toInt() ?? 0,
+      path: json['path'] as String? ?? '',
+      isDirectory: json['is_directory'] as bool? ?? false,
+      canRead: json['can_read'] as bool? ?? false,
+      canWrite: json['can_write'] as bool? ?? false,
+      canDelete: json['can_delete'] as bool? ?? false,
+      handleCount: (json['handle_count'] as num?)?.toInt() ?? 1,
+      fileSize: (json['file_size'] as num?)?.toInt(),
+    );
+  }
+}
+
+/// Snapshot of open file handles for one PID or every PID of a binary.
+class OpenFilesResponse {
+  const OpenFilesResponse({
+    this.pidsInspected = 0,
+    this.accessDeniedPids = const [],
+    this.files = const [],
+    this.truncated = false,
+    this.isElevated = false,
+  });
+
+  final int pidsInspected;
+  final List<int> accessDeniedPids;
+  final List<OpenFileEntry> files;
+  final bool truncated;
+  final bool isElevated;
+
+  factory OpenFilesResponse.fromJson(Map<String, dynamic> json) {
+    return OpenFilesResponse(
+      pidsInspected: (json['pids_inspected'] as num?)?.toInt() ?? 0,
+      accessDeniedPids: (json['access_denied_pids'] as List<dynamic>? ?? const [])
+          .map((e) => (e as num).toInt())
+          .toList(),
+      files: (json['files'] as List<dynamic>? ?? const [])
+          .map((e) => OpenFileEntry.fromJson(e as Map<String, dynamic>))
+          .toList(),
+      truncated: json['truncated'] as bool? ?? false,
+      isElevated: json['is_elevated'] as bool? ?? false,
+    );
+  }
+}
+
+/// Aggregated live file activity of one process on one path (kernel ETW `FileIo`).
+class FileActivityEntry {
+  const FileActivityEntry({
+    required this.pid,
+    required this.path,
+    this.ops = const [],
+    this.readBytes = 0,
+    this.writeBytes = 0,
+    this.eventCount = 0,
+    this.lastSeenMs = 0,
+  });
+
+  final int pid;
+  final String path;
+  final List<String> ops;
+  final int readBytes;
+  final int writeBytes;
+  final int eventCount;
+  final int lastSeenMs;
+
+  factory FileActivityEntry.fromJson(Map<String, dynamic> json) {
+    return FileActivityEntry(
+      pid: (json['pid'] as num?)?.toInt() ?? 0,
+      path: json['path'] as String? ?? '',
+      ops: (json['ops'] as List<dynamic>? ?? const [])
+          .map((e) => e as String)
+          .toList(),
+      readBytes: (json['read_bytes'] as num?)?.toInt() ?? 0,
+      writeBytes: (json['write_bytes'] as num?)?.toInt() ?? 0,
+      eventCount: (json['event_count'] as num?)?.toInt() ?? 0,
+      lastSeenMs: (json['last_seen_ms'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+/// State of the on-demand live file trace and what it captured.
+class FileTraceSnapshot {
+  const FileTraceSnapshot({
+    this.active = false,
+    this.requiresElevation = false,
+    this.targetPids = const [],
+    this.startedAtMs = 0,
+    this.droppedEvents = 0,
+    this.unresolvedEvents = 0,
+    this.entries = const [],
+  });
+
+  final bool active;
+  final bool requiresElevation;
+  final List<int> targetPids;
+  final int startedAtMs;
+  final int droppedEvents;
+  final int unresolvedEvents;
+  final List<FileActivityEntry> entries;
+
+  factory FileTraceSnapshot.fromJson(Map<String, dynamic> json) {
+    return FileTraceSnapshot(
+      active: json['active'] as bool? ?? false,
+      requiresElevation: json['requires_elevation'] as bool? ?? false,
+      targetPids: (json['target_pids'] as List<dynamic>? ?? const [])
+          .map((e) => (e as num).toInt())
+          .toList(),
+      startedAtMs: (json['started_at_ms'] as num?)?.toInt() ?? 0,
+      droppedEvents: (json['dropped_events'] as num?)?.toInt() ?? 0,
+      unresolvedEvents: (json['unresolved_events'] as num?)?.toInt() ?? 0,
+      entries: (json['entries'] as List<dynamic>? ?? const [])
+          .map((e) => FileActivityEntry.fromJson(e as Map<String, dynamic>))
+          .toList(),
+    );
+  }
+}
+
+/// Opt-in background recording of file access (kernel ETW), as reported by the service.
+class FileHistoryStatus {
+  const FileHistoryStatus({
+    this.enabled = false,
+    this.active = false,
+    this.requiresElevation = false,
+    this.retentionDays = 7,
+    this.rowCount = 0,
+  });
+
+  final bool enabled;
+
+  /// `true` while the background recorder is really running.
+  final bool active;
+
+  /// Recording is enabled but the service lacks Administrator rights.
+  final bool requiresElevation;
+  final int retentionDays;
+  final int rowCount;
+
+  factory FileHistoryStatus.fromJson(Map<String, dynamic> json) {
+    return FileHistoryStatus(
+      enabled: json['enabled'] as bool? ?? false,
+      active: json['active'] as bool? ?? false,
+      requiresElevation: json['requires_elevation'] as bool? ?? false,
+      retentionDays: (json['retention_days'] as num?)?.toInt() ?? 7,
+      rowCount: (json['row_count'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+/// One app's recorded access to one path over a queried time window.
+class FileHistoryEntry {
+  const FileHistoryEntry({
+    this.binaryId,
+    this.processName = '',
+    required this.path,
+    this.ops = const [],
+    this.readBytes = 0,
+    this.writeBytes = 0,
+    this.eventCount = 0,
+    this.firstSeenMs = 0,
+    this.lastSeenMs = 0,
+  });
+
+  final int? binaryId;
+  final String processName;
+  final String path;
+  final List<String> ops;
+  final int readBytes;
+  final int writeBytes;
+  final int eventCount;
+  final int firstSeenMs;
+  final int lastSeenMs;
+
+  factory FileHistoryEntry.fromJson(Map<String, dynamic> json) {
+    return FileHistoryEntry(
+      binaryId: (json['binary_id'] as num?)?.toInt(),
+      processName: json['process_name'] as String? ?? '',
+      path: json['path'] as String? ?? '',
+      ops: (json['ops'] as List<dynamic>? ?? const [])
+          .map((e) => e.toString())
+          .toList(),
+      readBytes: (json['read_bytes'] as num?)?.toInt() ?? 0,
+      writeBytes: (json['write_bytes'] as num?)?.toInt() ?? 0,
+      eventCount: (json['event_count'] as num?)?.toInt() ?? 0,
+      firstSeenMs: (json['first_seen_ms'] as num?)?.toInt() ?? 0,
+      lastSeenMs: (json['last_seen_ms'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
