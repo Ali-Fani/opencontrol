@@ -1,6 +1,6 @@
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../models/models.dart';
@@ -165,22 +165,34 @@ class _DetailBodyState extends State<_DetailBody> {
     _loadFiles();
   }
 
+  @override
+  void didUpdateWidget(covariant _DetailBody oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // The drawer keeps this State when another app is selected, so the files
+    // of the previous app must be dropped and the new app's files fetched.
+    if (oldWidget.detail.binary.id != widget.detail.binary.id) {
+      _files = null;
+      _showAllInstances = false;
+      _loadFiles();
+    }
+  }
+
   Future<void> _loadFiles() async {
+    final binaryId = widget.detail.binary.id;
     setState(() {
       _filesLoading = true;
       _filesError = null;
     });
     try {
-      final res = await widget.controller.fetchOpenFiles(
-        widget.detail.binary.id,
-      );
-      if (!mounted) return;
+      final res = await widget.controller.fetchOpenFiles(binaryId);
+      // Ignore a late answer for an app that is no longer selected.
+      if (!mounted || widget.detail.binary.id != binaryId) return;
       setState(() {
         _files = res;
         _filesLoading = false;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || widget.detail.binary.id != binaryId) return;
       setState(() {
         _filesError = '$e';
         _filesLoading = false;
@@ -403,10 +415,10 @@ class _DetailBodyState extends State<_DetailBody> {
         _SectionCard(
           title: 'Hardware Usage',
           trailing: liveProcs.isNotEmpty
-              ? Text(
+              ? const Text(
                   'Live',
                   style: TextStyle(
-                    color: const Color(0xFF10B981),
+                    color: Color(0xFF10B981),
                     fontSize: 11,
                     fontWeight: FontWeight.w600,
                   ),
@@ -666,7 +678,7 @@ class _DetailBodyState extends State<_DetailBody> {
               );
               final data = _files;
               if (_filesLoading && data == null) {
-                return Text('Scanning open files…', style: muted);
+                return Text('Scanning open files...', style: muted);
               }
               if (_filesError != null && data == null) {
                 return Text('Could not read open files', style: muted);
@@ -893,15 +905,21 @@ class _SectionCard extends StatelessWidget {
         children: [
           Row(
             children: [
-              Text(
-                title,
-                style: theme.textTheme.labelLarge?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
-                  fontWeight: FontWeight.w600,
+              Expanded(
+                child: Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelLarge?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
-              const Spacer(),
-              if (trailing != null) trailing!,
+              if (trailing != null) ...[
+                const SizedBox(width: 8),
+                trailing!,
+              ],
             ],
           ),
           const SizedBox(height: 10),

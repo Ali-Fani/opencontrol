@@ -1073,3 +1073,75 @@ class FileTraceSnapshot {
     );
   }
 }
+
+/// Opt-in background recording of file access (kernel ETW), as reported by the service.
+class FileHistoryStatus {
+  const FileHistoryStatus({
+    this.enabled = false,
+    this.active = false,
+    this.requiresElevation = false,
+    this.retentionDays = 7,
+    this.rowCount = 0,
+  });
+
+  final bool enabled;
+
+  /// `true` while the background recorder is really running.
+  final bool active;
+
+  /// Recording is enabled but the service lacks Administrator rights.
+  final bool requiresElevation;
+  final int retentionDays;
+  final int rowCount;
+
+  factory FileHistoryStatus.fromJson(Map<String, dynamic> json) {
+    return FileHistoryStatus(
+      enabled: json['enabled'] as bool? ?? false,
+      active: json['active'] as bool? ?? false,
+      requiresElevation: json['requires_elevation'] as bool? ?? false,
+      retentionDays: (json['retention_days'] as num?)?.toInt() ?? 7,
+      rowCount: (json['row_count'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+/// One app's recorded access to one path over a queried time window.
+class FileHistoryEntry {
+  const FileHistoryEntry({
+    this.binaryId,
+    this.processName = '',
+    required this.path,
+    this.ops = const [],
+    this.readBytes = 0,
+    this.writeBytes = 0,
+    this.eventCount = 0,
+    this.firstSeenMs = 0,
+    this.lastSeenMs = 0,
+  });
+
+  final int? binaryId;
+  final String processName;
+  final String path;
+  final List<String> ops;
+  final int readBytes;
+  final int writeBytes;
+  final int eventCount;
+  final int firstSeenMs;
+  final int lastSeenMs;
+
+  factory FileHistoryEntry.fromJson(Map<String, dynamic> json) {
+    return FileHistoryEntry(
+      binaryId: (json['binary_id'] as num?)?.toInt(),
+      processName: json['process_name'] as String? ?? '',
+      path: json['path'] as String? ?? '',
+      ops: (json['ops'] as List<dynamic>? ?? const [])
+          .map((e) => e.toString())
+          .toList(),
+      readBytes: (json['read_bytes'] as num?)?.toInt() ?? 0,
+      writeBytes: (json['write_bytes'] as num?)?.toInt() ?? 0,
+      eventCount: (json['event_count'] as num?)?.toInt() ?? 0,
+      firstSeenMs: (json['first_seen_ms'] as num?)?.toInt() ?? 0,
+      lastSeenMs: (json['last_seen_ms'] as num?)?.toInt() ?? 0,
+    );
+  }
+}

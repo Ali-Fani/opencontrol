@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../models/models.dart';
@@ -49,6 +49,43 @@ List<OpenFileEntry> filterOpenFiles(
   }).toList();
 }
 
+/// Which slice of the recorded file history the History tab shows.
+enum HistoryScope { now, moment, hour, day, week, all }
+
+/// The recorder stores activity in steps of this length (it flushes once a minute), so a row
+/// stamped at `T` covers up to the minute *before* `T`.
+const historyStepMs = 60 * 1000;
+
+/// `[fromMs, toMs]` to query for [scope].
+///
+/// [momentMs] is the timeline moment the user selected (`null` while live) and
+/// [momentWindowSecs] the width the app uses around it. Rows are stamped when they are flushed,
+/// so the window extends one recording step past the moment to include activity at it.
+({int fromMs, int toMs}) historyWindowFor(
+  HistoryScope scope, {
+  required int nowMs,
+  int? momentMs,
+  int momentWindowSecs = 10,
+}) {
+  const hour = 60 * 60 * 1000;
+  switch (scope) {
+    case HistoryScope.now:
+      return (fromMs: nowMs - 2 * historyStepMs, toMs: nowMs);
+    case HistoryScope.moment:
+      final at = momentMs ?? nowMs;
+      final half = momentWindowSecs * 500;
+      return (fromMs: at - half, toMs: at + half + historyStepMs);
+    case HistoryScope.hour:
+      return (fromMs: nowMs - hour, toMs: nowMs);
+    case HistoryScope.day:
+      return (fromMs: nowMs - 24 * hour, toMs: nowMs);
+    case HistoryScope.week:
+      return (fromMs: nowMs - 7 * 24 * hour, toMs: nowMs);
+    case HistoryScope.all:
+      return (fromMs: 0, toMs: nowMs);
+  }
+}
+
 class ProcessFilesDialog extends StatefulWidget {
   const ProcessFilesDialog({
     super.key,
@@ -81,6 +118,9 @@ class _ProcessFilesDialogState extends State<ProcessFilesDialog> {
   void initState() {
     super.initState();
     _pid = widget.initialPid;
+    // Open handles only exist "now"; for a selected past moment the recorded history is the
+    // only source that can answer, so start there.
+    if (_momentSelected) _tab = 2;
     _load();
   }
 
@@ -107,6 +147,9 @@ class _ProcessFilesDialogState extends State<ProcessFilesDialog> {
       });
     }
   }
+
+  bool get _momentSelected =>
+      !widget.controller.isLive && widget.controller.selectedTimestampMs != null;
 
   Future<void> _reveal(OpenFileEntry f) async {
     try {
@@ -189,12 +232,25 @@ class _ProcessFilesDialogState extends State<ProcessFilesDialog> {
                     icon: Icon(Icons.bolt_outlined, size: 16),
                     label: Text('Live Activity'),
                   ),
+                  ButtonSegment<int>(
+                    value: 2,
+                    icon: Icon(Icons.history, size: 16),
+                    label: Text('History'),
+                  ),
                 ],
                 selected: {_tab},
                 onSelectionChanged: (s) => setState(() => _tab = s.first),
               ),
               const SizedBox(height: 10),
-              if (_tab == 1)
+              if (_tab == 2)
+                Expanded(
+                  child: _HistoryPane(
+                    key: ValueKey('history-${widget.binaryId}'),
+                    controller: widget.controller,
+                    binaryId: widget.binaryId,
+                  ),
+                )
+              else if (_tab == 1)
                 Expanded(
                   child: _LiveActivityPane(
                     key: ValueKey('live-${widget.binaryId}-$_pid'),
@@ -204,6 +260,14 @@ class _ProcessFilesDialogState extends State<ProcessFilesDialog> {
                   ),
                 )
               else ...[
+              if (_momentSelected) ...[
+                const _Notice(
+                  icon: Icons.info_outline,
+                  text: 'Open Files always shows what is open right now. '
+                      'Use the History tab for the selected moment.',
+                ),
+                const SizedBox(height: 10),
+              ],
               Wrap(
                 spacing: 8,
                 runSpacing: 8,
@@ -633,6 +697,329 @@ class _LiveActivityPaneState extends State<_LiveActivityPane> {
                 ),
         ),
       ],
+    );
+  }
+}
+
+/// Persisted file access of one app (opt-in recording; see Settings → Rules & Data).
+class _HistoryPane extends StatefulWidget {
+  const _HistoryPane({
+    super.key,
+    required this.controller,
+    required this.binaryId,
+  });
+
+  final MonitorController controller;
+  final int binaryId;
+
+  @override
+  State<_HistoryPane> createState() => _HistoryPaneState();
+}
+
+class _HistoryPaneState extends State<_HistoryPane> {
+  FileHistoryStatus? _status;
+  List<FileHistoryEntry> _entries = const [];
+  String? _error;
+  bool _loading = true;
+  late HistoryScope _scope;
+  String _query = '';
+  Timer? _debounce;
+  int _requestId = 0;
+
+  bool get _momentSelected =>
+      !widget.controller.isLive && widget.controller.selectedTimestampMs != null;
+
+  /// The scopes on offer; "Selected moment" only exists while one is selected.
+  List<HistoryScope> get _scopes => [
+        HistoryScope.now,
+        if (_momentSelected) HistoryScope.moment,
+        HistoryScope.hour,
+        HistoryScope.day,
+        HistoryScope.week,
+        HistoryScope.all,
+      ];
+
+  String _scopeLabel(HistoryScope s) {
+    switch (s) {
+      case HistoryScope.now:
+        return 'Now (last 2 min)';
+      case HistoryScope.moment:
+        final ts = widget.controller.selectedTimestampMs;
+        return ts == null
+            ? 'Selected moment'
+            : 'Selected moment (${Formatters.timeMs(ts)})';
+      case HistoryScope.hour:
+        return 'Last hour';
+      case HistoryScope.day:
+        return 'Last 24 hours';
+      case HistoryScope.week:
+        return 'Last 7 days';
+      case HistoryScope.all:
+        return 'All time';
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    // Follow the app: the selected timeline moment if there is one, otherwise the present.
+    _scope = _momentSelected ? HistoryScope.moment : HistoryScope.now;
+    _load();
+  }
+
+  @override
+  void dispose() {
+    _debounce?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    final request = ++_requestId;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final window = historyWindowFor(
+        _scope,
+        nowMs: DateTime.now().millisecondsSinceEpoch,
+        momentMs: widget.controller.selectedTimestampMs,
+        momentWindowSecs: widget.controller.momentWindowSecs,
+      );
+      final status = await widget.controller.fetchFileHistoryStatus();
+      final entries = await widget.controller.fetchFileHistory(
+        binaryId: widget.binaryId,
+        fromMs: window.fromMs,
+        toMs: window.toMs,
+        query: _query,
+      );
+      if (!mounted || request != _requestId) return;
+      setState(() {
+        _status = status;
+        _entries = entries;
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted || request != _requestId) return;
+      setState(() {
+        _error = '$e';
+        _loading = false;
+      });
+    }
+  }
+
+  Future<void> _enable() async {
+    final current = _status;
+    try {
+      final status = await widget.controller.setFileHistory(
+        enabled: true,
+        retentionDays: current?.retentionDays ?? 7,
+      );
+      if (!mounted) return;
+      setState(() => _status = status);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _error = '$e');
+    }
+  }
+
+  Future<void> _reveal(FileHistoryEntry f) async {
+    try {
+      await Process.start('explorer.exe', ['/select,', f.path]);
+    } catch (_) {}
+  }
+
+  String _bytesLabel(int read, int write) {
+    final parts = <String>[
+      if (read > 0) 'read ${Formatters.bytes(read)}',
+      if (write > 0) 'wrote ${Formatters.bytes(write)}',
+    ];
+    return parts.join(' · ');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final status = _status;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            SizedBox(
+              width: 260,
+              child: TextField(
+                decoration: const InputDecoration(
+                  isDense: true,
+                  prefixIcon: Icon(Icons.search, size: 18),
+                  hintText: 'Search path',
+                ),
+                onChanged: (v) {
+                  _query = v;
+                  _debounce?.cancel();
+                  _debounce = Timer(const Duration(milliseconds: 300), _load);
+                },
+              ),
+            ),
+            OcDropdown<HistoryScope>(
+              icon: Icons.schedule,
+              label: _scopeLabel(_scope),
+              tooltip: 'Time range',
+              items: [
+                for (final s in _scopes)
+                  OcMenuItem<HistoryScope>(
+                    value: s,
+                    label: _scopeLabel(s),
+                    selected: _scope == s,
+                  ),
+              ],
+              onSelected: (v) {
+                setState(() => _scope = v);
+                _load();
+              },
+            ),
+            IconButton(
+              tooltip: 'Refresh',
+              onPressed: _loading ? null : _load,
+              icon: const Icon(Icons.refresh),
+            ),
+          ],
+        ),
+        if (status != null && !status.enabled) ...[
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              const Expanded(
+                child: _Notice(
+                  icon: Icons.history_toggle_off,
+                  text: 'File access recording is off. Turn it on to keep a history '
+                      'of which files this app reads and writes (needs Administrator).',
+                ),
+              ),
+              const SizedBox(width: 10),
+              FilledButton(
+                onPressed: _enable,
+                child: const Text('Enable recording'),
+              ),
+            ],
+          ),
+        ] else if (status != null && status.requiresElevation) ...[
+          const SizedBox(height: 10),
+          const _Notice(
+            icon: Icons.shield_outlined,
+            text: 'Recording is on, but the OpenControl service is not running as '
+                'Administrator, so nothing is being captured. Restart it elevated.',
+          ),
+        ] else if (status != null && status.active) ...[
+          const SizedBox(height: 10),
+          _Notice(
+            icon: Icons.fiber_manual_record,
+            text: 'Recording. History is kept for ${status.retentionDays} day(s).',
+          ),
+        ],
+        const SizedBox(height: 10),
+        Expanded(child: _buildBody(theme, scheme)),
+        const SizedBox(height: 8),
+        Text(
+          '${_entries.length} file(s) · recorded in 1-minute steps',
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: scheme.onSurfaceVariant,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildBody(ThemeData theme, ColorScheme scheme) {
+    if (_loading && _entries.isEmpty) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (_error != null) {
+      return Center(
+        child: Text(
+          'Could not load file history: $_error',
+          textAlign: TextAlign.center,
+          style: theme.textTheme.bodyMedium?.copyWith(color: scheme.error),
+        ),
+      );
+    }
+    if (_entries.isEmpty) {
+      return Center(
+        child: Text(
+          'No recorded file access in this period.',
+          style: theme.textTheme.bodyMedium?.copyWith(
+            color: scheme.onSurfaceVariant,
+          ),
+        ),
+      );
+    }
+    return ListView.separated(
+      itemCount: _entries.length,
+      separatorBuilder: (_, __) =>
+          Divider(height: 1, color: theme.dividerTheme.color),
+      itemBuilder: (_, i) {
+        final f = _entries[i];
+        final bytes = _bytesLabel(f.readBytes, f.writeBytes);
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          child: Row(
+            children: [
+              Icon(
+                Icons.insert_drive_file_outlined,
+                size: 18,
+                color: scheme.onSurfaceVariant,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      f.path,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodyMedium,
+                    ),
+                    Text(
+                      'Last ${Formatters.dateTimeMs(f.lastSeenMs)}'
+                      '${bytes.isEmpty ? '' : ' · $bytes'}'
+                      ' · ${f.eventCount} event(s)',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              if (f.ops.contains('create')) const _Badge('NEW'),
+              if (f.ops.contains('read')) const _Badge('R'),
+              if (f.ops.contains('write')) const _Badge('W'),
+              if (f.ops.contains('delete')) const _Badge('DEL'),
+              if (f.ops.contains('rename')) const _Badge('REN'),
+              IconButton(
+                tooltip: 'Copy path',
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.copy_outlined, size: 16),
+                onPressed: () => Clipboard.setData(ClipboardData(text: f.path)),
+              ),
+              IconButton(
+                tooltip: 'Open in Explorer',
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.folder_open_outlined, size: 16),
+                onPressed: () => _reveal(f),
+              ),
+            ],
+          ),
+        );
+      },
     );
   }
 }

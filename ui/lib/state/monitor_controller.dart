@@ -672,6 +672,35 @@ class MonitorController extends ChangeNotifier {
 
   Future<FileTraceSnapshot> pollFileTrace() => _api.getFileTrace();
 
+  // ---- Persisted file access history (opt-in) ----
+
+  Future<FileHistoryStatus> fetchFileHistoryStatus() =>
+      _api.getFileHistoryStatus();
+
+  Future<FileHistoryStatus> setFileHistory({
+    required bool enabled,
+    required int retentionDays,
+  }) =>
+      _api.updateFileHistoryConfig(
+        enabled: enabled,
+        retentionDays: retentionDays,
+      );
+
+  Future<List<FileHistoryEntry>> fetchFileHistory({
+    int? binaryId,
+    int? fromMs,
+    int? toMs,
+    String? query,
+  }) =>
+      _api.getFileHistory(
+        binaryId: binaryId,
+        fromMs: fromMs,
+        toMs: toMs,
+        query: query,
+      );
+
+  Future<void> clearFileHistory() => _api.clearFileHistory();
+
   Future<FileTraceSnapshot> stopFileTrace() => _api.stopFileTrace();
 
   void openEventsForBinary(int binaryId) {

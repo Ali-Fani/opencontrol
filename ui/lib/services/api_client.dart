@@ -438,6 +438,64 @@ class OpenControlApiClient {
     return FileTraceSnapshot.fromJson(data);
   }
 
+  Future<FileHistoryStatus> getFileHistoryStatus() async {
+    final data = await _getJson('/file-history/status') as Map<String, dynamic>;
+    return FileHistoryStatus.fromJson(data);
+  }
+
+  Future<FileHistoryStatus> updateFileHistoryConfig({
+    required bool enabled,
+    required int retentionDays,
+  }) async {
+    final data = await _putJson('/file-history/config', {
+      'enabled': enabled,
+      'retention_days': retentionDays,
+    }) as Map<String, dynamic>;
+    return FileHistoryStatus.fromJson(data);
+  }
+
+  Future<List<FileHistoryEntry>> getFileHistory({
+    int? binaryId,
+    int? fromMs,
+    int? toMs,
+    String? query,
+    int limit = 1000,
+  }) async {
+    final data = await _getJson(
+      '/file-history',
+      {
+        'limit': '$limit',
+        if (binaryId != null) 'binary_id': '$binaryId',
+        if (fromMs != null) 'from_ms': '$fromMs',
+        if (toMs != null) 'to_ms': '$toMs',
+        if (query != null && query.trim().isNotEmpty) 'q': query.trim(),
+      },
+      const Duration(seconds: 15),
+    ) as Map<String, dynamic>;
+    return (data['entries'] as List<dynamic>? ?? const [])
+        .map((e) => FileHistoryEntry.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<void> clearFileHistory() async {
+    var response = await _http
+        .delete(_uri('/file-history'), headers: _headers())
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode == 401) {
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      reloadAuthToken();
+      response = await _http
+          .delete(_uri('/file-history'), headers: _headers())
+          .timeout(const Duration(seconds: 15));
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        response.body.isNotEmpty ? response.body : 'Request failed',
+        response.statusCode,
+      );
+    }
+  }
+
   Future<List<SecurityEvent>> getEvents({
     int? fromMs,
     int? toMs,
