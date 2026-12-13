@@ -18,7 +18,9 @@ use opencontrol_storage::Storage;
 use tokio::sync::{Mutex, RwLock};
 
 pub const CONFIG_FILE: &str = "file_history.json";
-const TICK: Duration = Duration::from_secs(5);
+/// The collector publishes a process snapshot every second; following it at the same pace keeps
+/// short-lived processes attributable (anything that lives a few seconds is still seen).
+const TICK: Duration = Duration::from_secs(1);
 /// How often captured activity is written out, so what just happened is visible within seconds.
 const FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 const PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
@@ -164,6 +166,22 @@ async fn flush(
     }
 }
 
+type PidMap = HashMap<u32, (Option<i64>, String)>;
+
+/// Remembers which app each live pid belongs to (exited pids stay until the map is trimmed, so
+/// activity captured just before a process ended can still be attributed).
+fn remember_processes<'a>(
+    pid_map: &mut PidMap,
+    processes: impl IntoIterator<Item = (u32, i64, &'a str)>,
+) {
+    if pid_map.len() > MAX_PID_MAP {
+        pid_map.clear();
+    }
+    for (pid, binary_id, name) in processes {
+        pid_map.insert(pid, (Some(binary_id), name.to_string()));
+    }
+}
+
 /// Runs for the lifetime of the service; reacts to the setting changing at any time.
 pub async fn run(
     config: Arc<RwLock<FileHistoryConfig>>,
@@ -185,12 +203,10 @@ pub async fn run(
 
         if cfg.enabled {
             if let Some(snap) = latest_snapshot.read().await.as_ref() {
-                if pid_map.len() > MAX_PID_MAP {
-                    pid_map.clear();
-                }
-                for p in &snap.processes {
-                    pid_map.insert(p.pid, (Some(p.binary_id), p.name.clone()));
-                }
+                remember_processes(
+                    &mut pid_map,
+                    snap.processes.iter().map(|p| (p.pid, p.binary_id, p.name.as_str())),
+                );
             }
             if !recorder.is_active() {
                 // A trace that died on its own may still hold captured rows: save them first.
@@ -548,5 +564,40 @@ mod tests {
         assert_eq!(storage.file_history_row_count().unwrap(), 0, "buffered pre-clear rows did not come back");
         drop(storage);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---- pid -> app attribution ------------------------------------------------------------
+
+    #[test]
+    fn exited_processes_stay_attributable_until_the_map_is_trimmed() {
+        let mut map = PidMap::new();
+        remember_processes(&mut map, [(10, 1, "a.exe"), (11, 2, "b.exe")]);
+        // pid 10 is gone from the next snapshot, but activity captured just before it ended
+        // must still be credited to it.
+        remember_processes(&mut map, [(11, 2, "b.exe"), (12, 3, "c.exe")]);
+        let recs = to_records(vec![row(10, r"C:\x.txt", &["read"])], 1, &map);
+        assert_eq!((recs[0].binary_id, recs[0].process_name.as_str()), (Some(1), "a.exe"));
+        // A pid that was never seen is the only unattributed case.
+        let recs = to_records(vec![row(99, r"C:\y.txt", &["read"])], 1, &map);
+        assert_eq!((recs[0].binary_id, recs[0].process_name.as_str()), (None, "(exited)"));
+    }
+
+    #[test]
+    fn a_reused_pid_is_attributed_to_its_latest_owner() {
+        let mut map = PidMap::new();
+        remember_processes(&mut map, [(10, 1, "old.exe")]);
+        remember_processes(&mut map, [(10, 5, "new.exe")]);
+        assert_eq!(map[&10], (Some(5), "new.exe".to_string()));
+    }
+
+    #[test]
+    fn the_pid_map_is_trimmed_when_it_grows_too_large() {
+        let mut map = PidMap::new();
+        let many: Vec<(u32, i64, &str)> =
+            (0..(MAX_PID_MAP as u32 + 5)).map(|p| (p, 1, "x.exe")).collect();
+        remember_processes(&mut map, many.iter().copied());
+        assert!(map.len() > MAX_PID_MAP);
+        remember_processes(&mut map, [(1_000_000, 2, "fresh.exe")]);
+        assert_eq!(map.len(), 1, "trimmed, then only the live process is known");
     }
 }
