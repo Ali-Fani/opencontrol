@@ -44,6 +44,13 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
+      # flutter-action's setup script unzips the SDK with bash `unzip`, which the current
+      # windows-latest image no longer ships (same fix as ci.yml).
+      - name: Install unzip
+        shell: pwsh
+        run: |
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) { choco install unzip -y --no-progress }
+
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
