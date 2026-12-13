@@ -393,7 +393,10 @@ mod tests {
         let mut f = std::fs::File::create(&path).unwrap();
         f.write_all(b"hello").unwrap();
         let resp = snapshot_open_files(&[std::process::id()], DEFAULT_FILE_LIMIT);
-        let want = path.to_string_lossy().to_lowercase();
+        // CI runners hand out an 8.3 short temp path (`RUNNER~1`) while the handle table reports
+        // the long form, so compare canonical (long, `\\?\`-stripped) paths.
+        let canon = std::fs::canonicalize(&path).unwrap();
+        let want = canon.to_string_lossy().trim_start_matches(r"\\?\").to_lowercase();
         let hit = resp
             .files
             .iter()
