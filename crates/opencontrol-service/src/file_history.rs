@@ -60,6 +60,16 @@ pub fn load_config(data_dir: &std::path::Path) -> FileHistoryConfig {
         .unwrap_or_default()
 }
 
+/// Rows are stamped with their bucket's start, so a bucket overlaps `[from, ..]` when it starts
+/// less than one bucket before `from`. `from <= 0` means "from the beginning" and is untouched.
+pub fn history_query_from(from_ms: i64) -> i64 {
+    if from_ms <= 0 {
+        from_ms
+    } else {
+        from_ms.saturating_sub(opencontrol_common::FILE_HISTORY_BUCKET_MS - 1)
+    }
+}
+
 pub fn clamp_retention_days(days: i64) -> i64 {
     days.clamp(1, 365)
 }
@@ -98,7 +108,8 @@ pub fn to_records(
                 .cloned()
                 .unwrap_or((None, "(exited)".to_string()));
             FileAccessRecord {
-                ts_ms,
+                // Event-time bucket when the recorder supplied one, else the flush time.
+                ts_ms: if r.bucket_start_ms > 0 { r.bucket_start_ms } else { ts_ms },
                 pid: r.pid,
                 binary_id,
                 process_name: name,
@@ -242,6 +253,7 @@ mod tests {
             write_bytes: 20,
             event_count: 3,
             last_seen_ms: 1,
+            bucket_start_ms: 0,
         }
     }
 
@@ -335,6 +347,203 @@ mod tests {
 
         flush(&recorder, &storage, &HashMap::new(), &gate).await;
         assert_eq!(storage.file_history_row_count().unwrap(), 0, "nothing came back");
+        drop(storage);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---- event-time buckets ---------------------------------------------------------------
+
+    fn bucket_row(pid: u32, path: &str, bucket: i64) -> FileActivityEntry {
+        FileActivityEntry {
+            bucket_start_ms: bucket,
+            last_seen_ms: bucket + 3,
+            ..row(pid, path, &["write"])
+        }
+    }
+
+    #[test]
+    fn records_are_stamped_with_their_event_bucket_not_the_flush_time() {
+        let flush_at = 9_999_000;
+        let recs = to_records(
+            vec![
+                bucket_row(1, r"C:\a.txt", 120_000),
+                bucket_row(1, r"C:\a.txt", 130_000),
+                row(1, r"C:\old_style.txt", &["read"]), // no bucket: falls back to the flush time
+            ],
+            flush_at,
+            &HashMap::new(),
+        );
+        let ts: Vec<i64> = recs.iter().map(|r| r.ts_ms).collect();
+        assert_eq!(ts, vec![120_000, 130_000, flush_at]);
+    }
+
+    #[test]
+    fn history_query_window_reaches_back_one_bucket_minus_a_millisecond() {
+        use opencontrol_common::FILE_HISTORY_BUCKET_MS as B;
+        assert_eq!(history_query_from(1_000_000), 1_000_000 - (B - 1));
+        assert_eq!(history_query_from(0), 0, "'from the beginning' stays open");
+        assert_eq!(history_query_from(-5), -5);
+        assert_eq!(history_query_from(1), 1 - (B - 1));
+        assert_eq!(history_query_from(i64::MAX), i64::MAX - (B - 1));
+    }
+
+    /// Which activity does the "what was it doing at T" query return, end to end?
+    #[test]
+    fn selected_moment_query_returns_only_buckets_that_overlap_it() {
+        use opencontrol_common::FILE_HISTORY_BUCKET_MS as B;
+        let (storage, dir) = temp_storage("moment");
+        let t0 = 1_700_000_000_000; // a bucket boundary
+        assert_eq!(t0 % B, 0);
+        let mk = |bucket: i64, path: &str| FileAccessRecord { ts_ms: bucket, ..rec(path) };
+        storage
+            .insert_file_access_batch(&[
+                mk(t0 - 3 * B, r"C:\long_before.txt"),
+                mk(t0 - B, r"C:\just_before.txt"),
+                mk(t0, r"C:0.txt"),
+                mk(t0 + B, r"C:1.txt"),
+                mk(t0 + 2 * B, r"C:2.txt"),
+                mk(t0 + 3 * B, r"C:3.txt"),
+                mk(t0 + 6 * B, r"C:\long_after.txt"),
+            ])
+            .unwrap();
+        let query = |from: i64, to: i64| -> Vec<String> {
+            let mut p: Vec<String> = storage
+                .query_file_history(None, history_query_from(from), to, None, 100)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.path)
+                .collect();
+            p.sort();
+            p
+        };
+
+        // The window starts 4 s into bucket b0 and ends 4 s into b2: b0, b1 and b2 overlap it.
+        // (b0 starts before `from`, which is why the query has to reach back a bucket.)
+        assert_eq!(
+            query(t0 + 4_000, t0 + 2 * B + 4_000),
+            vec![r"C:0.txt", r"C:1.txt", r"C:2.txt"]
+        );
+        // A window that starts exactly where b0 ends does not include b0.
+        assert_eq!(query(t0 + B, t0 + 2 * B), vec![r"C:1.txt", r"C:2.txt"]);
+        // One millisecond earlier it does (b0's last millisecond is inside the window).
+        assert_eq!(
+            query(t0 + B - 1, t0 + 2 * B),
+            vec![r"C:0.txt", r"C:1.txt", r"C:2.txt"]
+        );
+        // A bucket that starts exactly at the window's end overlaps it by one millisecond.
+        assert_eq!(query(t0 + 4_000, t0 + 2 * B), vec![r"C:0.txt", r"C:1.txt", r"C:2.txt"]);
+        // "All time" is unaffected by the widening.
+        assert_eq!(query(0, i64::MAX).len(), 7);
+        drop(storage);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---- flush: persistence, retry, dead traces -------------------------------------------
+
+    /// events.db is renamed away to make inserts fail, and back to make them succeed again.
+    fn break_history_table(dir: &std::path::Path) {
+        let c = rusqlite::Connection::open(dir.join("events.db")).unwrap();
+        c.execute_batch("ALTER TABLE file_access_history RENAME TO fah_hidden;").unwrap();
+    }
+
+    fn repair_history_table(dir: &std::path::Path) {
+        let c = rusqlite::Connection::open(dir.join("events.db")).unwrap();
+        c.execute_batch("ALTER TABLE fah_hidden RENAME TO file_access_history;").unwrap();
+    }
+
+    #[tokio::test]
+    async fn rows_drained_from_the_recorder_are_stored_with_their_buckets() {
+        let (storage, dir) = temp_storage("drain_store");
+        let gate = new_gate();
+        let recorder = Arc::new(FileHistoryRecorder::with_session_name("OpenControlFileHistoryTestSvcStore"));
+        recorder.install_detached_session(&[
+            bucket_row(10, r"C:\x\a.txt", 50_000),
+            bucket_row(10, r"C:\x\a.txt", 60_000),
+            bucket_row(10, r"\Device\NamedPipe\noise", 60_000),
+        ]);
+        let mut map = HashMap::new();
+        map.insert(10, (Some(5), "app.exe".to_string()));
+        flush(&recorder, &storage, &map, &gate).await;
+        let rows = storage.query_file_history(Some(5), 0, i64::MAX, None, 100).unwrap();
+        assert_eq!(rows.len(), 1, "same app + path aggregate");
+        assert_eq!((rows[0].first_seen_ms, rows[0].last_seen_ms), (50_000, 60_000));
+        assert_eq!(rows[0].event_count, 6, "two buckets x 3 events each");
+        drop(storage);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_failed_insert_keeps_the_rows_and_a_later_flush_stores_them_once() {
+        let (storage, dir) = temp_storage("retry");
+        let gate = new_gate();
+        let recorder = Arc::new(FileHistoryRecorder::with_session_name("OpenControlFileHistoryTestSvcRetry"));
+        recorder.install_detached_session(&[bucket_row(1, r"C:\keep\me.txt", 70_000)]);
+
+        break_history_table(&dir);
+        flush(&recorder, &storage, &HashMap::new(), &gate).await;
+        assert_eq!(gate.lock().await.len(), 1, "the row survives a failed write");
+        assert!(recorder.drain().is_some_and(|(r, _)| r.is_empty()), "recorder already handed it over");
+
+        flush(&recorder, &storage, &HashMap::new(), &gate).await; // still broken
+        assert_eq!(gate.lock().await.len(), 1, "no duplicates while retrying");
+
+        repair_history_table(&dir);
+        flush(&recorder, &storage, &HashMap::new(), &gate).await;
+        assert!(gate.lock().await.is_empty());
+        let rows = storage.query_file_history(None, 0, i64::MAX, None, 100).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].event_count, 3, "stored exactly once (one row of 3 events)");
+
+        flush(&recorder, &storage, &HashMap::new(), &gate).await; // nothing left to write
+        assert_eq!(storage.file_history_row_count().unwrap(), 1);
+        drop(storage);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_retry_buffer_is_bounded_and_drops_the_oldest_rows() {
+        let (storage, dir) = temp_storage("retry_cap");
+        let gate = new_gate();
+        let recorder = Arc::new(FileHistoryRecorder::with_session_name("OpenControlFileHistoryTestSvcCap"));
+        {
+            let mut g = gate.lock().await;
+            for i in 0..(MAX_PENDING_RECORDS + 50) {
+                g.push(rec(&format!(r"C:\f{i}.txt")));
+            }
+        }
+        break_history_table(&dir);
+        flush(&recorder, &storage, &HashMap::new(), &gate).await;
+        let g = gate.lock().await;
+        assert_eq!(g.len(), MAX_PENDING_RECORDS);
+        assert_eq!(g[0].path, r"C:\f50.txt", "the 50 oldest were dropped");
+        drop(g);
+        drop(storage);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn rows_of_a_trace_that_died_are_still_saved() {
+        let (storage, dir) = temp_storage("dead_flush");
+        let gate = new_gate();
+        let recorder = Arc::new(FileHistoryRecorder::with_session_name("OpenControlFileHistoryTestSvcDead"));
+        recorder.install_detached_session(&[bucket_row(1, r"C:\last\words.txt", 80_000)]);
+        recorder.simulate_worker_exit();
+        assert!(!recorder.is_active());
+        flush(&recorder, &storage, &HashMap::new(), &gate).await;
+        assert_eq!(storage.file_history_row_count().unwrap(), 1);
+        drop(storage);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn clear_also_drops_rows_still_inside_the_recorder() {
+        let (storage, dir) = temp_storage("clear_recorder");
+        let gate = new_gate();
+        let recorder = Arc::new(FileHistoryRecorder::with_session_name("OpenControlFileHistoryTestSvcClr2"));
+        recorder.install_detached_session(&[bucket_row(1, r"C:\buffered.txt", 90_000)]);
+        clear_all(&gate, recorder.as_ref(), &storage).await.unwrap();
+        flush(&recorder, &storage, &HashMap::new(), &gate).await;
+        assert_eq!(storage.file_history_row_count().unwrap(), 0, "buffered pre-clear rows did not come back");
         drop(storage);
         let _ = std::fs::remove_dir_all(dir);
     }

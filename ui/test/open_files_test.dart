@@ -540,7 +540,7 @@ void fileHistoryTests() {
     final nowW = historyWindowFor(HistoryScope.now, nowMs: now);
     expect((nowW.toMs, now - nowW.fromMs), (now, 120000));
 
-    // Rows are stamped at flush time, so the moment window reaches one step past it.
+    // Activity is bucketed by event time, so the moment window is exactly the moment.
     final m = historyWindowFor(
       HistoryScope.moment,
       nowMs: now,
@@ -548,7 +548,7 @@ void fileHistoryTests() {
       momentWindowSecs: 10,
     );
     expect(m.fromMs, moment - 5000);
-    expect(m.toMs, moment + 5000 + historyStepMs);
+    expect(m.toMs, moment + 5000);
 
     expect(historyWindowFor(HistoryScope.all, nowMs: now).fromMs, 0);
     final day = historyWindowFor(HistoryScope.day, nowMs: now);
@@ -613,7 +613,7 @@ void fileHistoryTests() {
           .queryParameters;
       final win = h.ctrl.momentWindowSecs * 500;
       expect(int.parse(q['from_ms']!), moment - win);
-      expect(int.parse(q['to_ms']!), moment + win + historyStepMs);
+      expect(int.parse(q['to_ms']!), moment + win);
 
       // Widen to all time.
       await tester.tap(find.textContaining('Selected moment'));

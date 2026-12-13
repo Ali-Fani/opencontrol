@@ -572,7 +572,15 @@ pub struct FileActivityEntry {
     pub event_count: u64,
     #[serde(default)]
     pub last_seen_ms: i64,
+    /// Start of the [`FILE_HISTORY_BUCKET_MS`] bucket the activity happened in (recorder rows
+    /// only; `0` for live-trace rows, which are not bucketed).
+    #[serde(default)]
+    pub bucket_start_ms: i64,
 }
+
+/// File access history is recorded in event-time buckets of this length, so "what was app X
+/// doing at time T" is answered to within one bucket regardless of when rows are flushed.
+pub const FILE_HISTORY_BUCKET_MS: i64 = 10_000;
 
 /// State of the on-demand live file trace plus its captured entries.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

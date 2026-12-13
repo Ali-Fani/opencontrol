@@ -1067,6 +1067,7 @@ async fn query_file_history(
     let now = Utc::now().timestamp_millis();
     let to_ms = q.to_ms.unwrap_or(now);
     let from_ms = q.from_ms.unwrap_or(to_ms - 24 * 60 * 60 * 1000);
+    let from_ms = crate::file_history::history_query_from(from_ms);
     let limit = q.limit.unwrap_or(500).clamp(1, 5000);
     let entries = tokio::task::spawn_blocking(move || {
         storage.query_file_history(q.binary_id, from_ms, to_ms, q.q.as_deref(), limit)

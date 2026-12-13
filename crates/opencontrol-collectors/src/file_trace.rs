@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use opencontrol_common::{FileActivityEntry, FileTraceSnapshot};
+use opencontrol_common::{FILE_HISTORY_BUCKET_MS, FileActivityEntry, FileTraceSnapshot};
 use windows::Win32::Foundation::{ERROR_NOT_ENOUGH_MEMORY, ERROR_SUCCESS, WIN32_ERROR};
 use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
 use windows::Win32::System::Diagnostics::Etw::{
@@ -211,7 +211,10 @@ struct TraceState {
     max_entries: usize,
     names: HashMap<u64, String>,
     tid_to_pid: HashMap<u32, u32>,
-    entries: HashMap<(u32, String), Entry>,
+    /// Keyed by `(bucket start, pid, path)`; the bucket is `0` unless `bucket_ms > 0` (recorder).
+    entries: HashMap<EntryKey, Entry>,
+    /// Event-time bucket length in ms; `0` aggregates over the whole session instead.
+    bucket_ms: i64,
     dropped: u64,
     unresolved: u64,
     diag: Diagnostics,
@@ -233,6 +236,8 @@ struct Diagnostics {
 
 const SAMPLES_PER_OPCODE: usize = 3;
 
+type EntryKey = (i64, u32, String);
+
 impl Diagnostics {
     fn record(&mut self, opcode: u8, pid: u32, tid: u32, data: &[u8]) {
         *self.opcode_counts.entry(opcode).or_default() += 1;
@@ -245,6 +250,11 @@ impl Diagnostics {
 
 impl TraceState {
     fn handle(&mut self, raw_pid: u32, ev: ParsedFileEvent) {
+        self.handle_at(now_ms(), raw_pid, ev);
+    }
+
+    /// Same as [`Self::handle`] with an explicit event time (so bucketing is testable).
+    fn handle_at(&mut self, at_ms: i64, raw_pid: u32, ev: ParsedFileEvent) {
         if let Some(name) = ev.name.as_ref() {
             if self.names.len() >= MAX_NAME_CACHE {
                 self.names.clear();
@@ -269,7 +279,12 @@ impl TraceState {
             self.unresolved += 1;
             return;
         };
-        let key = (pid, path);
+        let bucket = if self.bucket_ms > 0 {
+            at_ms.div_euclid(self.bucket_ms) * self.bucket_ms
+        } else {
+            0
+        };
+        let key = (bucket, pid, path);
         let cap = if self.max_entries == 0 { MAX_ENTRIES } else { self.max_entries };
         if !self.entries.contains_key(&key) && self.entries.len() >= cap {
             self.dropped += 1;
@@ -278,7 +293,7 @@ impl TraceState {
         let e = self.entries.entry(key).or_default();
         e.ops |= ev.op;
         e.event_count += 1;
-        e.last_seen_ms = now_ms();
+        e.last_seen_ms = at_ms;
         match ev.op {
             OP_READ => e.read_bytes = e.read_bytes.saturating_add(ev.io_size as u64),
             OP_WRITE => e.write_bytes = e.write_bytes.saturating_add(ev.io_size as u64),
@@ -351,6 +366,19 @@ impl FileTraceSession {
     }
 
     fn start_with(session_name: &str, initial: TraceState) -> Result<Self, FileTraceError> {
+        Self::start_with_spawner(session_name, initial, |job| {
+            thread::Builder::new()
+                .name("opencontrol-file-etw".to_string())
+                .spawn(job)
+        })
+    }
+
+    /// `spawn` starts the `ProcessTrace` consumer thread (injectable so tests can make it fail).
+    fn start_with_spawner(
+        session_name: &str,
+        initial: TraceState,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>>,
+    ) -> Result<Self, FileTraceError> {
         if !is_process_elevated() {
             return Err(FileTraceError::NeedsElevation);
         }
@@ -389,15 +417,13 @@ impl FileTraceSession {
             s.diag.open_trace_handle = trace_val;
         }
         let keepalive = state.clone();
-        let worker = thread::Builder::new()
-            .name("opencontrol-file-etw".to_string())
-            .spawn(move || {
-                let handles = [PROCESSTRACE_HANDLE { Value: trace_val }];
-                let status = unsafe { ProcessTrace(&handles, None, None) };
-                if let Ok(mut s) = keepalive.lock() {
-                    s.diag.process_trace_exit = Some(status.0);
-                }
-            });
+        let worker = spawn(Box::new(move || {
+            let handles = [PROCESSTRACE_HANDLE { Value: trace_val }];
+            let status = unsafe { ProcessTrace(&handles, None, None) };
+            if let Ok(mut s) = keepalive.lock() {
+                s.diag.process_trace_exit = Some(status.0);
+            }
+        }));
         let worker = match worker {
             Ok(handle) => Some(handle),
             Err(_) => {
@@ -440,7 +466,7 @@ impl FileTraceSession {
         };
         let entries = std::mem::take(&mut s.entries)
             .into_iter()
-            .map(|((pid, path), e)| FileActivityEntry {
+            .map(|((bucket, pid, path), e)| FileActivityEntry {
                 pid,
                 path: translate_device_path(&path, &self.devices),
                 ops: ops_to_strings(e.ops),
@@ -448,6 +474,7 @@ impl FileTraceSession {
                 write_bytes: e.write_bytes,
                 event_count: e.event_count,
                 last_seen_ms: e.last_seen_ms,
+                bucket_start_ms: bucket,
             })
             .collect();
         let dropped = std::mem::take(&mut s.dropped);
@@ -471,7 +498,7 @@ impl FileTraceSession {
         let mut entries: Vec<FileActivityEntry> = s
             .entries
             .iter()
-            .map(|((pid, path), e)| FileActivityEntry {
+            .map(|((bucket, pid, path), e)| FileActivityEntry {
                 pid: *pid,
                 path: translate_device_path(path, &self.devices),
                 ops: ops_to_strings(e.ops),
@@ -479,6 +506,7 @@ impl FileTraceSession {
                 write_bytes: e.write_bytes,
                 event_count: e.event_count,
                 last_seen_ms: e.last_seen_ms,
+                bucket_start_ms: *bucket,
             })
             .collect();
         entries.sort_by(|a, b| b.last_seen_ms.cmp(&a.last_seen_ms).then_with(|| a.path.cmp(&b.path)));
@@ -523,7 +551,7 @@ impl FileTraceSession {
             let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
             out.push_str(&format!("op={op} hdr_pid={pid} hdr_tid={tid} len={len}: {hex}\n"));
         }
-        for ((pid, path), e) in s.entries.iter().take(15) {
+        for ((_, pid, path), e) in s.entries.iter().take(15) {
             out.push_str(&format!(
                 "entry pid={pid} {path} ops={} r={} w={} n={}\n",
                 e.ops, e.read_bytes, e.write_bytes, e.event_count
@@ -703,6 +731,7 @@ impl FileHistoryRecorder {
                 all_pids: true,
                 exclude: exclude.iter().copied().collect(),
                 max_entries: HISTORY_MAX_ENTRIES,
+                bucket_ms: FILE_HISTORY_BUCKET_MS,
                 ..Default::default()
             },
         )?;
@@ -732,6 +761,94 @@ impl FileHistoryRecorder {
     pub fn drain(&self) -> Option<(Vec<FileActivityEntry>, u64)> {
         let guard = self.session.lock().ok()?;
         guard.as_ref().map(FileTraceSession::drain)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Test support: sessions that never touch real ETW
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(any(test, feature = "test-support"))]
+impl FileTraceSession {
+    /// A session holding `entries` that was never connected to ETW, so it needs no elevation.
+    /// Dropping it asks Windows to stop a session named like no real one, which is a no-op.
+    pub fn detached_with_entries(entries: &[FileActivityEntry]) -> Self {
+        let mut state = TraceState::default();
+        for e in entries {
+            let ops = e.ops.iter().fold(0u8, |m, o| {
+                m | match o.as_str() {
+                    "create" => OP_CREATE,
+                    "read" => OP_READ,
+                    "write" => OP_WRITE,
+                    "delete" => OP_DELETE,
+                    "rename" => OP_RENAME,
+                    _ => 0,
+                }
+            });
+            state.entries.insert(
+                (e.bucket_start_ms, e.pid, e.path.clone()),
+                Entry {
+                    ops,
+                    read_bytes: e.read_bytes,
+                    write_bytes: e.write_bytes,
+                    event_count: e.event_count,
+                    last_seen_ms: e.last_seen_ms,
+                },
+            );
+        }
+        let name = "OpenControlDetachedSessionNeverStarted";
+        Self {
+            session_name_w: name.encode_utf16().chain(std::iter::once(0)).collect(),
+            session_handle: CONTROLTRACE_HANDLE::default(),
+            trace_handle: PROCESSTRACE_HANDLE { Value: u64::MAX },
+            state: Arc::new(Mutex::new(state)),
+            devices: Vec::new(),
+            started_at_ms: now_ms(),
+            worker: None,
+        }
+    }
+
+    /// Simulates the `ProcessTrace` worker exiting on its own (the trace stops delivering).
+    pub fn mark_worker_exited(&self, status: u32) {
+        if let Ok(mut s) = self.state.lock() {
+            s.diag.process_trace_exit = Some(status);
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl FileHistoryRecorder {
+    /// Installs a detached session holding `entries` (see [`FileTraceSession::detached_with_entries`]).
+    pub fn install_detached_session(&self, entries: &[FileActivityEntry]) {
+        if let Ok(mut g) = self.session.lock() {
+            *g = Some(FileTraceSession::detached_with_entries(entries));
+        }
+    }
+
+    /// Simulates the consumer thread dying while a session is installed.
+    pub fn simulate_worker_exit(&self) {
+        if let Ok(g) = self.session.lock()
+            && let Some(s) = g.as_ref()
+        {
+            s.mark_worker_exited(1);
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl FileTraceManager {
+    pub fn install_detached_session(&self, entries: &[FileActivityEntry]) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.session = Some(FileTraceSession::detached_with_entries(entries));
+        }
+    }
+
+    pub fn simulate_worker_exit(&self) {
+        if let Ok(inner) = self.inner.lock()
+            && let Some(s) = inner.session.as_ref()
+        {
+            s.mark_worker_exited(1);
+        }
     }
 }
 
@@ -836,7 +953,7 @@ mod tests {
         s.handle(100, ev(OP_WRITE, 1, 7, None));
         s.handle(200, ev(OP_READ, 1, 99, None)); // not a target
         s.handle(100, ev(OP_READ, 2, 1, None)); // unknown file object
-        let e = &s.entries[&(100, r"\Device\V\a".to_string())];
+        let e = &s.entries[&(0, 100, r"\Device\V\a".to_string())];
         assert_eq!((e.read_bytes, e.write_bytes, e.event_count), (15, 7, 3));
         assert_eq!(e.ops, OP_READ | OP_WRITE);
         assert_eq!(s.entries.len(), 1);
@@ -855,9 +972,9 @@ mod tests {
         s.handle(200, ev(OP_WRITE, 1, 4, None)); // not a target, but recorder mode keeps it
         s.handle(300, ev(OP_WRITE, 1, 4, None)); // excluded (the service itself)
         assert_eq!(s.entries.len(), 2);
-        assert!(s.entries.contains_key(&(100, r"\Device\V\a".to_string())));
-        assert!(s.entries.contains_key(&(200, r"\Device\V\a".to_string())));
-        assert!(!s.entries.keys().any(|(pid, _)| *pid == 300));
+        assert!(s.entries.contains_key(&(0, 100, r"\Device\V\a".to_string())));
+        assert!(s.entries.contains_key(&(0, 200, r"\Device\V\a".to_string())));
+        assert!(!s.entries.keys().any(|(_, pid, _)| *pid == 300));
     }
 
     #[test]
@@ -915,6 +1032,16 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let row = found.expect("recorder saw this process writing a file (all-pid mode)");
         assert_eq!(row.pid, me);
+        // Real events land in an event-time bucket: aligned, and containing the last event.
+        assert!(row.bucket_start_ms > 0);
+        assert_eq!(row.bucket_start_ms % FILE_HISTORY_BUCKET_MS, 0);
+        assert!(
+            row.last_seen_ms >= row.bucket_start_ms
+                && row.last_seen_ms < row.bucket_start_ms + FILE_HISTORY_BUCKET_MS,
+            "last event {} outside bucket {}",
+            row.last_seen_ms,
+            row.bucket_start_ms
+        );
         // Drained rows are removed: the next drain starts from empty counters.
         let (again, _) = recorder.drain().unwrap();
         assert!(again.iter().all(|r| !(r.pid == me && r.path.to_lowercase().ends_with(&needle) && r.event_count > 50)));
@@ -987,5 +1114,164 @@ mod tests {
             session.debug_report(),
             logman
         );
+    }
+
+    fn row(pid: u32, path: &str, bucket: i64) -> FileActivityEntry {
+        FileActivityEntry {
+            pid,
+            path: path.to_string(),
+            ops: vec!["write".to_string()],
+            read_bytes: 0,
+            write_bytes: 9,
+            event_count: 2,
+            last_seen_ms: bucket + 5,
+            bucket_start_ms: bucket,
+        }
+    }
+
+    // ---- event-time buckets -------------------------------------------------------------
+
+    #[test]
+    fn recorder_splits_activity_into_event_time_buckets() {
+        let mut s = TraceState {
+            all_pids: true,
+            bucket_ms: 10_000,
+            ..Default::default()
+        };
+        s.handle_at(12_000, 100, ev(0, 1, 0, Some(r"\Device\V\a")));
+        s.handle_at(12_000, 100, ev(OP_WRITE, 1, 4, None)); // bucket 10_000
+        s.handle_at(19_999, 100, ev(OP_WRITE, 1, 6, None)); // still bucket 10_000
+        s.handle_at(20_000, 100, ev(OP_READ, 1, 3, None)); // next bucket starts exactly here
+        s.handle_at(47_500, 200, ev(OP_WRITE, 1, 1, None)); // another pid, bucket 40_000
+        assert_eq!(s.entries.len(), 3);
+        let a = &s.entries[&(10_000, 100, r"\Device\V\a".to_string())];
+        assert_eq!((a.event_count, a.write_bytes, a.read_bytes, a.last_seen_ms), (2, 10, 0, 19_999));
+        let b = &s.entries[&(20_000, 100, r"\Device\V\a".to_string())];
+        assert_eq!((b.event_count, b.read_bytes, b.write_bytes), (1, 3, 0));
+        assert!(s.entries.contains_key(&(40_000, 200, r"\Device\V\a".to_string())));
+    }
+
+    #[test]
+    fn buckets_use_floor_division_for_any_timestamp() {
+        let mut s = TraceState {
+            all_pids: true,
+            bucket_ms: 10_000,
+            ..Default::default()
+        };
+        s.handle_at(0, 1, ev(0, 1, 0, Some(r"\Device\V\z")));
+        s.handle_at(0, 1, ev(OP_WRITE, 1, 1, None));
+        s.handle_at(9_999, 1, ev(OP_WRITE, 1, 1, None));
+        s.handle_at(1_700_000_005_123, 1, ev(OP_WRITE, 1, 1, None));
+        let mut buckets: Vec<i64> = s.entries.keys().map(|k| k.0).collect();
+        buckets.sort_unstable();
+        assert_eq!(buckets, vec![0, 1_700_000_000_000]);
+    }
+
+    #[test]
+    fn without_a_bucket_length_everything_aggregates_into_one_row() {
+        let mut s = TraceState::default();
+        s.targets.insert(1);
+        s.handle_at(5, 1, ev(0, 1, 0, Some(r"\Device\V\a")));
+        s.handle_at(5, 1, ev(OP_WRITE, 1, 1, None));
+        s.handle_at(900_000, 1, ev(OP_WRITE, 1, 1, None));
+        assert_eq!(s.entries.len(), 1);
+        assert!(s.entries.contains_key(&(0, 1, r"\Device\V\a".to_string())));
+    }
+
+    #[test]
+    fn drain_reports_buckets_and_empties_the_session() {
+        let session = FileTraceSession::detached_with_entries(&[
+            row(1, r"\Device\V\a", 10_000),
+            row(1, r"\Device\V\a", 20_000),
+        ]);
+        let (mut rows, dropped) = session.drain();
+        rows.sort_by_key(|r| r.bucket_start_ms);
+        assert_eq!(dropped, 0);
+        assert_eq!(rows.iter().map(|r| r.bucket_start_ms).collect::<Vec<_>>(), vec![10_000, 20_000]);
+        assert!(session.drain().0.is_empty(), "drained rows are gone");
+    }
+
+    // ---- sessions whose ProcessTrace worker has exited ------------------------------------
+
+    #[test]
+    fn a_session_whose_worker_exited_is_not_running_but_keeps_its_rows() {
+        let session = FileTraceSession::detached_with_entries(&[row(7, r"\Device\V\a", 0)]);
+        assert!(session.is_running());
+        assert!(session.snapshot().active);
+        session.mark_worker_exited(1);
+        assert!(!session.is_running());
+        assert!(!session.snapshot().active, "a dead trace must not report as active");
+        assert_eq!(session.drain().0.len(), 1, "captured rows can still be saved");
+    }
+
+    #[test]
+    fn recorder_with_a_dead_session_is_inactive_and_start_replaces_it() {
+        let me = std::process::id();
+        let rec = FileHistoryRecorder::with_session_name(format!("OpenControlFileHistoryTestDead{me}"));
+        rec.install_detached_session(&[row(7, r"C:\dead\old.txt", 0)]);
+        assert!(rec.is_active());
+        rec.simulate_worker_exit();
+        assert!(!rec.is_active());
+        assert!(
+            rec.drain().is_some_and(|(rows, _)| rows.len() == 1),
+            "rows of a dead session are still drainable"
+        );
+
+        rec.install_detached_session(&[row(7, r"C:\dead\old.txt", 0)]);
+        rec.simulate_worker_exit();
+        let started = rec.start(&[]); // not elevated: NeedsElevation; elevated: a fresh live session
+        match started {
+            Err(FileTraceError::NeedsElevation) => assert!(rec.drain().is_none(), "dead session was dropped"),
+            Ok(()) => {
+                assert!(rec.is_active());
+                let (rows, _) = rec.drain().unwrap();
+                assert!(rows.iter().all(|r| r.path != r"C:\dead\old.txt"), "fresh session, not the dead one");
+                rec.stop();
+            }
+            other => panic!("unexpected start result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn manager_reports_a_dead_trace_as_stopped() {
+        let m = FileTraceManager::new();
+        m.install_detached_session(&[row(7, r"\Device\V\a", 0)]);
+        assert!(m.is_active());
+        assert!(m.snapshot().active);
+        m.simulate_worker_exit();
+        assert!(!m.is_active());
+        assert!(!m.snapshot().active);
+        if !is_process_elevated() {
+            // Starting again discards the dead session instead of retargeting it.
+            let snap = m.start(&[std::process::id()]);
+            assert!(snap.requires_elevation && !snap.active);
+            assert!(snap.entries.is_empty());
+        }
+        let _ = m.stop();
+    }
+
+    // ---- consumer thread cannot be spawned (needs a real ETW session, so elevated only) ----
+
+    #[test]
+    fn spawn_failure_is_an_error_and_leaves_no_session_behind() {
+        if !is_process_elevated() {
+            eprintln!("skipped: needs an elevated shell");
+            return;
+        }
+        let name = format!("OpenControlFileTraceTestSpawn{}", std::process::id());
+        let result = FileTraceSession::start_with_spawner(&name, TraceState::default(), |_job| {
+            Err(std::io::Error::other("cannot create thread"))
+        });
+        assert!(
+            matches!(result, Err(FileTraceError::Win32(code)) if code == ERROR_NOT_ENOUGH_MEMORY.0),
+            "got {:?}",
+            result.as_ref().err()
+        );
+        // The half-started ETW session must have been stopped again.
+        let query = std::process::Command::new("logman")
+            .args(["query", &name, "-ets"])
+            .output()
+            .expect("logman runs");
+        assert!(!query.status.success(), "session {name} should not exist after a failed start");
     }
 }

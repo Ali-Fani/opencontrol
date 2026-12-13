@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Test-only constructors (sessions that never touch real ETW); enabled by dependents' tests.
+test-support = []
+
 [dependencies]
 opencontrol-common = { path = "../opencontrol-common" }
 sysinfo = { workspace = true }

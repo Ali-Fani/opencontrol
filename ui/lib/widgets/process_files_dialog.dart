@@ -52,15 +52,16 @@ List<OpenFileEntry> filterOpenFiles(
 /// Which slice of the recorded file history the History tab shows.
 enum HistoryScope { now, moment, hour, day, week, all }
 
-/// The recorder stores activity in steps of this length (it flushes once a minute), so a row
-/// stamped at `T` covers up to the minute *before* `T`.
-const historyStepMs = 60 * 1000;
+/// How far back the "Now" scope looks. The recorder saves what it captured about once a minute,
+/// so the very latest seconds appear after the next save.
+const historyNowWindowMs = 2 * 60 * 1000;
 
 /// `[fromMs, toMs]` to query for [scope].
 ///
 /// [momentMs] is the timeline moment the user selected (`null` while live) and
-/// [momentWindowSecs] the width the app uses around it. Rows are stamped when they are flushed,
-/// so the window extends one recording step past the moment to include activity at it.
+/// [momentWindowSecs] the width the app uses around it. The service records activity in
+/// event-time buckets and returns every bucket overlapping the window, so the window is exactly
+/// the selected moment (no allowance for when rows were saved).
 ({int fromMs, int toMs}) historyWindowFor(
   HistoryScope scope, {
   required int nowMs,
@@ -70,11 +71,11 @@ const historyStepMs = 60 * 1000;
   const hour = 60 * 60 * 1000;
   switch (scope) {
     case HistoryScope.now:
-      return (fromMs: nowMs - 2 * historyStepMs, toMs: nowMs);
+      return (fromMs: nowMs - historyNowWindowMs, toMs: nowMs);
     case HistoryScope.moment:
       final at = momentMs ?? nowMs;
       final half = momentWindowSecs * 500;
-      return (fromMs: at - half, toMs: at + half + historyStepMs);
+      return (fromMs: at - half, toMs: at + half);
     case HistoryScope.hour:
       return (fromMs: nowMs - hour, toMs: nowMs);
     case HistoryScope.day:
