@@ -5,6 +5,30 @@ All notable changes to OpenControl will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-14
+
+### Added
+- **Open files, live file activity and file access history (#8)** in the Full UI's **Accessed Files** dialog:
+  - **Open Files** lists the file handles an app holds right now (user-mode handle table, no driver).
+  - **Live Activity** shows what the app is reading, writing, creating, deleting or renaming as it happens (kernel ETW `FileIo`; needs the service to run as Administrator).
+  - **History** (opt-in, **Settings → Rules & Data → File access history**) keeps a local log of file access per app. It is recorded in 1-second event-time buckets, so selecting a moment on the timeline shows what the app touched at that moment. Scopes: Now (auto-refreshing), Selected moment, Last hour / 24 hours / 7 days, All time. Retention is 1–365 days (default 7); the log can be cleared at any time. Stored locally in `events.db` (`file_access_history`); the service's own process is never recorded. New API: `GET`/`DELETE /api/v1/file-history`, `GET /api/v1/file-history/status`, `PUT /api/v1/file-history/config`.
+- **Compressed older metrics.** Per-app history older than `archive_after_minutes` (default 120, minimum 30, `0` turns it off) is moved into columnar zstd chunks in `metrics.db`, about 27x smaller for the 1-second tier. Queries read hot and archived data together and return identical results; archived chunks expire with their tier's retention.
+- New dependency: [`zstd`](https://github.com/gyscos/zstd-rs) (credited in `THIRD_PARTY_NOTICES.md` and Settings).
+
+### Changed
+- **Smaller `metrics.db`.** The per-app metric tables use a compact layout (`WITHOUT ROWID`, percentages stored as integer hundredths, fewer secondary indexes), about 40% smaller on a real database, and the file is switched to incremental auto-vacuum so freed space is returned to the OS.
+- **Process and system metrics now follow Windows Task Manager** more closely (#11).
+- **UI:** migrated to `material_ui` (requires Flutter 3.47+ / Dart 3.13+ to build from source).
+
+### Fixed
+- The Accessed Files card showed the previous app's files after selecting a different process until refreshed.
+- The process list disappeared while the window was unfocused.
+- Several robustness fixes in the file recorder: failed database writes are retried instead of dropped, a trace whose consumer thread dies is reported as stopped and restarted, "Clear history" can no longer be undone by a pending flush, and the retention setting can't re-enable a just-disabled recorder.
+
+### Upgrade notes
+- **Databases migrate one way.** `metrics.db` goes to schema version 7 and `events.db` to version 1 on first start; the first start also runs a one-time compaction of `metrics.db`, so it can take a moment on a large database. An older build can't use a database a 0.7.0 build has already migrated. Back up `%LOCALAPPDATA%\OpenControl` first if you may want to go back.
+- Recording file access history requires running the service elevated; without it the setting stays on but nothing is captured.
+
 ## [0.6.0] - 2026-12-04
 
 ### Added
