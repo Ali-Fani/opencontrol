@@ -580,7 +580,8 @@ pub struct FileActivityEntry {
 
 /// File access history is recorded in event-time buckets of this length, so "what was app X
 /// doing at time T" is answered to within one bucket regardless of when rows are flushed.
-pub const FILE_HISTORY_BUCKET_MS: i64 = 10_000;
+/// One second matches the timeline's finest resolution (the per-app samples are 1 s apart).
+pub const FILE_HISTORY_BUCKET_MS: i64 = 1_000;
 
 /// State of the on-demand live file trace plus its captured entries.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

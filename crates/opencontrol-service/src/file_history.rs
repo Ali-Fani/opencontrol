@@ -19,7 +19,7 @@ use tokio::sync::{Mutex, RwLock};
 
 pub const CONFIG_FILE: &str = "file_history.json";
 const TICK: Duration = Duration::from_secs(5);
-/// Matches the 10 s event-time bucket, so what just happened is visible within seconds.
+/// How often captured activity is written out, so what just happened is visible within seconds.
 const FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 const PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 /// Bound on the remembered pid -> app map (processes that already exited stay attributable).
@@ -400,13 +400,14 @@ mod tests {
             .insert_file_access_batch(&[
                 mk(t0 - 3 * B, r"C:\long_before.txt"),
                 mk(t0 - B, r"C:\just_before.txt"),
-                mk(t0, r"C:0.txt"),
-                mk(t0 + B, r"C:1.txt"),
-                mk(t0 + 2 * B, r"C:2.txt"),
-                mk(t0 + 3 * B, r"C:3.txt"),
+                mk(t0, r"C:\b0.txt"),
+                mk(t0 + B, r"C:\b1.txt"),
+                mk(t0 + 2 * B, r"C:\b2.txt"),
+                mk(t0 + 3 * B, r"C:\b3.txt"),
                 mk(t0 + 6 * B, r"C:\long_after.txt"),
             ])
             .unwrap();
+        let into = B * 2 / 5; // a window edge that falls inside a bucket
         let query = |from: i64, to: i64| -> Vec<String> {
             let mut p: Vec<String> = storage
                 .query_file_history(None, history_query_from(from), to, None, 100)
@@ -418,21 +419,21 @@ mod tests {
             p
         };
 
-        // The window starts 4 s into bucket b0 and ends 4 s into b2: b0, b1 and b2 overlap it.
+        // The window starts part-way into bucket b0 and ends part-way into b2: b0, b1, b2 overlap it.
         // (b0 starts before `from`, which is why the query has to reach back a bucket.)
         assert_eq!(
-            query(t0 + 4_000, t0 + 2 * B + 4_000),
-            vec![r"C:0.txt", r"C:1.txt", r"C:2.txt"]
+            query(t0 + into, t0 + 2 * B + into),
+            vec![r"C:\b0.txt", r"C:\b1.txt", r"C:\b2.txt"]
         );
         // A window that starts exactly where b0 ends does not include b0.
-        assert_eq!(query(t0 + B, t0 + 2 * B), vec![r"C:1.txt", r"C:2.txt"]);
+        assert_eq!(query(t0 + B, t0 + 2 * B), vec![r"C:\b1.txt", r"C:\b2.txt"]);
         // One millisecond earlier it does (b0's last millisecond is inside the window).
         assert_eq!(
             query(t0 + B - 1, t0 + 2 * B),
-            vec![r"C:0.txt", r"C:1.txt", r"C:2.txt"]
+            vec![r"C:\b0.txt", r"C:\b1.txt", r"C:\b2.txt"]
         );
         // A bucket that starts exactly at the window's end overlaps it by one millisecond.
-        assert_eq!(query(t0 + 4_000, t0 + 2 * B), vec![r"C:0.txt", r"C:1.txt", r"C:2.txt"]);
+        assert_eq!(query(t0 + into, t0 + 2 * B), vec![r"C:\b0.txt", r"C:\b1.txt", r"C:\b2.txt"]);
         // "All time" is unaffected by the widening.
         assert_eq!(query(0, i64::MAX).len(), 7);
         drop(storage);

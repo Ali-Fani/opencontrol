@@ -53,7 +53,7 @@ List<OpenFileEntry> filterOpenFiles(
 enum HistoryScope { now, moment, hour, day, week, all }
 
 /// The history is recorded in event-time buckets this long (matches the service).
-const historyBucketSecs = 10;
+const historyBucketSecs = 1;
 
 /// The service excludes itself from recording, so its history is always empty.
 bool isOpenControlService(String processName) =>
