@@ -555,3 +555,51 @@ pub struct OpenFilesResponse {
     #[serde(default)]
     pub is_elevated: bool,
 }
+
+/// Aggregated live file activity of one process on one path (from kernel ETW `FileIo`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileActivityEntry {
+    pub pid: u32,
+    pub path: String,
+    /// Any of `create`, `read`, `write`, `delete`, `rename`.
+    #[serde(default)]
+    pub ops: Vec<String>,
+    #[serde(default)]
+    pub read_bytes: u64,
+    #[serde(default)]
+    pub write_bytes: u64,
+    #[serde(default)]
+    pub event_count: u64,
+    #[serde(default)]
+    pub last_seen_ms: i64,
+}
+
+/// State of the on-demand live file trace plus its captured entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTraceSnapshot {
+    #[serde(default)]
+    pub active: bool,
+    /// `true` when the trace could not start because the service is not elevated.
+    #[serde(default)]
+    pub requires_elevation: bool,
+    #[serde(default)]
+    pub target_pids: Vec<u32>,
+    #[serde(default)]
+    pub started_at_ms: i64,
+    /// Events discarded because the entry cap was reached.
+    #[serde(default)]
+    pub dropped_events: u64,
+    /// Events whose file path could not be resolved (file opened before the trace began).
+    #[serde(default)]
+    pub unresolved_events: u64,
+    #[serde(default)]
+    pub entries: Vec<FileActivityEntry>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FileTraceStartRequest {
+    #[serde(default)]
+    pub pids: Vec<u32>,
+    #[serde(default)]
+    pub binary_id: Option<i64>,
+}

@@ -390,6 +390,7 @@ async fn async_main(
         });
     }
 
+    let file_trace = Arc::new(opencontrol_collectors::FileTraceManager::new());
     let state = api::AppState {
         storage,
         config: config.clone(),
@@ -405,7 +406,19 @@ async fn async_main(
         active_rules,
         shutdown_notify: shutdown_notify.clone(),
         auth_token,
+        file_trace: file_trace.clone(),
     };
+
+    // Stop a live file trace that nobody has polled recently (e.g. the UI was closed).
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(10));
+        loop {
+            tick.tick().await;
+            if file_trace.reap_idle(opencontrol_collectors::FILE_TRACE_IDLE_TIMEOUT) {
+                tracing::info!("stopped idle file trace");
+            }
+        }
+    });
 
     let app = api::router(state);
     tracing::info!(addr = %config.bind_addr, "opencontrol-service listening");

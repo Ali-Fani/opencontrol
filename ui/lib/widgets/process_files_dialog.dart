@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -74,6 +75,7 @@ class _ProcessFilesDialogState extends State<ProcessFilesDialog> {
   String _query = '';
   bool _hideDirs = true;
   bool _hideSystem = true;
+  int _tab = 0;
 
   @override
   void initState() {
@@ -174,6 +176,34 @@ class _ProcessFilesDialogState extends State<ProcessFilesDialog> {
                 ],
               ),
               const SizedBox(height: 8),
+              SegmentedButton<int>(
+                showSelectedIcon: false,
+                segments: const [
+                  ButtonSegment<int>(
+                    value: 0,
+                    icon: Icon(Icons.folder_open_outlined, size: 16),
+                    label: Text('Open Files'),
+                  ),
+                  ButtonSegment<int>(
+                    value: 1,
+                    icon: Icon(Icons.bolt_outlined, size: 16),
+                    label: Text('Live Activity'),
+                  ),
+                ],
+                selected: {_tab},
+                onSelectionChanged: (s) => setState(() => _tab = s.first),
+              ),
+              const SizedBox(height: 10),
+              if (_tab == 1)
+                Expanded(
+                  child: _LiveActivityPane(
+                    key: ValueKey('live-${widget.binaryId}-$_pid'),
+                    controller: widget.controller,
+                    binaryId: widget.binaryId,
+                    pid: _pid,
+                  ),
+                )
+              else ...[
               Wrap(
                 spacing: 8,
                 runSpacing: 8,
@@ -256,6 +286,7 @@ class _ProcessFilesDialogState extends State<ProcessFilesDialog> {
                   color: scheme.onSurfaceVariant,
                 ),
               ),
+              ],
             ],
           ),
         ),
@@ -412,6 +443,196 @@ class _Notice extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+String _fmtBytes(int v) => v <= 0 ? '—' : Formatters.bytes(v);
+
+/// Live ETW file activity. Capture runs only while this pane is open: it is stopped on dispose.
+class _LiveActivityPane extends StatefulWidget {
+  const _LiveActivityPane({
+    super.key,
+    required this.controller,
+    required this.binaryId,
+    required this.pid,
+  });
+
+  final MonitorController controller;
+  final int binaryId;
+  final int? pid;
+
+  @override
+  State<_LiveActivityPane> createState() => _LiveActivityPaneState();
+}
+
+class _LiveActivityPaneState extends State<_LiveActivityPane> {
+  FileTraceSnapshot? _snap;
+  String? _error;
+  bool _busy = false;
+  Timer? _timer;
+
+  bool get _running => _snap?.active ?? false;
+
+  Future<void> _start() async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final s = await widget.controller.startFileTrace(
+        widget.binaryId,
+        pid: widget.pid,
+      );
+      if (!mounted) return;
+      setState(() {
+        _snap = s;
+        _busy = false;
+      });
+      _timer?.cancel();
+      if (s.active) {
+        _timer = Timer.periodic(const Duration(seconds: 1), (_) => _poll());
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = '$e';
+        _busy = false;
+      });
+    }
+  }
+
+  Future<void> _poll() async {
+    try {
+      final s = await widget.controller.pollFileTrace();
+      if (!mounted) return;
+      setState(() => _snap = s);
+      if (!s.active) _timer?.cancel();
+    } catch (_) {}
+  }
+
+  Future<void> _stop() async {
+    _timer?.cancel();
+    try {
+      await widget.controller.stopFileTrace();
+    } catch (_) {}
+    if (!mounted) return;
+    setState(() => _snap = const FileTraceSnapshot());
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    if (_running) {
+      // Fire and forget: the service also auto-stops an unpolled trace after 60 s.
+      widget.controller.stopFileTrace().catchError((_) => const FileTraceSnapshot());
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final snap = _snap;
+    final entries = snap?.entries ?? const <FileActivityEntry>[];
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            FilledButton.icon(
+              onPressed: _busy ? null : (_running ? _stop : _start),
+              icon: Icon(_running ? Icons.stop : Icons.play_arrow, size: 18),
+              label: Text(_running ? 'Stop Live Capture' : 'Start Live Capture'),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                _running
+                    ? 'Capturing ${snap!.targetPids.length} process(es) · ${entries.length} file(s)'
+                    : 'Captures create/read/write/delete/rename while open.',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+          ],
+        ),
+        if (snap != null && snap.requiresElevation) ...[
+          const SizedBox(height: 10),
+          const _Notice(
+            icon: Icons.shield_outlined,
+            text: 'Live capture needs the OpenControl service to run as Administrator.',
+          ),
+        ],
+        if (_error != null) ...[
+          const SizedBox(height: 10),
+          _Notice(icon: Icons.error_outline, text: 'Capture failed: $_error'),
+        ],
+        if (snap != null && (snap.droppedEvents > 0 || snap.unresolvedEvents > 0)) ...[
+          const SizedBox(height: 10),
+          _Notice(
+            icon: Icons.info_outline,
+            text: '${snap.droppedEvents} dropped (entry cap) · '
+                '${snap.unresolvedEvents} on files opened before capture began',
+          ),
+        ],
+        const SizedBox(height: 10),
+        Expanded(
+          child: entries.isEmpty
+              ? Center(
+                  child: Text(
+                    _running ? 'Waiting for file activity…' : 'Capture is stopped.',
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                )
+              : ListView.separated(
+                  itemCount: entries.length,
+                  separatorBuilder: (_, __) =>
+                      Divider(height: 1, color: theme.dividerTheme.color),
+                  itemBuilder: (_, i) {
+                    final e = entries[i];
+                    return Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 6),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  e.path,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.bodyMedium,
+                                ),
+                                Text(
+                                  'PID ${e.pid} · read ${_fmtBytes(e.readBytes)} · '
+                                  'wrote ${_fmtBytes(e.writeBytes)} · ${e.eventCount} events',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: scheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          ...e.ops.map((o) => _Badge(o.toUpperCase())),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
     );
   }
 }

@@ -663,6 +663,17 @@ class MonitorController extends ChangeNotifier {
         : _api.getBinaryOpenFiles(binaryId);
   }
 
+  /// Starts a live ETW file trace for one [pid] or every process of [binaryId].
+  Future<FileTraceSnapshot> startFileTrace(int binaryId, {int? pid}) {
+    return pid != null
+        ? _api.startFileTrace(pids: [pid])
+        : _api.startFileTrace(binaryId: binaryId);
+  }
+
+  Future<FileTraceSnapshot> pollFileTrace() => _api.getFileTrace();
+
+  Future<FileTraceSnapshot> stopFileTrace() => _api.stopFileTrace();
+
   void openEventsForBinary(int binaryId) {
     _eventsFilterBinaryId = binaryId;
     notifyListeners();

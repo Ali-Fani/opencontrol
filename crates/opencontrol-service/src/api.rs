@@ -20,7 +20,7 @@ use chrono::Utc;
 use opencontrol_collectors::IconCache;
 use opencontrol_common::{
     AlertConfig, AppConfig, AppRule, ControlActionResult, CpuPriority, EventType, HealthStatus,
-    LiveSnapshot, OpenFilesResponse, PerDeviceConfig, SecurityEvent, Severity, SortMetric, TelemetryConfig,
+    FileTraceSnapshot, FileTraceStartRequest, LiveSnapshot, OpenFilesResponse, PerDeviceConfig, SecurityEvent, Severity, SortMetric, TelemetryConfig,
     TimelinePin, WsMessage,
 };
 use opencontrol_storage::Storage;
@@ -43,6 +43,7 @@ pub struct AppState {
     pub active_rules: Arc<RwLock<Vec<AppRule>>>,
     pub shutdown_notify: Arc<Notify>,
     pub auth_token: Arc<String>,
+    pub file_trace: Arc<opencontrol_collectors::FileTraceManager>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -64,6 +65,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/binaries/{id}/icon", get(get_binary_icon))
         .route("/api/v1/binaries/{id}/files", get(get_binary_open_files))
         .route("/api/v1/processes/{pid}/files", get(get_process_open_files))
+        .route("/api/v1/file-trace", get(get_file_trace))
+        .route("/api/v1/file-trace/start", post(start_file_trace))
+        .route("/api/v1/file-trace/stop", post(stop_file_trace))
         .route("/api/v1/events", get(query_events))
         .route("/api/v1/pins", get(list_pins).post(create_pin))
         .route("/api/v1/rules", get(list_rules))
@@ -443,6 +447,55 @@ async fn get_process_open_files(
         return Err((StatusCode::NOT_FOUND, format!("pid {pid} is not running")));
     }
     run_open_files(vec![pid], clamp_file_limit(q.limit)).await
+}
+
+/// Starts (or retargets) the live ETW file trace for `pids` and/or every PID of `binary_id`.
+async fn start_file_trace(
+    State(state): State<AppState>,
+    Json(req): Json<FileTraceStartRequest>,
+) -> Result<Json<FileTraceSnapshot>, (StatusCode, String)> {
+    let mut pids = req.pids;
+    if let Some(bin_id) = req.binary_id
+        && let Some(snap) = state.latest_snapshot.read().await.as_ref()
+    {
+        pids.extend(
+            snap.processes
+                .iter()
+                .filter(|p| p.binary_id == bin_id)
+                .map(|p| p.pid),
+        );
+    }
+    pids.retain(|p| *p > 4);
+    pids.sort_unstable();
+    pids.dedup();
+    if pids.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "no running processes to trace".to_string()));
+    }
+    let manager = state.file_trace.clone();
+    let snap = tokio::task::spawn_blocking(move || manager.start(&pids))
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(snap))
+}
+
+async fn get_file_trace(
+    State(state): State<AppState>,
+) -> Result<Json<FileTraceSnapshot>, (StatusCode, String)> {
+    let manager = state.file_trace.clone();
+    let snap = tokio::task::spawn_blocking(move || manager.snapshot())
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(snap))
+}
+
+async fn stop_file_trace(
+    State(state): State<AppState>,
+) -> Result<Json<FileTraceSnapshot>, (StatusCode, String)> {
+    let manager = state.file_trace.clone();
+    let snap = tokio::task::spawn_blocking(move || manager.stop())
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(snap))
 }
 
 async fn get_binary_icon(

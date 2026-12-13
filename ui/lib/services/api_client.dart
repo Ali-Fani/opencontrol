@@ -416,6 +416,28 @@ class OpenControlApiClient {
     return OpenFilesResponse.fromJson(data);
   }
 
+  Future<FileTraceSnapshot> startFileTrace({
+    List<int> pids = const [],
+    int? binaryId,
+  }) async {
+    final data = await _postJson('/file-trace/start', {
+      'pids': pids,
+      if (binaryId != null) 'binary_id': binaryId,
+    }) as Map<String, dynamic>;
+    return FileTraceSnapshot.fromJson(data);
+  }
+
+  Future<FileTraceSnapshot> getFileTrace() async {
+    final data = await _getJson('/file-trace') as Map<String, dynamic>;
+    return FileTraceSnapshot.fromJson(data);
+  }
+
+  Future<FileTraceSnapshot> stopFileTrace() async {
+    final data = await _postJson('/file-trace/stop', const {})
+        as Map<String, dynamic>;
+    return FileTraceSnapshot.fromJson(data);
+  }
+
   Future<List<SecurityEvent>> getEvents({
     int? fromMs,
     int? toMs,

@@ -1001,3 +1001,75 @@ class OpenFilesResponse {
     );
   }
 }
+
+/// Aggregated live file activity of one process on one path (kernel ETW `FileIo`).
+class FileActivityEntry {
+  const FileActivityEntry({
+    required this.pid,
+    required this.path,
+    this.ops = const [],
+    this.readBytes = 0,
+    this.writeBytes = 0,
+    this.eventCount = 0,
+    this.lastSeenMs = 0,
+  });
+
+  final int pid;
+  final String path;
+  final List<String> ops;
+  final int readBytes;
+  final int writeBytes;
+  final int eventCount;
+  final int lastSeenMs;
+
+  factory FileActivityEntry.fromJson(Map<String, dynamic> json) {
+    return FileActivityEntry(
+      pid: (json['pid'] as num?)?.toInt() ?? 0,
+      path: json['path'] as String? ?? '',
+      ops: (json['ops'] as List<dynamic>? ?? const [])
+          .map((e) => e as String)
+          .toList(),
+      readBytes: (json['read_bytes'] as num?)?.toInt() ?? 0,
+      writeBytes: (json['write_bytes'] as num?)?.toInt() ?? 0,
+      eventCount: (json['event_count'] as num?)?.toInt() ?? 0,
+      lastSeenMs: (json['last_seen_ms'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+/// State of the on-demand live file trace and what it captured.
+class FileTraceSnapshot {
+  const FileTraceSnapshot({
+    this.active = false,
+    this.requiresElevation = false,
+    this.targetPids = const [],
+    this.startedAtMs = 0,
+    this.droppedEvents = 0,
+    this.unresolvedEvents = 0,
+    this.entries = const [],
+  });
+
+  final bool active;
+  final bool requiresElevation;
+  final List<int> targetPids;
+  final int startedAtMs;
+  final int droppedEvents;
+  final int unresolvedEvents;
+  final List<FileActivityEntry> entries;
+
+  factory FileTraceSnapshot.fromJson(Map<String, dynamic> json) {
+    return FileTraceSnapshot(
+      active: json['active'] as bool? ?? false,
+      requiresElevation: json['requires_elevation'] as bool? ?? false,
+      targetPids: (json['target_pids'] as List<dynamic>? ?? const [])
+          .map((e) => (e as num).toInt())
+          .toList(),
+      startedAtMs: (json['started_at_ms'] as num?)?.toInt() ?? 0,
+      droppedEvents: (json['dropped_events'] as num?)?.toInt() ?? 0,
+      unresolvedEvents: (json['unresolved_events'] as num?)?.toInt() ?? 0,
+      entries: (json['entries'] as List<dynamic>? ?? const [])
+          .map((e) => FileActivityEntry.fromJson(e as Map<String, dynamic>))
+          .toList(),
+    );
+  }
+}

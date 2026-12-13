@@ -3,6 +3,7 @@ import 'package:opencontrol_ui/models/models.dart';
 import 'package:opencontrol_ui/widgets/process_files_dialog.dart';
 
 void main() {
+  fileTraceTests();
   test('OpenFilesResponse parses and tolerates missing fields', () {
     final full = OpenFilesResponse.fromJson({
       'pids_inspected': 2,
@@ -42,5 +43,30 @@ void main() {
       3,
     );
     expect(filterOpenFiles(files, query: 'NOTES').length, 1);
+  });
+}
+
+void fileTraceTests() {
+  test('FileTraceSnapshot parses entries and defaults', () {
+    final s = FileTraceSnapshot.fromJson({
+      'active': true,
+      'target_pids': [5],
+      'dropped_events': 2,
+      'entries': [
+        {
+          'pid': 5,
+          'path': r'C:\x.txt',
+          'ops': ['read', 'write'],
+          'read_bytes': 10,
+          'write_bytes': 20,
+          'event_count': 3,
+        },
+      ],
+    });
+    expect(s.active, true);
+    expect(s.entries.single.ops, ['read', 'write']);
+    expect(s.entries.single.writeBytes, 20);
+    expect(s.requiresElevation, false);
+    expect(FileTraceSnapshot.fromJson({}).entries, isEmpty);
   });
 }
