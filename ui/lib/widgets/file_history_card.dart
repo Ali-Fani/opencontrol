@@ -42,6 +42,9 @@ class _FileHistoryCardState extends State<FileHistoryCard> {
   }
 
   Future<void> _apply({bool? enabled, int? retentionDays}) async {
+    // The backend replaces the whole config, so a second change started before the first
+    // response arrives would send stale values (e.g. re-enabling a just-disabled recorder).
+    if (_busy) return;
     final current = _status ?? const FileHistoryStatus();
     setState(() => _busy = true);
     try {
@@ -167,7 +170,9 @@ class _FileHistoryCardState extends State<FileHistoryCard> {
                           selected: status.retentionDays == d,
                         ),
                     ],
-                    onSelected: (d) => _apply(retentionDays: d),
+                    onSelected: (d) {
+                      if (!_busy) _apply(retentionDays: d);
+                    },
                   ),
                   OutlinedButton.icon(
                     onPressed: status.rowCount == 0 ? null : _confirmClear,

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:material_ui/material_ui.dart';
@@ -470,6 +471,66 @@ void fileHistoryTests() {
     await tester.tap(find.widgetWithText(FilledButton, 'Clear history'));
     await tester.pump(const Duration(milliseconds: 200));
     expect(h.reqs.where((r) => r.method == 'DELETE').length, 1);
+  });
+
+  testWidgets('Retention cannot be changed while a config update is pending', (
+    tester,
+  ) async {
+    final puts = <Map<String, dynamic>>[];
+    final release = Completer<void>();
+    final mock = MockClient((request) async {
+      if (request.method == 'PUT') {
+        puts.add(jsonDecode(request.body) as Map<String, dynamic>);
+        await release.future; // the first response is slow
+      }
+      final enabled = request.method == 'PUT'
+          ? (jsonDecode(request.body) as Map)['enabled']
+          : true;
+      return http.Response(
+        jsonEncode({
+          'enabled': enabled,
+          'active': false,
+          'requires_elevation': false,
+          'retention_days': 7,
+          'row_count': 1,
+        }),
+        200,
+      );
+    });
+    final api = OpenControlApiClient(httpClient: mock);
+    final ctrl = MonitorController(api);
+    addTearDown(() {
+      ctrl.dispose();
+      api.dispose();
+    });
+    final theme = ThemeController();
+    addTearDown(theme.dispose);
+    tester.view.physicalSize = const Size(900, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: theme.buildActiveTheme(),
+        home: Scaffold(body: FileHistoryCard(controller: ctrl)),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 100));
+
+    await tester.tap(find.byType(Switch)); // turn recording off; response still pending
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(puts.single['enabled'], isFalse);
+
+    await tester.tap(find.byTooltip('Retention'));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(find.text('30 day(s)'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(puts, hasLength(1), reason: 'no second PUT carrying the stale enabled=true');
+
+    release.complete();
+    await tester.pump(const Duration(milliseconds: 100));
   });
 
   test('historyWindowFor maps each scope to a query window', () {

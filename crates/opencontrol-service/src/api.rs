@@ -46,6 +46,7 @@ pub struct AppState {
     pub file_trace: Arc<opencontrol_collectors::FileTraceManager>,
     pub file_history_config: Arc<RwLock<opencontrol_common::FileHistoryConfig>>,
     pub file_history: Arc<opencontrol_collectors::FileHistoryRecorder>,
+    pub file_history_gate: crate::file_history::HistoryGate,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -1077,10 +1078,8 @@ async fn query_file_history(
 }
 
 async fn clear_file_history(State(state): State<AppState>) -> Result<StatusCode, (StatusCode, String)> {
-    let storage = state.storage.clone();
-    tokio::task::spawn_blocking(move || storage.clear_file_history())
+    crate::file_history::clear_all(&state.file_history_gate, &state.file_history, &state.storage)
         .await
-        .map_err(internal_err)?
         .map_err(internal_err)?;
     Ok(StatusCode::NO_CONTENT)
 }

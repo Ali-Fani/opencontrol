@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use opencontrol_common::{FileActivityEntry, FileTraceSnapshot};
-use windows::Win32::Foundation::{ERROR_SUCCESS, WIN32_ERROR};
+use windows::Win32::Foundation::{ERROR_NOT_ENOUGH_MEMORY, ERROR_SUCCESS, WIN32_ERROR};
 use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
 use windows::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP,
@@ -397,8 +397,19 @@ impl FileTraceSession {
                 if let Ok(mut s) = keepalive.lock() {
                     s.diag.process_trace_exit = Some(status.0);
                 }
-            })
-            .ok();
+            });
+        let worker = match worker {
+            Ok(handle) => Some(handle),
+            Err(_) => {
+                // Nothing would consume events: release both ETW handles instead of reporting an
+                // active trace that never delivers anything.
+                unsafe {
+                    let _ = CloseTrace(trace_handle);
+                }
+                stop_session_by_name(&session_name_w);
+                return Err(FileTraceError::Win32(ERROR_NOT_ENOUGH_MEMORY.0));
+            }
+        };
 
         Ok(Self {
             session_name_w,
@@ -444,10 +455,19 @@ impl FileTraceSession {
         (entries, dropped)
     }
 
+    /// `false` once the `ProcessTrace` worker has exited (the session no longer delivers events).
+    pub fn is_running(&self) -> bool {
+        self.state
+            .lock()
+            .map(|s| s.diag.process_trace_exit.is_none())
+            .unwrap_or(false)
+    }
+
     pub fn snapshot(&self) -> FileTraceSnapshot {
         let Ok(s) = self.state.lock() else {
             return FileTraceSnapshot::default();
         };
+        let running = s.diag.process_trace_exit.is_none();
         let mut entries: Vec<FileActivityEntry> = s
             .entries
             .iter()
@@ -465,7 +485,7 @@ impl FileTraceSession {
         let mut target_pids: Vec<u32> = s.targets.iter().copied().collect();
         target_pids.sort_unstable();
         FileTraceSnapshot {
-            active: true,
+            active: running,
             requires_elevation: false,
             target_pids,
             started_at_ms: self.started_at_ms,
@@ -571,6 +591,9 @@ impl FileTraceManager {
             return FileTraceSnapshot::default();
         };
         inner.last_poll = Instant::now();
+        if inner.session.as_ref().is_some_and(|s| !s.is_running()) {
+            inner.session = None; // the old worker died; start a fresh trace below
+        }
         if let Some(session) = inner.session.as_mut() {
             session.set_targets(pids);
             return session.snapshot();
@@ -628,7 +651,10 @@ impl FileTraceManager {
     }
 
     pub fn is_active(&self) -> bool {
-        self.inner.lock().map(|i| i.session.is_some()).unwrap_or(false)
+        self.inner
+            .lock()
+            .map(|i| i.session.as_ref().is_some_and(FileTraceSession::is_running))
+            .unwrap_or(false)
     }
 }
 
@@ -639,6 +665,7 @@ impl FileTraceManager {
 /// Owns the always-on, all-process ETW session used to persist file access history.
 pub struct FileHistoryRecorder {
     session: Mutex<Option<FileTraceSession>>,
+    session_name: String,
 }
 
 impl Default for FileHistoryRecorder {
@@ -649,8 +676,14 @@ impl Default for FileHistoryRecorder {
 
 impl FileHistoryRecorder {
     pub fn new() -> Self {
+        Self::with_session_name(HISTORY_SESSION_NAME)
+    }
+
+    /// Uses a custom ETW session name (tests use unique names so they never stop a live service).
+    pub fn with_session_name(name: impl Into<String>) -> Self {
         Self {
             session: Mutex::new(None),
+            session_name: name.into(),
         }
     }
 
@@ -659,11 +692,13 @@ impl FileHistoryRecorder {
         let Ok(mut guard) = self.session.lock() else {
             return Err(FileTraceError::Win32(0));
         };
-        if guard.is_some() {
-            return Ok(());
+        match guard.as_ref() {
+            Some(s) if s.is_running() => return Ok(()),
+            Some(_) => *guard = None, // worker exited: dispose of the dead session and retry
+            None => {}
         }
         let session = FileTraceSession::start_with(
-            HISTORY_SESSION_NAME,
+            &self.session_name,
             TraceState {
                 all_pids: true,
                 exclude: exclude.iter().copied().collect(),
@@ -682,7 +717,15 @@ impl FileHistoryRecorder {
     }
 
     pub fn is_active(&self) -> bool {
-        self.session.lock().map(|g| g.is_some()).unwrap_or(false)
+        self.session
+            .lock()
+            .map(|g| g.as_ref().is_some_and(FileTraceSession::is_running))
+            .unwrap_or(false)
+    }
+
+    /// Throws away everything captured but not yet drained (used when the history is cleared).
+    pub fn discard_pending(&self) {
+        let _ = self.drain();
     }
 
     /// Takes the rows captured since the previous call, with the count of dropped events.
@@ -837,7 +880,7 @@ mod tests {
         if is_process_elevated() {
             return;
         }
-        let r = FileHistoryRecorder::new();
+        let r = FileHistoryRecorder::with_session_name("OpenControlFileHistoryTestNoElev");
         assert_eq!(r.start(&[]), Err(FileTraceError::NeedsElevation));
         assert!(!r.is_active());
         assert!(r.drain().is_none());
@@ -850,7 +893,8 @@ mod tests {
             return;
         }
         let me = std::process::id();
-        let recorder = FileHistoryRecorder::new();
+        // Unique name: never stops a recorder that a running service owns.
+        let recorder = FileHistoryRecorder::with_session_name(format!("OpenControlFileHistoryTest{me}"));
         recorder.start(&[]).expect("elevated recorder starts");
         assert!(recorder.is_active());
         let needle = format!("oc_filehist_{me}.tmp");
@@ -909,7 +953,15 @@ mod tests {
             return;
         }
         let me = std::process::id();
-        let session = FileTraceSession::start(&[me]).expect("elevated trace starts");
+        let test_session = format!("{SESSION_NAME}Test{me}");
+        let session = FileTraceSession::start_with(
+            &test_session,
+            TraceState {
+                targets: [me].into_iter().collect(),
+                ..Default::default()
+            },
+        )
+        .expect("elevated trace starts");
         let path = std::env::temp_dir().join(format!("oc_filetrace_{me}.tmp"));
         // Real-time buffers are flushed on a timer, so allow several seconds for delivery.
         for _ in 0..100 {
@@ -926,7 +978,7 @@ mod tests {
         }
         let _ = std::fs::remove_file(&path);
         let logman = std::process::Command::new("logman")
-            .args(["query", SESSION_NAME, "-ets"])
+            .args(["query", &test_session, "-ets"])
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_else(|e| format!("logman failed: {e}"));

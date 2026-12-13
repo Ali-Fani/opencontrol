@@ -419,6 +419,7 @@ async fn async_main(
     let file_trace = Arc::new(opencontrol_collectors::FileTraceManager::new());
     let file_history_config = Arc::new(RwLock::new(file_history::load_config(&config.data_dir)));
     let file_history_recorder = Arc::new(opencontrol_collectors::FileHistoryRecorder::new());
+    let file_history_gate = file_history::new_gate();
     let state = api::AppState {
         storage,
         config: config.clone(),
@@ -437,6 +438,7 @@ async fn async_main(
         file_trace: file_trace.clone(),
         file_history_config: file_history_config.clone(),
         file_history: file_history_recorder.clone(),
+        file_history_gate: file_history_gate.clone(),
     };
 
     // Opt-in background recorder: persists file access history while enabled.
@@ -445,6 +447,7 @@ async fn async_main(
         file_history_recorder,
         state.storage.clone(),
         state.latest_snapshot.clone(),
+        file_history_gate,
     ));
 
     // Stop a live file trace that nobody has polled recently (e.g. the UI was closed).

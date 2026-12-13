@@ -15,7 +15,7 @@ use opencontrol_common::models::{
     FileAccessRecord, FileHistoryConfig, LiveSnapshot,
 };
 use opencontrol_storage::Storage;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 pub const CONFIG_FILE: &str = "file_history.json";
 const TICK: Duration = Duration::from_secs(5);
@@ -24,6 +24,34 @@ const PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 /// Bound on the remembered pid -> app map (processes that already exited stay attributable).
 const MAX_PID_MAP: usize = 20_000;
 const ONE_DAY_MS: i64 = 86_400_000;
+
+/// Upper bound on records kept for retry after a failed write (older ones are dropped first).
+const MAX_PENDING_RECORDS: usize = 100_000;
+
+/// Records drained from the recorder but not yet committed. The lock also serializes a flush
+/// against "clear history", so a clear can never be undone by an in-flight or retried flush.
+pub type HistoryGate = Arc<Mutex<Vec<FileAccessRecord>>>;
+
+pub fn new_gate() -> HistoryGate {
+    Arc::new(Mutex::new(Vec::new()))
+}
+
+/// Deletes the stored history and everything captured but not yet written.
+pub async fn clear_all(
+    gate: &HistoryGate,
+    recorder: &FileHistoryRecorder,
+    storage: &Storage,
+) -> Result<(), String> {
+    let mut pending = gate.lock().await;
+    recorder.discard_pending();
+    pending.clear();
+    let storage = storage.clone();
+    tokio::task::spawn_blocking(move || storage.clear_file_history())
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
 
 pub fn load_config(data_dir: &std::path::Path) -> FileHistoryConfig {
     std::fs::read_to_string(data_dir.join(CONFIG_FILE))
@@ -88,22 +116,39 @@ async fn flush(
     recorder: &Arc<FileHistoryRecorder>,
     storage: &Storage,
     pid_map: &HashMap<u32, (Option<i64>, String)>,
+    gate: &HistoryGate,
 ) {
-    let Some((rows, dropped)) = recorder.drain() else {
-        return;
-    };
-    if dropped > 0 {
-        tracing::warn!(dropped, "file history recorder hit its row cap during a flush window");
+    // Held for the whole flush so "clear history" cannot interleave with it.
+    let mut pending = gate.lock().await;
+    if let Some((rows, dropped)) = recorder.drain() {
+        if dropped > 0 {
+            tracing::warn!(dropped, "file history recorder hit its row cap during a flush window");
+        }
+        pending.extend(to_records(rows, Utc::now().timestamp_millis(), pid_map));
     }
-    let records = to_records(rows, Utc::now().timestamp_millis(), pid_map);
-    if records.is_empty() {
+    if pending.is_empty() {
         return;
     }
+    // The insert is one transaction, so a failure commits nothing: keep the batch and retry it
+    // on the next flush instead of losing rows the recorder already handed over.
+    let batch = std::mem::take(&mut *pending);
+    let for_insert = batch.clone();
     let storage = storage.clone();
-    match tokio::task::spawn_blocking(move || storage.insert_file_access_batch(&records)).await {
+    match tokio::task::spawn_blocking(move || storage.insert_file_access_batch(&for_insert)).await {
         Ok(Ok(n)) => tracing::debug!(rows = n, "flushed file access history"),
-        Ok(Err(e)) => tracing::warn!(error = %e, "failed to store file access history"),
-        Err(e) => tracing::warn!(error = %e, "file history flush task failed"),
+        outcome => {
+            match outcome {
+                Ok(Err(e)) => tracing::warn!(error = %e, "failed to store file access history; will retry"),
+                Err(e) => tracing::warn!(error = %e, "file history flush task failed; will retry"),
+                Ok(Ok(_)) => unreachable!(),
+            }
+            *pending = batch;
+            if pending.len() > MAX_PENDING_RECORDS {
+                let excess = pending.len() - MAX_PENDING_RECORDS;
+                pending.drain(..excess);
+                tracing::warn!(dropped = excess, "file history retry buffer is full; dropped oldest rows");
+            }
+        }
     }
 }
 
@@ -113,6 +158,7 @@ pub async fn run(
     recorder: Arc<FileHistoryRecorder>,
     storage: Storage,
     latest_snapshot: Arc<RwLock<Option<LiveSnapshot>>>,
+    gate: HistoryGate,
 ) {
     let own_pid = std::process::id();
     let mut pid_map: HashMap<u32, (Option<i64>, String)> = HashMap::new();
@@ -135,6 +181,8 @@ pub async fn run(
                 }
             }
             if !recorder.is_active() {
+                // A trace that died on its own may still hold captured rows: save them first.
+                flush(&recorder, &storage, &pid_map, &gate).await;
                 let rec = recorder.clone();
                 let started = tokio::task::spawn_blocking(move || rec.start(&[own_pid])).await;
                 match started {
@@ -157,11 +205,11 @@ pub async fn run(
             since_flush += TICK;
             if recorder.is_active() && since_flush >= FLUSH_INTERVAL {
                 since_flush = Duration::ZERO;
-                flush(&recorder, &storage, &pid_map).await;
+                flush(&recorder, &storage, &pid_map, &gate).await;
             }
         } else if recorder.is_active() {
             // Setting turned off: keep what was captured, then stop the trace.
-            flush(&recorder, &storage, &pid_map).await;
+            flush(&recorder, &storage, &pid_map, &gate).await;
             let rec = recorder.clone();
             let _ = tokio::task::spawn_blocking(move || rec.stop()).await;
             tracing::info!("file access history recording stopped");
@@ -237,5 +285,57 @@ mod tests {
         assert!(cfg.enabled);
         assert_eq!(cfg.retention_days, 7);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn rec(path: &str) -> FileAccessRecord {
+        FileAccessRecord {
+            ts_ms: 1_000,
+            pid: 7,
+            binary_id: None,
+            process_name: "x.exe".into(),
+            path: path.into(),
+            ops_mask: FILE_OP_WRITE,
+            read_bytes: 0,
+            write_bytes: 1,
+            event_count: 1,
+        }
+    }
+
+    fn temp_storage(tag: &str) -> (Storage, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("oc_fh_svc_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        (Storage::open_in_dir(&dir).expect("open storage"), dir)
+    }
+
+    #[tokio::test]
+    async fn flush_writes_pending_records_and_empties_the_buffer() {
+        let (storage, dir) = temp_storage("flush");
+        let gate = new_gate();
+        gate.lock().await.push(rec(r"C:\a.txt"));
+        let recorder = Arc::new(FileHistoryRecorder::with_session_name("OpenControlFileHistoryTestSvcFlush"));
+        flush(&recorder, &storage, &HashMap::new(), &gate).await;
+        assert!(gate.lock().await.is_empty());
+        assert_eq!(storage.file_history_row_count().unwrap(), 1);
+        drop(storage);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn clear_discards_pending_records_so_a_later_flush_cannot_restore_them() {
+        let (storage, dir) = temp_storage("clear");
+        let gate = new_gate();
+        let recorder = Arc::new(FileHistoryRecorder::with_session_name("OpenControlFileHistoryTestSvcClear"));
+        gate.lock().await.push(rec(r"C:\old.txt"));
+        storage.insert_file_access_batch(&[rec(r"C:\stored.txt")]).unwrap();
+
+        clear_all(&gate, recorder.as_ref(), &storage).await.unwrap();
+        assert_eq!(storage.file_history_row_count().unwrap(), 0);
+        assert!(gate.lock().await.is_empty());
+
+        flush(&recorder, &storage, &HashMap::new(), &gate).await;
+        assert_eq!(storage.file_history_row_count().unwrap(), 0, "nothing came back");
+        drop(storage);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
