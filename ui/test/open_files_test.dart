@@ -500,6 +500,77 @@ void fileHistoryTests() {
     expect(historyCalls(), settled);
   });
 
+  testWidgets('A slow History reload is not restarted by the next timer tick', (tester) async {
+    var slow = false;
+    final gates = <Completer<void>>[];
+    var historyCalls = 0;
+    final mock = MockClient((request) async {
+      if (request.url.path.endsWith('/file-history/status')) {
+        return http.Response(
+          jsonEncode({
+            'enabled': true,
+            'active': true,
+            'requires_elevation': false,
+            'retention_days': 7,
+            'row_count': 1,
+          }),
+          200,
+        );
+      }
+      if (!request.url.path.endsWith('/file-history')) {
+        return http.Response('{}', 200); // e.g. the Open Files tab the dialog loads first
+      }
+      historyCalls++;
+      if (slow) {
+        final gate = Completer<void>();
+        gates.add(gate);
+        await gate.future;
+      }
+      return http.Response(
+        jsonEncode({
+          'entries': [
+            {
+              'binary_id': 1,
+              'process_name': 'app.exe',
+              'path': 'C:\\data\\fresh_$historyCalls.txt',
+              'ops': ['write'],
+              'first_seen_ms': 1,
+              'last_seen_ms': 2,
+            },
+          ],
+        }),
+        200,
+      );
+    });
+    final api = OpenControlApiClient(httpClient: mock);
+    final ctrl = MonitorController(api);
+    addTearDown(() {
+      ctrl.dispose();
+      api.dispose();
+    });
+    await openDialogHistoryTab(tester, ctrl);
+    expect(historyCalls, 1);
+
+    slow = true;
+    await tester.pump(historyRefreshInterval + const Duration(seconds: 1));
+    expect(historyCalls, 2, reason: 'the first automatic reload starts');
+    // The reload takes ~12 s (more than one timer period, less than the 15 s API timeout):
+    // the next tick must not start a second request that would invalidate this one.
+    await tester.pump(historyRefreshInterval + const Duration(seconds: 1));
+    expect(historyCalls, 2, reason: 'ticks are skipped while a reload is in flight');
+
+    // When it finally answers, its data is shown (it was not invalidated by newer requests).
+    gates.single.complete();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.textContaining('fresh_2.txt'), findsOneWidget);
+
+    // And automatic reloading resumes afterwards.
+    await tester.pump(historyRefreshInterval + const Duration(seconds: 1));
+    expect(historyCalls, 3);
+    gates.last.complete();
+    await tester.pump(const Duration(milliseconds: 100));
+  });
+
   testWidgets('History says when the list was cut off at the query limit', (tester) async {
     final mock = MockClient((request) async {
       if (request.url.path.endsWith('/file-history/status')) {

@@ -752,6 +752,12 @@ impl FileHistoryRecorder {
             .unwrap_or(false)
     }
 
+    /// `true` while a session object is retained, even one whose trace thread has exited (its
+    /// captured rows can still be drained). Use this, not [`Self::is_active`], for cleanup.
+    pub fn has_session(&self) -> bool {
+        self.session.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
     /// Throws away everything captured but not yet drained (used when the history is cleared).
     pub fn discard_pending(&self) {
         let _ = self.drain();

@@ -743,6 +743,8 @@ class _HistoryPaneState extends State<_HistoryPane> {
   Timer? _debounce;
   Timer? _refresh;
   int _requestId = 0;
+  /// Loads that have started and not finished, whether or not they show a spinner.
+  int _pending = 0;
 
   bool get _momentSelected =>
       !widget.controller.isLive && widget.controller.selectedTimestampMs != null;
@@ -785,7 +787,7 @@ class _HistoryPaneState extends State<_HistoryPane> {
     _load();
     // The present keeps moving: reload quietly while the "Now" scope is showing.
     _refresh = Timer.periodic(historyRefreshInterval, (_) {
-      if (_scope == HistoryScope.now && !_loading) _load(silent: true);
+      if (_scope == HistoryScope.now && _pending == 0) _load(silent: true);
     });
   }
 
@@ -798,6 +800,7 @@ class _HistoryPaneState extends State<_HistoryPane> {
 
   Future<void> _load({bool silent = false}) async {
     final request = ++_requestId;
+    _pending++;
     if (!silent) {
       setState(() {
         _loading = true;
@@ -834,6 +837,8 @@ class _HistoryPaneState extends State<_HistoryPane> {
         _error = '$e';
         _loading = false;
       });
+    } finally {
+      _pending--;
     }
   }
 

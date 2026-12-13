@@ -168,6 +168,18 @@ async fn flush(
 
 type PidMap = HashMap<u32, (Option<i64>, String)>;
 
+/// Writes out everything the recorder still holds, then drops its session.
+async fn save_and_stop(
+    recorder: &Arc<FileHistoryRecorder>,
+    storage: &Storage,
+    pid_map: &PidMap,
+    gate: &HistoryGate,
+) {
+    flush(recorder, storage, pid_map, gate).await;
+    let rec = recorder.clone();
+    let _ = tokio::task::spawn_blocking(move || rec.stop()).await;
+}
+
 /// Remembers which app each live pid belongs to (exited pids stay until the map is trimmed, so
 /// activity captured just before a process ended can still be attributed).
 fn remember_processes<'a>(
@@ -235,11 +247,10 @@ pub async fn run(
                 since_flush = Duration::ZERO;
                 flush(&recorder, &storage, &pid_map, &gate).await;
             }
-        } else if recorder.is_active() {
-            // Setting turned off: keep what was captured, then stop the trace.
-            flush(&recorder, &storage, &pid_map, &gate).await;
-            let rec = recorder.clone();
-            let _ = tokio::task::spawn_blocking(move || rec.stop()).await;
+        } else if recorder.has_session() {
+            // Setting turned off: keep what was captured (also from a trace that already died),
+            // then release the session.
+            save_and_stop(&recorder, &storage, &pid_map, &gate).await;
             tracing::info!("file access history recording stopped");
             warned_elevation = false;
         } else {
@@ -599,5 +610,36 @@ mod tests {
         assert!(map.len() > MAX_PID_MAP);
         remember_processes(&mut map, [(1_000_000, 2, "fresh.exe")]);
         assert_eq!(map.len(), 1, "trimmed, then only the live process is known");
+    }
+
+    // ---- turning history off while a trace is dead ---------------------------------------
+
+    #[tokio::test]
+    async fn disabling_history_saves_and_clears_a_session_whose_trace_already_died() {
+        let (storage, dir) = temp_storage("disable_dead");
+        let gate = new_gate();
+        let recorder = Arc::new(FileHistoryRecorder::with_session_name("OpenControlFileHistoryTestSvcOff"));
+        recorder.install_detached_session(&[bucket_row(1, r"C:\left\behind.txt", 95_000)]);
+        recorder.simulate_worker_exit();
+        assert!(!recorder.is_active(), "worker is gone, so the trace is not active");
+        assert!(recorder.has_session(), "but the retained rows are still there");
+
+        save_and_stop(&recorder, &storage, &HashMap::new(), &gate).await;
+        assert_eq!(storage.file_history_row_count().unwrap(), 1, "rows were written before stopping");
+        assert!(!recorder.has_session(), "the dead session was released");
+        drop(storage);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn disabling_history_with_nothing_running_is_a_no_op() {
+        let (storage, dir) = temp_storage("disable_idle");
+        let gate = new_gate();
+        let recorder = Arc::new(FileHistoryRecorder::with_session_name("OpenControlFileHistoryTestSvcIdle"));
+        assert!(!recorder.has_session());
+        save_and_stop(&recorder, &storage, &HashMap::new(), &gate).await;
+        assert_eq!(storage.file_history_row_count().unwrap(), 0);
+        drop(storage);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
