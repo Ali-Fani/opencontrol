@@ -59,7 +59,13 @@ const historyBucketSecs = 10;
 bool isOpenControlService(String processName) =>
     processName.toLowerCase() == 'opencontrol-service.exe';
 
-/// How far back the "Now" scope looks. The recorder saves what it captured about once a minute,
+/// How often the "Now" scope reloads by itself (the service saves every ~10 s).
+const historyRefreshInterval = Duration(seconds: 10);
+
+/// Most files one History query asks for; a result this long was probably cut off.
+const historyQueryLimit = 1000;
+
+/// How far back the "Now" scope looks. The recorder saves what it captured every ~10 s,
 /// so the very latest seconds appear after the next save.
 const historyNowWindowMs = 2 * 60 * 1000;
 
@@ -735,6 +741,7 @@ class _HistoryPaneState extends State<_HistoryPane> {
   late HistoryScope _scope;
   String _query = '';
   Timer? _debounce;
+  Timer? _refresh;
   int _requestId = 0;
 
   bool get _momentSelected =>
@@ -776,20 +783,27 @@ class _HistoryPaneState extends State<_HistoryPane> {
     // Follow the app: the selected timeline moment if there is one, otherwise the present.
     _scope = _momentSelected ? HistoryScope.moment : HistoryScope.now;
     _load();
+    // The present keeps moving: reload quietly while the "Now" scope is showing.
+    _refresh = Timer.periodic(historyRefreshInterval, (_) {
+      if (_scope == HistoryScope.now && !_loading) _load(silent: true);
+    });
   }
 
   @override
   void dispose() {
     _debounce?.cancel();
+    _refresh?.cancel();
     super.dispose();
   }
 
-  Future<void> _load() async {
+  Future<void> _load({bool silent = false}) async {
     final request = ++_requestId;
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
+    if (!silent) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
     try {
       final window = historyWindowFor(
         _scope,
@@ -803,15 +817,19 @@ class _HistoryPaneState extends State<_HistoryPane> {
         fromMs: window.fromMs,
         toMs: window.toMs,
         query: _query,
+        limit: historyQueryLimit,
       );
       if (!mounted || request != _requestId) return;
       setState(() {
         _status = status;
         _entries = entries;
+        _error = null;
         _loading = false;
       });
     } catch (e) {
       if (!mounted || request != _requestId) return;
+      // A failed background refresh keeps what is on screen instead of replacing it with an error.
+      if (silent) return;
       setState(() {
         _error = '$e';
         _loading = false;
@@ -937,7 +955,9 @@ class _HistoryPaneState extends State<_HistoryPane> {
         Expanded(child: _buildBody(theme, scheme)),
         const SizedBox(height: 8),
         Text(
-          '${_entries.length} file(s) · grouped in $historyBucketSecs-second steps',
+          _entries.length >= historyQueryLimit
+              ? 'Showing the first $historyQueryLimit files · narrow the time range or search to see more'
+              : '${_entries.length} file(s) · grouped in $historyBucketSecs-second steps',
           style: theme.textTheme.bodySmall?.copyWith(
             color: scheme.onSurfaceVariant,
           ),

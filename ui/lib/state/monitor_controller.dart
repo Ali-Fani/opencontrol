@@ -691,12 +691,14 @@ class MonitorController extends ChangeNotifier {
     int? fromMs,
     int? toMs,
     String? query,
+    int? limit,
   }) =>
       _api.getFileHistory(
         binaryId: binaryId,
         fromMs: fromMs,
         toMs: toMs,
         query: query,
+        limit: limit ?? 1000,
       );
 
   Future<void> clearFileHistory() => _api.clearFileHistory();

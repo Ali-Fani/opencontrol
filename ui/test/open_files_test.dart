@@ -474,6 +474,73 @@ void fileHistoryTests() {
     expect(h.reqs.where((r) => r.method == 'DELETE').length, 1);
   });
 
+  testWidgets('History reloads itself while showing Now, and only then', (tester) async {
+    final h = harness(enabled: true);
+    await openDialogHistoryTab(tester, h.ctrl);
+    int historyCalls() => h.reqs
+        .where((r) => r.method == 'GET' && r.url.path.endsWith('/file-history'))
+        .length;
+    final first = historyCalls();
+    expect(first, 1);
+
+    await tester.pump(historyRefreshInterval + const Duration(seconds: 1));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(historyCalls(), first + 1, reason: 'Now refreshes on its own');
+    await tester.pump(historyRefreshInterval);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(historyCalls(), first + 2);
+
+    // Switch to a fixed range: no more background reloads.
+    await tester.tap(find.textContaining('Now'));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(find.text('Last hour').last);
+    await tester.pump(const Duration(milliseconds: 300));
+    final settled = historyCalls();
+    await tester.pump(historyRefreshInterval * 3);
+    expect(historyCalls(), settled);
+  });
+
+  testWidgets('History says when the list was cut off at the query limit', (tester) async {
+    final mock = MockClient((request) async {
+      if (request.url.path.endsWith('/file-history/status')) {
+        return http.Response(
+          jsonEncode({
+            'enabled': true,
+            'active': true,
+            'requires_elevation': false,
+            'retention_days': 7,
+            'row_count': 5000,
+          }),
+          200,
+        );
+      }
+      return http.Response(
+        jsonEncode({
+          'entries': [
+            for (var i = 0; i < historyQueryLimit; i++)
+              {
+                'binary_id': 1,
+                'process_name': 'app.exe',
+                'path': 'C:\\data\\f$i.bin',
+                'ops': ['write'],
+                'first_seen_ms': 1,
+                'last_seen_ms': 2,
+              },
+          ],
+        }),
+        200,
+      );
+    });
+    final api = OpenControlApiClient(httpClient: mock);
+    final ctrl = MonitorController(api);
+    addTearDown(() {
+      ctrl.dispose();
+      api.dispose();
+    });
+    await openDialogHistoryTab(tester, ctrl);
+    expect(find.textContaining('Showing the first $historyQueryLimit files'), findsOneWidget);
+  });
+
   test('the service is recognised as the app that is never recorded', () {
     expect(isOpenControlService('opencontrol-service.exe'), isTrue);
     expect(isOpenControlService('OpenControl-Service.EXE'), isTrue);

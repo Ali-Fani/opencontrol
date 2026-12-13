@@ -19,7 +19,8 @@ use tokio::sync::{Mutex, RwLock};
 
 pub const CONFIG_FILE: &str = "file_history.json";
 const TICK: Duration = Duration::from_secs(5);
-const FLUSH_INTERVAL: Duration = Duration::from_secs(60);
+/// Matches the 10 s event-time bucket, so what just happened is visible within seconds.
+const FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 const PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 /// Bound on the remembered pid -> app map (processes that already exited stay attributable).
 const MAX_PID_MAP: usize = 20_000;
